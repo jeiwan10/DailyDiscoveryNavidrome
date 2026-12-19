@@ -3,12 +3,16 @@ set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="/opt/daily_discovery"
-SVC_USER="www-data"
-SVC_GROUP="www-data"
+SVC_USER="navidrome"
+SVC_GROUP="navidrome"
+PREV_SVC_USER=""
+PREV_SVC_GROUP=""
+USER_CHANGED=0
 HTPASSWD_FILE="/etc/nginx/.htpasswd_discovery"
 MODE="install"
 UI_LANG="en"
 UI_LANG_ARG=""
+SYS_LOCALE="C.UTF-8"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -49,6 +53,78 @@ detect_distro() {
   if command -v apt-get >/dev/null 2>&1; then PKG_MGR="apt"
   elif command -v pacman >/dev/null 2>&1; then PKG_MGR="pacman"
   elif command -v dnf >/dev/null 2>&1; then PKG_MGR="dnf"; fi
+}
+
+detect_previous_service_user() {
+  PREV_SVC_USER=""
+  PREV_SVC_GROUP=""
+  if [[ -f /etc/systemd/system/discovery-web.service ]]; then
+    PREV_SVC_USER="$(awk -F= '/^User=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]')"
+    PREV_SVC_GROUP="$(awk -F= '/^Group=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]')"
+  fi
+  if [[ -z "$PREV_SVC_USER" && -f "$APP_DIR/.env" ]]; then
+    PREV_SVC_USER="$(grep -E '^SVC_USER=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  fi
+  if [[ -n "$PREV_SVC_USER" && -z "$PREV_SVC_GROUP" ]]; then
+    PREV_SVC_GROUP="$(id -gn "$PREV_SVC_USER" 2>/dev/null || echo "$PREV_SVC_USER")"
+  fi
+}
+
+list_existing_users() {
+  awk -F: '
+    $3 >= 100 && $3 < 65534 && $1 !~ /^(nobody|systemd-|_|messagebus|syslog|uuidd|sshd|polkitd|rtkit|avahi|colord|geoclue|pulse|pipewire|cups|lp|mail|news|uucp|proxy|www-data|backup|irc|list|gnats|man|games)/ {
+      printf "%s ", $1
+    }
+  ' /etc/passwd
+  for common in navidrome www-data nextcloud jellyfin; do
+    if id "$common" >/dev/null 2>&1; then
+      printf "%s " "$common"
+    fi
+  done | awk '{for(i=1;i<=NF;i++) if(!seen[$i]++) out=out (out?" ":"") $i} END{print out}'
+}
+
+choose_service_user() {
+  detect_previous_service_user
+  local default_user="$SVC_USER"
+  if [[ -n "$PREV_SVC_USER" ]]; then
+    default_user="$PREV_SVC_USER"
+  elif ! id "$default_user" >/dev/null 2>&1 && id "www-data" >/dev/null 2>&1; then
+    default_user="www-data"
+  fi
+
+  local candidates
+  candidates="$(list_existing_users || true)"
+  log "Выбор системного пользователя для сервисов и cron"
+  [[ -n "$candidates" ]] && echo "  Найденные пользователи: $candidates"
+  echo "  Можно выбрать из списка или ввести имя вручную."
+
+  local chosen
+  while true; do
+    chosen="$(ask "Пользователь службы" "$default_user")"
+    chosen="$(echo "$chosen" | tr -d '[:space:]')"
+    [[ -z "$chosen" ]] && continue
+    if id "$chosen" >/dev/null 2>&1; then
+      SVC_USER="$chosen"
+      SVC_GROUP="$(id -gn "$SVC_USER")"
+      break
+    fi
+    warn "Пользователь '$chosen' не найден в системе."
+    if ask_yn "Создать системного пользователя '$chosen'?" "n"; then
+      useradd --system --no-create-home --shell /usr/sbin/nologin "$chosen"
+      SVC_USER="$chosen"
+      SVC_GROUP="$(id -gn "$SVC_USER")"
+      ok "Создан пользователь $SVC_USER:$SVC_GROUP"
+      break
+    fi
+  done
+
+  if [[ -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]]; then
+    USER_CHANGED=1
+    warn "Пользователь изменился: $PREV_SVC_USER -> $SVC_USER (будут обновлены права, юниты и cron)."
+  else
+    USER_CHANGED=0
+  fi
+  ok "Используется пользователь: ${SVC_USER}:${SVC_GROUP}"
 }
 
 map_sys_locale() {
@@ -129,6 +205,8 @@ choose_language() {
 }
 
 set_locale_only() {
+  detect_previous_service_user
+  [[ -n "$PREV_SVC_USER" ]] && { SVC_USER="$PREV_SVC_USER"; SVC_GROUP="${PREV_SVC_GROUP:-$PREV_SVC_USER}"; }
   local lang="${1:-}"
   if [[ -z "$lang" ]]; then
     choose_language
@@ -140,11 +218,11 @@ set_locale_only() {
     ensure_system_locale "$UI_LANG"
   fi
   mkdir -p "$APP_DIR"
-  python3 - "$APP_DIR/.env" "$UI_LANG" "$SYS_LOCALE" <<'PY'
+  python3 - "$APP_DIR/.env" "$UI_LANG" "$SYS_LOCALE" "$SVC_USER" <<'PY'
 import pathlib, re, sys
-p, lang, loc = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+p, lang, loc, svc_user = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 txt = p.read_text(encoding="utf-8") if p.exists() else ""
-for k, v in [("UI_LANG", lang), ("LANG", loc), ("LC_ALL", loc)]:
+for k, v in [("UI_LANG", lang), ("LANG", loc), ("LC_ALL", loc), ("SVC_USER", svc_user)]:
     if re.search(rf"^{k}=.*$", txt, flags=re.M):
         txt = re.sub(rf"^{k}=.*$", f"{k}={v}", txt, flags=re.M)
     else:
@@ -163,8 +241,10 @@ check_root() {
 
 run_check() {
   detect_distro
+  detect_previous_service_user
   log "Dry-run check (--check)"
   echo "  OS: ${OS_ID} (like: ${OS_LIKE:-none}), PKG_MGR: ${PKG_MGR}"
+  echo "  Current service user: ${PREV_SVC_USER:-none}"
   for bin in python3 pip3 ffmpeg curl git flock nginx htpasswd cargo rustc yadal; do
     command -v "$bin" >/dev/null 2>&1 && ok "$bin -> $(command -v "$bin")" || warn "$bin not found"
   done
@@ -352,6 +432,7 @@ collect_and_write_config() {
   write_yadal_toml "$APP_DIR/config/yadal/config.toml"        "$tpl_music"  "$audio_quality"
 
   cat > "$APP_DIR/.env" <<EOF
+SVC_USER=${SVC_USER}
 UI_LANG=${UI_LANG}
 LANG=${SYS_LOCALE}
 LC_ALL=${SYS_LOCALE}
@@ -441,9 +522,52 @@ PY
   fi
 }
 
-install_systemd_and_cron() {
+apply_ownership_and_cron() {
+  log "Обновление прав и cron для ${SVC_USER}:${SVC_GROUP}"
   local music_root="/srv/music" cron_sleep="129600"
-  if [[ -f "$APP_DIR/.env" ]]; then set -a; . "$APP_DIR/.env"; set +a; music_root="${MUSIC_ROOT:-$music_root}"; cron_sleep="${CRON_SLEEP_MAX_SEC:-$cron_sleep}"; fi
+  if [[ -f "$APP_DIR/.env" ]]; then
+    set -a; . "$APP_DIR/.env"; set +a
+    music_root="${MUSIC_ROOT:-$music_root}"
+    cron_sleep="${CRON_SLEEP_MAX_SEC:-$cron_sleep}"
+  fi
+
+  mkdir -p "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal" "$APP_DIR/.cache"
+  chown -R "$SVC_USER:$SVC_GROUP" "$APP_DIR"
+  [[ -f "$APP_DIR/.env" ]] && chmod 0600 "$APP_DIR/.env" && chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
+  if [[ "$USER_CHANGED" -eq 1 && -d "$music_root" ]]; then
+    if ask_yn "Обновить владельца каталога музыки '$music_root' на ${SVC_USER}:${SVC_GROUP}?" "n"; then
+      chown -R "$SVC_USER:$SVC_GROUP" "$music_root"
+      ok "Права на $music_root обновлены"
+    fi
+  fi
+
+  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${cron_sleep})) && cd ${APP_DIR} && /usr/bin/flock -n /tmp/daily_discovery.lock /usr/bin/python3 ${APP_DIR}/daily_discovery.py >> ${APP_DIR}/cron.log 2>&1"
+  local tmp_cron
+  tmp_cron="$(mktemp)"
+  (crontab -u "$SVC_USER" -l 2>/dev/null || true) | grep -v "daily_discovery.py" > "$tmp_cron" || true
+  echo "$cron_line" >> "$tmp_cron"
+  crontab -u "$SVC_USER" "$tmp_cron"
+  rm -f "$tmp_cron"
+
+  if [[ "$USER_CHANGED" -eq 1 && -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]] && id "$PREV_SVC_USER" >/dev/null 2>&1; then
+    tmp_cron="$(mktemp)"
+    (crontab -u "$PREV_SVC_USER" -l 2>/dev/null || true) | grep -v "daily_discovery.py" > "$tmp_cron" || true
+    if [[ -s "$tmp_cron" ]]; then
+      crontab -u "$PREV_SVC_USER" "$tmp_cron"
+    else
+      crontab -u "$PREV_SVC_USER" -r 2>/dev/null || true
+    fi
+    rm -f "$tmp_cron"
+    ok "Удалена старая cron-задача у пользователя $PREV_SVC_USER"
+  fi
+  ok "Cron обновлён для $SVC_USER"
+}
+
+install_systemd_units() {
+  log "Обновление systemd-юнитов под ${SVC_USER}:${SVC_GROUP}"
+  local music_root="/srv/music"
+  if [[ -f "$APP_DIR/.env" ]]; then set -a; . "$APP_DIR/.env"; set +a; music_root="${MUSIC_ROOT:-$music_root}"; fi
+
   cat > /etc/systemd/system/discovery-web.service <<EOF
 [Unit]
 Description=Daily Discovery Web Panel
@@ -503,15 +627,7 @@ EOF
   systemctl daemon-reload
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
   systemctl restart discovery-web.service
-
-  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${cron_sleep})) && cd ${APP_DIR} && /usr/bin/flock -n /tmp/daily_discovery.lock /usr/bin/python3 ${APP_DIR}/daily_discovery.py >> ${APP_DIR}/cron.log 2>&1"
-  local tmp_cron
-  tmp_cron="$(mktemp)"
-  (crontab -u "$SVC_USER" -l 2>/dev/null || true) | grep -v "daily_discovery.py" > "$tmp_cron" || true
-  echo "$cron_line" >> "$tmp_cron"
-  crontab -u "$SVC_USER" "$tmp_cron"
-  rm -f "$tmp_cron"
-  ok "Systemd & cron updated"
+  ok "Systemd-юниты обновлены и перезапущены"
 }
 
 deploy_files() {
@@ -549,8 +665,32 @@ fi
 
 choose_language
 case "$MODE" in
-  install)     install_packages; deploy_files; setup_venv; install_yadal_flow; collect_and_write_config; install_systemd_and_cron; optional_test_run ;;
-  update)      deploy_files; setup_venv; install_systemd_and_cron; optional_test_run ;;
-  reconfigure) collect_and_write_config; install_systemd_and_cron; optional_test_run ;;
+  install)
+    choose_service_user
+    install_packages
+    deploy_files
+    setup_venv
+    install_yadal_flow
+    collect_and_write_config
+    apply_ownership_and_cron
+    install_systemd_units
+    optional_test_run
+    ;;
+  update)
+    detect_previous_service_user
+    [[ -n "$PREV_SVC_USER" ]] && { SVC_USER="$PREV_SVC_USER"; SVC_GROUP="${PREV_SVC_GROUP:-$PREV_SVC_USER}"; }
+    deploy_files
+    setup_venv
+    apply_ownership_and_cron
+    install_systemd_units
+    optional_test_run
+    ;;
+  reconfigure)
+    choose_service_user
+    collect_and_write_config
+    apply_ownership_and_cron
+    install_systemd_units
+    optional_test_run
+    ;;
 esac
 ok "Done."
