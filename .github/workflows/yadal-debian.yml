@@ -1,0 +1,114 @@
+name: Build yadal for Linux RC4.2
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish both archives after reviewing an earlier test run
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: yadal-linux-release
+  cancel-in-progress: false
+env:
+  REV: 683d16b6bd88c45bc3493411ee384a6fc9ea8b72
+  TAG: yadal-683d16b6bd88-r1
+jobs:
+  build:
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Compile on native Debian 12 and collect notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir out
+          docker build -t dd-builder - <<'IMAGE'
+          FROM rust:1-bookworm
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends cmake pkg-config libssl-dev git
+          IMAGE
+          docker run --rm -i -e REV -e ARCH -e HOME=/tmp/home \
+            -v "$PWD:/project:ro" -v "$PWD/out:/out" -w /tmp \
+            --user "$(id -u):$(id -g)" dd-builder bash -euo pipefail <<'BUILD'
+          mkdir -p "$HOME"
+          export CARGO_HOME="$HOME/cargo" CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          git clone --no-checkout https://codeberg.org/tomkoid/yadal.git /tmp/src
+          cd /tmp/src
+          git checkout --detach "$REV"
+          test "$(git rev-parse HEAD)" = "$REV"
+          cargo install --path . --locked --root /out/install --bin yadal
+          /out/install/bin/yadal --help >/dev/null
+          echo "RC4.2 direct tar packaging: $ARCH"
+          mkdir -p /out/bundle
+          install -m 0755 /out/install/bin/yadal /out/bundle/yadal
+          cp /project/licenses/yadal-MIT.txt /out/bundle/LICENSE
+          cp /project/THIRD_PARTY_NOTICES.md /out/bundle/
+          {
+            printf '%s\n' "$REV" "$ARCH"
+            rustc -Vv
+            cargo -V
+          } > /out/bundle/BUILD.txt
+          {
+            cat Cargo.lock
+            for dir in "$CARGO_HOME/registry/src" "$CARGO_HOME/git/checkouts"; do
+              if [[ -d "$dir" ]]; then
+                find "$dir" -type f -size -512k \
+                  \( -iname 'license*' -o -iname 'licence*' -o -iname 'copying*' -o -iname 'notice*' \) \
+                  -exec sh -c 'for f do printf "\n--- %s ---\n" "$f"; cat "$f"; done' sh {} +
+              fi
+            done
+          } > /out/bundle/DEPENDENCIES.txt
+          tar -C /out/bundle -czf "/out/yadal-linux-$ARCH.tar.gz" \
+            yadal LICENSE BUILD.txt DEPENDENCIES.txt THIRD_PARTY_NOTICES.md
+          BUILD
+      - name: Test the packaged binary on Debian without Rust
+        run: |
+          set -eu
+          docker run --rm -e ARCH -v "$PWD/out:/artifacts:ro" debian:bookworm-slim sh -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends libssl3 ca-certificates util-linux
+            cd /tmp
+            tar -xzf /artifacts/yadal-linux-$ARCH.tar.gz yadal
+            runuser -u nobody -- ./yadal --help >/dev/null'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yadal-${{ matrix.arch }}
+          path: out/yadal-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+  release:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: yadal-*
+          merge-multiple: true
+          path: assets
+      - name: Publish fixed tag without changing Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest=false --title "yadal Linux · ${REV:0:12} · r1" \
+            --notes "Unofficial Debian 12 builds from https://codeberg.org/tomkoid/yadal/commit/$REV. Copyright 2026 Tomkoid. MIT license and third-party notices inside each archive." \
+            yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz
