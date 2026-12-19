@@ -14,6 +14,13 @@ UI_LANG="en"
 UI_LANG_ARG=""
 SYS_LOCALE="C.UTF-8"
 
+# Отслеживание того, что установил сам скрипт для сборки yadal
+INSTALLED_RUSTUP=0
+INSTALLED_BUILD_PKGS=()
+YADAL_BUILT_BY_SCRIPT=0
+SCREEN_SESSION_NAME="daily_discovery_install"
+ORIG_ARGS=("$@")
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check|--dry-run) MODE="check"; shift ;;
@@ -55,6 +62,36 @@ detect_distro() {
   elif command -v dnf >/dev/null 2>&1; then PKG_MGR="dnf"; fi
 }
 
+maybe_wrap_in_screen() {
+  # Предлагаем screen только для интерактивной установки/реконфига, если мы ещё не в screen/tmux
+  [[ "$MODE" != "install" ]] && return 0
+  [[ -n "${STY:-}" || -n "${TMUX:-}" ]] && return 0
+  [[ ! -t 0 ]] && return 0
+
+  echo
+  echo "Tip: building yadal from source can take 5-15+ minutes and may drop over SSH."
+  echo "Подсказка: сборка yadal может занять 5-15+ минут, при обрыве SSH установка прервётся."
+  if ask_yn "Launch installation inside 'screen' to protect against SSH disconnects? / Запустить установку через screen?" "y"; then
+    if ! command -v screen >/dev/null 2>&1; then
+      log "Installing screen..."
+      case "$PKG_MGR" in
+        apt)    apt-get update -qq && apt-get install -y screen ;;
+        pacman) pacman -Sy --noconfirm --needed screen ;;
+        dnf)    dnf install -y screen ;;
+        *)      warn "Cannot install screen automatically; continuing without screen."; return 0 ;;
+      esac
+    fi
+    echo
+    ok "Starting screen session: $SCREEN_SESSION_NAME"
+    echo "  If SSH disconnects, reconnect and run:  screen -r $SCREEN_SESSION_NAME"
+    echo "  Если SSH оборвётся, вернитесь командой: screen -r $SCREEN_SESSION_NAME"
+    echo "  List active sessions / Список сессий:   screen -ls"
+    echo
+    sleep 2
+    exec screen -S "$SCREEN_SESSION_NAME" "$0" "${ORIG_ARGS[@]}"
+  fi
+}
+
 detect_previous_service_user() {
   PREV_SVC_USER=""
   PREV_SVC_GROUP=""
@@ -94,13 +131,21 @@ choose_service_user() {
 
   local candidates
   candidates="$(list_existing_users || true)"
-  log "Выбор системного пользователя для сервисов и cron"
-  [[ -n "$candidates" ]] && echo "  Найденные пользователи: $candidates"
-  echo "  Можно выбрать из списка или ввести имя вручную."
+  if [[ "$UI_LANG" == "ru" ]]; then
+    log "Выбор системного пользователя для сервисов и cron"
+    [[ -n "$candidates" ]] && echo "  Найденные пользователи: $candidates"
+    echo "  Можно выбрать из списка или ввести имя вручную."
+  else
+    log "Select system user for services and cron"
+    [[ -n "$candidates" ]] && echo "  Found users: $candidates"
+    echo "  Choose from the list or enter a username manually."
+  fi
 
   local chosen
   while true; do
-    chosen="$(ask "Пользователь службы" "$default_user")"
+    local prompt_txt="Service user"
+    [[ "$UI_LANG" == "ru" ]] && prompt_txt="Пользователь службы"
+    chosen="$(ask "$prompt_txt" "$default_user")"
     chosen="$(echo "$chosen" | tr -d '[:space:]')"
     [[ -z "$chosen" ]] && continue
     if id "$chosen" >/dev/null 2>&1; then
@@ -108,23 +153,25 @@ choose_service_user() {
       SVC_GROUP="$(id -gn "$SVC_USER")"
       break
     fi
-    warn "Пользователь '$chosen' не найден в системе."
-    if ask_yn "Создать системного пользователя '$chosen'?" "n"; then
+    warn "User '$chosen' not found."
+    local create_prompt="Create system user '$chosen'?"
+    [[ "$UI_LANG" == "ru" ]] && create_prompt="Создать системного пользователя '$chosen'?"
+    if ask_yn "$create_prompt" "n"; then
       useradd --system --no-create-home --shell /usr/sbin/nologin "$chosen"
       SVC_USER="$chosen"
       SVC_GROUP="$(id -gn "$SVC_USER")"
-      ok "Создан пользователь $SVC_USER:$SVC_GROUP"
+      ok "Created $SVC_USER:$SVC_GROUP"
       break
     fi
   done
 
   if [[ -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]]; then
     USER_CHANGED=1
-    warn "Пользователь изменился: $PREV_SVC_USER -> $SVC_USER (будут обновлены права, юниты и cron)."
+    warn "Service user changed: $PREV_SVC_USER -> $SVC_USER"
   else
     USER_CHANGED=0
   fi
-  ok "Используется пользователь: ${SVC_USER}:${SVC_GROUP}"
+  ok "Using user: ${SVC_USER}:${SVC_GROUP}"
 }
 
 map_sys_locale() {
@@ -245,7 +292,7 @@ run_check() {
   log "Dry-run check (--check)"
   echo "  OS: ${OS_ID} (like: ${OS_LIKE:-none}), PKG_MGR: ${PKG_MGR}"
   echo "  Current service user: ${PREV_SVC_USER:-none}"
-  for bin in python3 pip3 ffmpeg curl git flock nginx htpasswd cargo rustc yadal; do
+  for bin in python3 pip3 ffmpeg curl git flock screen nginx htpasswd cargo rustc yadal; do
     command -v "$bin" >/dev/null 2>&1 && ok "$bin -> $(command -v "$bin")" || warn "$bin not found"
   done
   ss -tulpn 2>/dev/null | grep -q ":8765 " && warn "Port 8765 is in use" || ok "Port 8765 is free"
@@ -257,10 +304,10 @@ install_packages() {
   detect_distro
   log "Installing packages ($PKG_MGR)"
   case "$PKG_MGR" in
-    apt)    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip ffmpeg curl git util-linux apache2-utils ca-certificates locales ;;
-    pacman) pacman -Sy --noconfirm --needed python ffmpeg curl git util-linux apache ca-certificates ;;
-    dnf)    dnf install -y python3 python3-pip ffmpeg curl git util-linux httpd-tools ca-certificates ;;
-    *)      warn "Unknown package manager; install python3, venv, ffmpeg, curl, git, flock, htpasswd manually." ;;
+    apt)    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip ffmpeg curl git util-linux apache2-utils ca-certificates locales screen ;;
+    pacman) pacman -Sy --noconfirm --needed python ffmpeg curl git util-linux apache ca-certificates screen ;;
+    dnf)    dnf install -y python3 python3-pip ffmpeg curl git util-linux httpd-tools ca-certificates screen ;;
+    *)      warn "Unknown package manager; install python3, venv, ffmpeg, curl, git, flock, htpasswd, screen manually." ;;
   esac
 }
 
@@ -268,24 +315,78 @@ YADAL_BIN_SELECTED="/usr/local/bin/yadal"
 SESSION_FILES_LIST=()
 
 install_yadal_flow() {
-  warn "DISCLAIMER: yadal downloads from TIDAL. Usage may violate ToS or local laws; you are solely responsible."
-  ask_yn "Build and install yadal from source?" "n" || return
+  if [[ "$UI_LANG" == "ru" ]]; then
+    warn "ДИСКЛЕЙМЕР: yadal скачивает музыку с TIDAL. Использование может нарушать условия сервиса (ToS) или местные законы; вся ответственность лежит исключительно на вас."
+    echo
+    echo "Что произойдёт при сборке yadal из исходников:"
+    echo "  1. Через пакетный менеджер ($PKG_MGR) установятся компилятор и системные библиотеки для сборки (build-essential/base-devel, pkg-config, libssl-dev/openssl-devel)."
+    echo "  2. Если в системе ещё нет Cargo/Rust, скачается минимальный профиль Rust (rustup --profile minimal, без лишних доков и clippy; ~1 ГБ на диске во время сборки)."
+    echo "  3. Команда 'cargo install --git https://codeberg.org/tomkoid/yadal --locked' скачает исходный код yadal и скомпилирует только релизный бинарник (обычно 3–15 минут в зависимости от CPU)."
+    echo "  4. Готовый бинарник скопируется в указанный путь (по умолчанию /usr/local/bin/yadal)."
+    echo "  5. В конце установки скрипт предложит удалить окружение сборки (Rust и временные пакеты)."
+    echo
+    ask_yn "Собрать и установить yadal из исходников?" "n" || return
+  else
+    warn "DISCLAIMER: yadal downloads from TIDAL. Usage may violate ToS or local laws; you are solely responsible."
+    echo
+    echo "What happens when building yadal from source:"
+    echo "  1. System build tools and TLS headers are installed via $PKG_MGR (build-essential/base-devel, pkg-config, libssl-dev/openssl-devel)."
+    echo "  2. If Cargo/Rust is missing, a minimal Rust toolchain (rustup --profile minimal, no docs/clippy) is installed (~1 GB during build)."
+    echo "  3. 'cargo install --git https://codeberg.org/tomkoid/yadal --locked' fetches the source code and compiles only the release binary (typically 3–15 minutes depending on CPU)."
+    echo "  4. The compiled binary is installed to the chosen destination (default: /usr/local/bin/yadal)."
+    echo "  5. At the end of installation, you will be asked if you want to clean up the build environment."
+    echo
+    ask_yn "Build and install yadal from source?" "n" || return
+  fi
+
   case "$PKG_MGR" in
-    apt)    apt-get install -y build-essential pkg-config libssl-dev ;;
-    pacman) pacman -S --noconfirm --needed base-devel pkgconf openssl ;;
-    dnf)    dnf install -y gcc gcc-c++ make pkgconfig openssl-devel ;;
+    apt)
+      for pkg in build-essential pkg-config libssl-dev; do
+        dpkg -s "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
+      done
+      [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && apt-get install -y "${INSTALLED_BUILD_PKGS[@]}"
+      ;;
+    pacman)
+      for pkg in base-devel pkgconf openssl; do
+        pacman -Qi "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
+      done
+      [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && pacman -S --noconfirm --needed "${INSTALLED_BUILD_PKGS[@]}"
+      ;;
+    dnf)
+      for pkg in gcc gcc-c++ make pkgconfig openssl-devel; do
+        rpm -q "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
+      done
+      [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && dnf install -y "${INSTALLED_BUILD_PKGS[@]}"
+      ;;
   esac
+
   if ! command -v cargo >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+    INSTALLED_RUSTUP=1
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
-  cargo install --git https://codeberg.org/tomkoid/yadal --locked
+
+  # Экономим место и немного ускоряем сборку: без debug-символов и incremental кэша
+  CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 \
+    cargo install --git https://codeberg.org/tomkoid/yadal --locked
+
+  YADAL_BUILT_BY_SCRIPT=1
   local built_bin dest_bin
   built_bin="$(command -v yadal || echo "$HOME/.cargo/bin/yadal")"
-  dest_bin="$(ask "Destination path for yadal binary" "/usr/local/bin/yadal")"
+  if [[ "$UI_LANG" == "ru" ]]; then
+    dest_bin="$(ask "Путь для установки бинарника yadal" "/usr/local/bin/yadal")"
+  else
+    dest_bin="$(ask "Destination path for yadal binary" "/usr/local/bin/yadal")"
+  fi
   install -m 0755 "$built_bin" "$dest_bin"
   YADAL_BIN_SELECTED="$dest_bin"
-  if ask_yn "Run interactive PKCE authentication for TIDAL now?" "y"; then
+
+  local auth_prompt="Run interactive PKCE authentication for TIDAL now?"
+  local another_prompt="Add another TIDAL account for rotation?"
+  [[ "$UI_LANG" == "ru" ]] && auth_prompt="Запустить интерактивную PKCE-авторизацию в TIDAL прямо сейчас?"
+  [[ "$UI_LANG" == "ru" ]] && another_prompt="Добавить ещё один аккаунт TIDAL для ротации?"
+
+  if ask_yn "$auth_prompt" "y"; then
     mkdir -p "$APP_DIR/config/yadal"
     local acc_num=1
     while true; do
@@ -299,14 +400,56 @@ install_yadal_flow() {
         cp -f "$src_session" "$target_session"
         chown "$SVC_USER:$SVC_GROUP" "$target_session" && chmod 0660 "$target_session"
         SESSION_FILES_LIST+=("$target_session")
-        ok "Saved session #${acc_num}: $target_session"
+        if [[ "$UI_LANG" == "ru" ]]; then ok "Сохранена сессия #${acc_num}: $target_session"
+        else ok "Saved session #${acc_num}: $target_session"; fi
       else
-        warn "session.json not found for account #${acc_num}"
+        if [[ "$UI_LANG" == "ru" ]]; then warn "Файл session.json не найден для аккаунта #${acc_num}"
+        else warn "session.json not found for account #${acc_num}"; fi
       fi
       rm -rf "$tmp_home" "$tmp_out"
-      ask_yn "Add another TIDAL account for rotation?" "n" || break
+      ask_yn "$another_prompt" "n" || break
       acc_num=$((acc_num + 1))
     done
+  fi
+}
+
+cleanup_yadal_build_env() {
+  [[ "$YADAL_BUILT_BY_SCRIPT" -eq 0 && "$INSTALLED_RUSTUP" -eq 0 && ${#INSTALLED_BUILD_PKGS[@]} -eq 0 ]] && return 0
+
+  local prompt_msg="Clean up yadal build environment (Rust toolchain / temporary build packages)? Ready binary at $YADAL_BIN_SELECTED will be kept."
+  [[ "$UI_LANG" == "ru" ]] && prompt_msg="Очистить систему от окружения для сборки yadal? Готовый бинарник $YADAL_BIN_SELECTED останется работать."
+
+  echo
+  if ! ask_yn "$prompt_msg" "y"; then
+    return 0
+  fi
+
+  log "Cleaning up yadal build environment..."
+  if [[ "$INSTALLED_RUSTUP" -eq 1 ]]; then
+    if command -v rustup >/dev/null 2>&1; then
+      rustup self uninstall -y || true
+    fi
+    rm -rf "$HOME/.rustup" "$HOME/.cargo"
+    ok "Removed Rust/Cargo toolchain installed by this script"
+  else
+    rm -rf "$HOME/.cargo/registry/cache" "$HOME/.cargo/git/checkouts" 2>/dev/null || true
+    ok "Cleared Cargo temporary caches (kept existing Rust toolchain)"
+  fi
+
+  if [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]]; then
+    case "$PKG_MGR" in
+      apt)
+        apt-get purge -y "${INSTALLED_BUILD_PKGS[@]}" || true
+        apt-get autoremove -y || true
+        ;;
+      pacman)
+        pacman -Rs --noconfirm "${INSTALLED_BUILD_PKGS[@]}" || true
+        ;;
+      dnf)
+        dnf remove -y "${INSTALLED_BUILD_PKGS[@]}" || true
+        ;;
+    esac
+    ok "Removed temporary build packages: ${INSTALLED_BUILD_PKGS[*]}"
   fi
 }
 
@@ -523,7 +666,7 @@ PY
 }
 
 apply_ownership_and_cron() {
-  log "Обновление прав и cron для ${SVC_USER}:${SVC_GROUP}"
+  log "Updating permissions and cron for ${SVC_USER}:${SVC_GROUP}"
   local music_root="/srv/music" cron_sleep="129600"
   if [[ -f "$APP_DIR/.env" ]]; then
     set -a; . "$APP_DIR/.env"; set +a
@@ -535,9 +678,9 @@ apply_ownership_and_cron() {
   chown -R "$SVC_USER:$SVC_GROUP" "$APP_DIR"
   [[ -f "$APP_DIR/.env" ]] && chmod 0600 "$APP_DIR/.env" && chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
   if [[ "$USER_CHANGED" -eq 1 && -d "$music_root" ]]; then
-    if ask_yn "Обновить владельца каталога музыки '$music_root' на ${SVC_USER}:${SVC_GROUP}?" "n"; then
+    if ask_yn "Change ownership of music directory '$music_root' to ${SVC_USER}:${SVC_GROUP}?" "n"; then
       chown -R "$SVC_USER:$SVC_GROUP" "$music_root"
-      ok "Права на $music_root обновлены"
+      ok "Updated ownership of $music_root"
     fi
   fi
 
@@ -552,19 +695,16 @@ apply_ownership_and_cron() {
   if [[ "$USER_CHANGED" -eq 1 && -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]] && id "$PREV_SVC_USER" >/dev/null 2>&1; then
     tmp_cron="$(mktemp)"
     (crontab -u "$PREV_SVC_USER" -l 2>/dev/null || true) | grep -v "daily_discovery.py" > "$tmp_cron" || true
-    if [[ -s "$tmp_cron" ]]; then
-      crontab -u "$PREV_SVC_USER" "$tmp_cron"
-    else
-      crontab -u "$PREV_SVC_USER" -r 2>/dev/null || true
-    fi
+    if [[ -s "$tmp_cron" ]]; then crontab -u "$PREV_SVC_USER" "$tmp_cron"
+    else crontab -u "$PREV_SVC_USER" -r 2>/dev/null || true; fi
     rm -f "$tmp_cron"
-    ok "Удалена старая cron-задача у пользователя $PREV_SVC_USER"
+    ok "Removed old cron job from $PREV_SVC_USER"
   fi
-  ok "Cron обновлён для $SVC_USER"
+  ok "Cron updated for $SVC_USER"
 }
 
 install_systemd_units() {
-  log "Обновление systemd-юнитов под ${SVC_USER}:${SVC_GROUP}"
+  log "Updating systemd units for ${SVC_USER}:${SVC_GROUP}"
   local music_root="/srv/music"
   if [[ -f "$APP_DIR/.env" ]]; then set -a; . "$APP_DIR/.env"; set +a; music_root="${MUSIC_ROOT:-$music_root}"; fi
 
@@ -627,7 +767,7 @@ EOF
   systemctl daemon-reload
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
   systemctl restart discovery-web.service
-  ok "Systemd-юниты обновлены и перезапущены"
+  ok "Systemd units updated and restarted"
 }
 
 deploy_files() {
@@ -657,6 +797,7 @@ optional_test_run() {
 [[ "$MODE" == "check" ]] && run_check
 check_root "$@"
 detect_distro
+maybe_wrap_in_screen
 
 if [[ "$MODE" == "lang" ]]; then
   set_locale_only "$UI_LANG_ARG"
@@ -675,6 +816,7 @@ case "$MODE" in
     apply_ownership_and_cron
     install_systemd_units
     optional_test_run
+    cleanup_yadal_build_env
     ;;
   update)
     detect_previous_service_user
