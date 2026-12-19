@@ -232,9 +232,9 @@
       <div class="btn-row" style="margin-top:0; margin-bottom:8px;">
         <button type="button" class="btn-retro" onclick="copyLogs()" data-i18n="btn_copy">Copy log</button>
         <button type="button" class="btn-retro" onclick="downloadLogs()" data-i18n="btn_dl_log">Download .txt</button>
-        <button type="button" class="btn-retro" onclick="refreshLogs()" data-i18n="btn_refresh">Refresh</button>
+        <button type="button" class="btn-retro" onclick="refreshLogs(true)" data-i18n="btn_refresh">Refresh</button>
         <label style="display:flex; align-items:center; gap:4px; margin-left:auto; cursor:pointer;">
-          <input type="checkbox" id="autoScroll" checked> <span data-i18n="lbl_autoscroll">Auto-scroll</span>
+          <input type="checkbox" id="autoRefresh" checked> <span data-i18n="lbl_autorefresh">Auto-refresh</span>
         </label>
       </div>
       <pre class="log-box" id="logs">Loading...</pre>
@@ -263,7 +263,7 @@ const I18N = {
     lbl_url: "URL or ID:", ph_url: "https://tidal.com/album/... or 582787486", lbl_target: "Destination:",
     opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Download ZIP (Artist - Album)",
     btn_download: "Download »", status_ready: "Ready.", status_running: "Running: ", btn_copy: "Copy log",
-    btn_dl_log: "Download .txt", btn_refresh: "Refresh", lbl_autoscroll: "Auto-scroll",
+    btn_dl_log: "Download .txt", btn_refresh: "Refresh", lbl_autorefresh: "Auto-refresh",
     log_select_hint: "Selection and copying enabled", log_copied: "Log copied to clipboard.", log_copy_err: "Failed to copy log automatically.",
     log_interval: "Refresh: 2 sec", log_empty: "(log is empty)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Log Viewer",
     zip_download: "Download ", zip_error: "Download/packaging failed — check logs.", zip_building: "Downloading and building ZIP (job ",
@@ -278,7 +278,7 @@ const I18N = {
     lbl_url: "URL oder ID:", ph_url: "https://tidal.com/album/... oder 582787486", lbl_target: "Ziel:",
     opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "ZIP herunterladen (Interpret - Album)",
     btn_download: "Herunterladen »", status_ready: "Bereit.", status_running: "Läuft: ", btn_copy: "Log kopieren",
-    btn_dl_log: ".txt speichern", btn_refresh: "Aktualisieren", lbl_autoscroll: "Autoscroll",
+    btn_dl_log: ".txt speichern", btn_refresh: "Aktualisieren", lbl_autorefresh: "Auto-Aktualisierung",
     log_select_hint: "Markieren und Kopieren aktiviert", log_copied: "Log in Zwischenablage kopiert.", log_copy_err: "Automatisches Kopieren fehlgeschlagen.",
     log_interval: "Intervall: 2 Sek.", log_empty: "(Log ist leer)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Log-Ansicht",
     zip_download: "Herunterladen ", zip_error: "Download/Packen fehlgeschlagen — siehe Logs.", zip_building: "Lade herunter und erstelle ZIP (Job ",
@@ -293,7 +293,7 @@ const I18N = {
     lbl_url: "URL o ID:", ph_url: "https://tidal.com/album/... o 582787486", lbl_target: "Destino:",
     opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Descargar ZIP (Artista - Álbum)",
     btn_download: "Descargar »", status_ready: "Listo.", status_running: "Ejecutando: ", btn_copy: "Copiar registro",
-    btn_dl_log: "Descargar .txt", btn_refresh: "Actualizar", lbl_autoscroll: "Desplazamiento auto.",
+    btn_dl_log: "Descargar .txt", btn_refresh: "Actualizar", lbl_autorefresh: "Actualización auto.",
     log_select_hint: "Selección y copia activadas", log_copied: "Registro copiado al portapapeles.", log_copy_err: "No se pudo copiar automáticamente.",
     log_interval: "Actualización: 2 s", log_empty: "(registro vacío)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Registros",
     zip_download: "Descargar ", zip_error: "Error al descargar/empaquetar — revisa los registros.", zip_building: "Descargando y creando ZIP (tarea ",
@@ -308,7 +308,7 @@ const I18N = {
     lbl_url: "Ссылка или ID:", ph_url: "https://tidal.com/album/... или 582787486", lbl_target: "Назначение:",
     opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Скачать ZIP (Исполнитель - Альбом)",
     btn_download: "Скачать »", status_ready: "Готово.", status_running: "Выполняется: ", btn_copy: "Копировать лог",
-    btn_dl_log: "Скачать .txt", btn_refresh: "Обновить", lbl_autoscroll: "Автопрокрутка",
+    btn_dl_log: "Скачать .txt", btn_refresh: "Обновить", lbl_autorefresh: "Автообновление",
     log_select_hint: "Выделение и копирование включены", log_copied: "Лог скопирован в буфер.", log_copy_err: "Не удалось скопировать лог автоматически.",
     log_interval: "Обновление: 2 сек", log_empty: "(лог пуст)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Журнал логов",
     zip_download: "Скачать ", zip_error: "Ошибка загрузки/упаковки — смотри окно логов.", zip_building: "Скачиваю и собираю ZIP (job ",
@@ -323,7 +323,7 @@ const I18N = {
     lbl_url: "Посилання або ID:", ph_url: "https://tidal.com/album/... або 582787486", lbl_target: "Призначення:",
     opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Завантажити ZIP (Виконавець - Альбом)",
     btn_download: "Завантажити »", status_ready: "Готово.", status_running: "Виконується: ", btn_copy: "Копіювати лог",
-    btn_dl_log: "Завантажити .txt", btn_refresh: "Оновити", lbl_autoscroll: "Автопрокрутка",
+    btn_dl_log: "Завантажити .txt", btn_refresh: "Оновити", lbl_autorefresh: "Автооновлення",
     log_select_hint: "Виділення та копіювання увімкнено", log_copied: "Лог скопійовано в буфер.", log_copy_err: "Не вдалося скопіювати лог автоматично.",
     log_interval: "Оновлення: 2 сек", log_empty: "(лог порожній)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Журнал логів",
     zip_download: "Завантажити ", zip_error: "Помилка завантаження/пакування — дивіться логи.", zip_building: "Завантажую та збираю ZIP (job ",
@@ -338,7 +338,7 @@ const I18N = {
     lbl_url: "链接或 ID:", ph_url: "https://tidal.com/album/... 或 582787486", lbl_target: "目标:",
     opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "下载 ZIP（艺术家 - 专辑）",
     btn_download: "下载 »", status_ready: "就绪。", status_running: "正在运行: ", btn_copy: "复制日志",
-    btn_dl_log: "下载 .txt", btn_refresh: "刷新", lbl_autoscroll: "自动滚动",
+    btn_dl_log: "下载 .txt", btn_refresh: "刷新", lbl_autorefresh: "自动刷新",
     log_select_hint: "已启用选择与复制", log_copied: "日志已复制到剪贴板。", log_copy_err: "无法自动复制日志。",
     log_interval: "刷新: 2 秒", log_empty: "（日志为空）", tb_main: "📁 Daily Discovery", tb_logs: "📄 日志查看器",
     zip_download: "下载 ", zip_error: "下载或打包失败 — 请查看日志。", zip_building: "正在下载并打包 ZIP (任务 ",
@@ -353,7 +353,7 @@ const I18N = {
     lbl_url: "URL または ID:", ph_url: "https://tidal.com/album/... または 582787486", lbl_target: "保存先:",
     opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "ZIPをダウンロード（アーティスト - アルバム）",
     btn_download: "ダウンロード »", status_ready: "準備完了。", status_running: "実行中: ", btn_copy: "ログをコピー",
-    btn_dl_log: ".txtを保存", btn_refresh: "更新", lbl_autoscroll: "自動スクロール",
+    btn_dl_log: ".txtを保存", btn_refresh: "更新", lbl_autorefresh: "自動更新",
     log_select_hint: "選択とコピーが有効です", log_copied: "ログをクリップボードにコピーしました。", log_copy_err: "自動コピーに失敗しました。",
     log_interval: "更新: 2秒", log_empty: "（ログは空です）", tb_main: "📁 Daily Discovery", tb_logs: "📄 ログビューア",
     zip_download: "ダウンロード ", zip_error: "ダウンロード/圧縮に失敗しました — ログを確認してください。", zip_building: "ダウンロードしてZIP作成中 (ジョブ ",
@@ -367,6 +367,7 @@ let lastRunning = false;
 let lastTask = "idle";
 let activeZipJob = null;
 let zTop = 105;
+let lastLogText = null;
 
 function t(key) {
   return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
@@ -444,13 +445,13 @@ async function triggerRebuild(isInit) {
   const res = await fetch("./api/rebuild?init=" + (isInit ? "1" : "0"), { method: "POST" });
   const data = await res.json();
   alert(data.message || data.detail);
-  refreshLogs();
+  refreshLogs(true);
 }
 async function triggerScan(scope) {
   const res = await fetch("./api/nextcloud/scan?scope=" + encodeURIComponent(scope), { method: "POST" });
   const data = await res.json();
   alert(data.message || data.detail);
-  refreshLogs();
+  refreshLogs(true);
 }
 async function pollZipJob() {
   if (!activeZipJob) return;
@@ -467,21 +468,37 @@ async function pollZipJob() {
     activeZipJob = null;
   }
 }
-async function refreshLogs() {
+async function refreshLogs(force = false) {
+  const autoRefreshEl = document.getElementById("autoRefresh");
+  if (!force && autoRefreshEl && !autoRefreshEl.checked) {
+    await pollZipJob();
+    return;
+  }
   try {
     const sel = window.getSelection();
-    const isSelectingInLogs = sel && sel.toString().length > 0 && document.getElementById("logs").contains(sel.anchorNode);
+    const pre = document.getElementById("logs");
+    const isSelectingInLogs = sel && sel.toString().length > 0 && pre.contains(sel.anchorNode);
     const res = await fetch("./api/logs");
     if (!res.ok) return;
     const data = await res.json();
     lastRunning = Boolean(data.running);
     lastTask = data.task || "idle";
     document.getElementById("status-text").textContent = lastRunning ? (t("status_running") + lastTask) : t("status_ready");
+
     if (!isSelectingInLogs) {
-      const pre = document.getElementById("logs");
-      const autoScroll = document.getElementById("autoScroll").checked;
-      pre.textContent = data.logs || t("log_empty");
-      if (autoScroll) pre.scrollTop = pre.scrollHeight;
+      const nextText = data.logs || t("log_empty");
+      if (nextText !== lastLogText) {
+        const wasFirstLoad = lastLogText === null;
+        const wasAtBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) <= 30;
+        const prevScrollTop = pre.scrollTop;
+        pre.textContent = nextText;
+        lastLogText = nextText;
+        if (wasFirstLoad || wasAtBottom) {
+          pre.scrollTop = pre.scrollHeight;
+        } else {
+          pre.scrollTop = prevScrollTop;
+        }
+      }
     }
     await pollZipJob();
   } catch (e) {}
@@ -495,7 +512,7 @@ document.getElementById("dlForm").addEventListener("submit", async (e) => {
   const box = document.getElementById("zipBox");
   if (data.target === "zip") { activeZipJob = data.job_id; box.textContent = t("zip_building") + data.job_id + ")..."; }
   else box.textContent = t("job_started") + data.job_id + ").";
-  refreshLogs();
+  refreshLogs(true);
 });
 let activeDrag = null, dragOffsetX = 0, dragOffsetY = 0;
 document.querySelectorAll(".window-header").forEach((header) => {
@@ -520,7 +537,7 @@ function updateClock() {
   document.getElementById("tray-clock").textContent = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
 }
 setLanguage(detectLanguage());
-setInterval(updateClock, 1000); updateClock(); loadConfig(); refreshLogs(); setInterval(refreshLogs, 2000);
+setInterval(updateClock, 1000); updateClock(); loadConfig(); refreshLogs(true); setInterval(() => refreshLogs(false), 2000);
 </script>
 </body>
 </html>
