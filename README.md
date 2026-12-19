@@ -23,13 +23,13 @@ sudo ./install.sh --lang <code>    # Switch global locale (en|de|es|ru|uk|zh|ja)
 
 | Language | File |
 | --- | --- |
-| **English** | [README.en.md](README.en.md) |
-| **Deutsch** | [README.de.md](README.de.md) |
-| **Español** | [README.es.md](README.es.md) |
-| **Русский** | [README.ru.md](README.ru.md) |
-| **Українська** | [README.uk.md](README.uk.md) |
-| **中文** | [README.zh.md](README.zh.md) |
-| **日本語** | [README.ja.md](README.ja.md) |
+| **English** | [README.en.md](docs/README.en.md) |
+| **Deutsch** | [README.de.md](docs/README.de.md) |
+| **Español** | [README.es.md](docs/README.es.md) |
+| **Русский** | [README.ru.md](docs/README.ru.md) |
+| **Українська** | [README.uk.md](docs/README.uk.md) |
+| **中文** | [README.zh.md](docs/README.zh.md) |
+| **日本語** | [README.jp.md](docs/README.jp.md) |
 
 ## Key Features
 
