@@ -1,46 +1,46 @@
 # Daily Discovery
 
-Automated music discovery and TIDAL download portal built around Navidrome (Subsonic API), ListenBrainz CF recommendations, `yadal`, and an optional Nextcloud `occ` integration.
+Automated music discovery and TIDAL download portal built around **Navidrome** (Subsonic API), **ListenBrainz** collaborative filtering, **yadal**, and optional **Nextcloud** `occ` scanning.
 
-## What It Does
-- Rotates three `Daily Discovery` playlists (`Daily Discovery 1–3`) with a 50/50 mix of local library tracks and newly discovered tracks from ListenBrainz / MusicBrainz / TIDAL.
-- Applies artist caps (`MAX_PER_ARTIST`), deduplication, and anti-ban pacing (`sleep`, batch pauses, run caps, circuit breaker).
-- Processes user feedback: moves starred tracks from `DailyDiscovery` to `Various` and deletes unliked tracks older than `RETENTION_DAYS`.
-- Runs a background `mb_prefetch.py` worker via systemd timer to warm up the MusicBrainz recording cache.
-- Provides a FastAPI + retro Windows-style web UI (`web_panel.py` + `index.html`) with live logs, manual scans, TIDAL downloads across three `yadal` config profiles (`config_single`, `config_album`, `config`), and ZIP export.
+## Quick Install
 
-## Before You Start
-1. Ensure **Navidrome** (or another Subsonic-compatible music server) is installed, running, and reachable over HTTP/local API.
-2. Create a **ListenBrainz** account (and API token if needed) so collaborative filtering recommendations are available.
-3. Prepare a reverse proxy (such as **Nginx**) if you plan to expose the web UI over HTTPS with Basic Auth.
-4. Check disk permissions for the service user (`www-data` by default) on your music directories.
+```bash
+git clone https://github.com/jeiwan10/DailyDiscoveryNavidrome.git /tmp/dd_src && cd /tmp/dd_src && chmod +x install.sh && sudo ./install.sh
+```
 
-## Installer Modes
-- `sudo ./install.sh` — full interactive installation (packages, optional `yadal` build & PKCE auth, `.env`, `config.toml` profiles, Nginx/htpasswd, cron, systemd).
-- `sudo ./install.sh --check` — dry-run diagnostics without modifying files.
-- `sudo ./install.sh --update` — update scripts, UI, and units while preserving `.env`, sessions, state, and caches.
-- `sudo ./install.sh --reconfigure` — re-enter configuration variables, anti-ban/retention settings, templates, and proxy blocks.
-- `sudo ./install.sh --lang <en|de|es|ru|uk|zh|ja>` — switch global locale, ensure UTF-8 system locale, and restart the web service.
+The installer deploys all application files, configs, and the Python virtual environment into `/opt/daily_discovery`, sets up `systemd` units and `cron`, and optionally configures Nginx + Basic Auth and `yadal` PKCE authentication. Once finished, `/tmp/dd_src` can be removed.
 
-## `.env` Variables
-- `UI_LANG`, `LANG`, `LC_ALL` — application language (`en`, `de`, `es`, `ru`, `uk`, `zh`, `ja`) and UTF-8 system locale for logs and journals.
-- `NAVIDROME_URL`, `ND_USER`, `ND_PASS` — Subsonic API endpoint and credentials.
-- `LISTENBRAINZ_USER`, `LISTENBRAINZ_TOKEN` — ListenBrainz username and optional token.
-- `MB_USER_AGENT` — required contact User-Agent for ListenBrainz/MusicBrainz API requests (stored locally in `.env`).
-- `WEB_USER`, `WEB_PASS`, `WEB_PORT` — Basic Auth credentials and local bind port for the FastAPI panel (also synced to `/etc/nginx/.htpasswd_discovery`).
-- `YADAL_BIN`, `YADAL_CMD_TEMPLATE`, `TIDAL_SESSION_FILES`, `TIDAL_COUNTRY` — `yadal` binary path, command template, comma-separated PKCE session files for rotation, and catalog country.
-- `NEXTCLOUD_ENABLED`, `NEXTCLOUD_OCC_CMD`, `NEXTCLOUD_USER` — toggle and command for `occ files:scan`.
-- `MUSIC_ROOT`, `DISCOVERY_DIR`, `VARIOUS_DIR`, `VARIOUS_ALBUMS_DIR` — library root and target folders.
-- `MAX_DOWNLOADS_PER_RUN`, `YADAL_MAX_FAILURES`, `YADAL_DELAY_*`, `YADAL_BATCH_*`, `CRON_SLEEP_MAX_SEC` — anti-ban limits and pacing.
-- `RETENTION_DAYS`, `MB_RETRY_DELAY_MINUTES` — cleanup age for unliked discovery tracks and MusicBrainz 503 backoff.
+### Other Installer Modes
 
-## Resources & Credits
-- `yadal` by **tomkoid** (Codeberg): https://codeberg.org/tomkoid/yadal — huge thanks to the author for the CLI tool and documentation.
-- Navidrome: https://www.navidrome.org/
-- ListenBrainz: https://listenbrainz.org/
-- MusicBrainz: https://musicbrainz.org/
-- Nextcloud: https://nextcloud.com/
+```bash
+sudo ./install.sh --check          # Dry-run diagnostics (no changes)
+sudo ./install.sh --update         # Update code & units, keep .env/sessions/caches
+sudo ./install.sh --reconfigure    # Re-enter all variables without reinstalling packages
+sudo ./install.sh --lang <code>    # Switch global locale (en|de|es|ru|uk|zh|ja)
+```
 
-## Disclaimers
-- **Vibe-coded project:** This codebase and installer were largely assembled with AI assistance ("vibecoded"). Review scripts, permissions, and Nginx changes before running them in production.
-- **Legal & ToS notice:** Downloading media from TIDAL may violate TIDAL Terms of Service or local copyright laws. You are solely responsible for how you deploy and use this software.
+## Full Documentation
+
+| Language | File |
+| --- | --- |
+| **English** | [README.en.md](README.en.md) |
+| **Deutsch** | [README.de.md](README.de.md) |
+| **Español** | [README.es.md](README.es.md) |
+| **Русский** | [README.ru.md](README.ru.md) |
+| **Українська** | [README.uk.md](README.uk.md) |
+| **中文** | [README.zh.md](README.zh.md) |
+| **日本語** | [README.ja.md](README.ja.md) |
+
+## Key Features
+
+- **50/50 Rotation:** Maintains three `Daily Discovery` playlists mixing local library tracks with new ListenBrainz / MusicBrainz / TIDAL recommendations.
+- **Feedback Loop:** Moves starred tracks from `DailyDiscovery` to `Various` and removes unliked tracks older than `RETENTION_DAYS`.
+- **Anti-Ban & Caching:** Random delays, batch pauses, download caps, circuit breaker, multi-account session rotation, and a background MusicBrainz cache prefetcher (`mb_prefetch.py`).
+- **Web Control Panel:** Retro desktop-style FastAPI interface with live logs (smart scroll + auto-refresh toggle), 3 `yadal` naming profiles, ZIP export, and 7-language UI + logs.
+
+## Credits & Disclaimers
+
+- Powered by [`yadal`](https://codeberg.org/tomkoid/yadal) by **tomkoid** — huge thanks to the author for the CLI tool and documentation.
+- Also integrates with [Navidrome](https://www.navidrome.org/), [ListenBrainz](https://listenbrainz.org/), [MusicBrainz](https://musicbrainz.org/), and [Nextcloud](https://nextcloud.com/).
+- **Vibe-coded project:** This repository was largely built with AI assistance. Please review scripts, permissions, and Nginx changes before deploying in production.
+- **Legal notice:** Downloading media from TIDAL may violate TIDAL's Terms of Service or local copyright laws. You are solely responsible for your use of this software.
