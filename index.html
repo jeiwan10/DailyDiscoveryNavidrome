@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title data-i18n="title">Daily Discovery – Web Portal</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: Tahoma, Verdana, Arial, sans-serif; font-size: 11px; }
+  body {
+    background-color: #3a6ea5;
+    background-image: linear-gradient(180deg, #245edb 0%, #3a6ea5 60%, #2d5a8a 100%);
+    color: #000;
+    min-height: 100vh;
+    padding: 14px 10px 44px 10px;
+    overflow-x: hidden;
+  }
+  .desktop-icons {
+    position: fixed; top: 14px; left: 14px; display: flex; flex-direction: column; gap: 14px; z-index: 10;
+  }
+  .desktop-icon {
+    width: 78px; display: flex; flex-direction: column; align-items: center; text-align: center;
+    text-decoration: none; color: #fff; text-shadow: 1px 1px 2px rgba(0,0,0,0.85);
+    padding: 4px; border: 1px solid transparent; border-radius: 2px;
+  }
+  .desktop-icon:hover { background: rgba(255,255,255,0.18); border: 1px dotted rgba(255,255,255,0.7); }
+  .desktop-icon img, .desktop-icon svg {
+    width: 36px; height: 36px; margin-bottom: 4px; object-fit: contain;
+    filter: drop-shadow(1px 2px 2px rgba(0,0,0,0.45));
+  }
+  .desktop-icon span { font-size: 11px; line-height: 1.2; word-break: break-word; }
+  .window {
+    position: fixed; background-color: #ece9d8; border: 2px solid;
+    border-color: #ffffff #7a7a7a #7a7a7a #ffffff; box-shadow: 2px 2px 10px rgba(0,0,0,0.35);
+    max-width: 96vw; z-index: 100;
+  }
+  #main-window { width: 580px; left: 116px; top: 18px; }
+  #logs-window { width: 640px; left: 116px; top: 405px; z-index: 101; }
+  .window-header {
+    background: linear-gradient(to right, #0a246a 0%, #a6caf0 100%); color: #fff; font-weight: bold;
+    padding: 3px 5px 3px 7px; display: flex; align-items: center; justify-content: space-between;
+    cursor: move; touch-action: none; user-select: none;
+  }
+  .window-controls { display: flex; gap: 2px; }
+  .win-btn {
+    display: inline-block; width: 16px; height: 14px; background: #ece9d8;
+    border: 1px solid; border-color: #ffffff #7a7a7a #7a7a7a #ffffff;
+    color: #000; font-size: 9px; text-align: center; line-height: 12px; cursor: pointer;
+  }
+  .win-btn.disabled { color: #888; text-shadow: 1px 1px 0 #fff; cursor: default; pointer-events: none; }
+  .window-body { padding: 12px; }
+  .server-banner {
+    display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
+    border-bottom: 1px solid #d4d0c8; padding-bottom: 8px;
+  }
+  .banner-icon { width: 28px; height: 28px; fill: #003399; flex-shrink: 0; }
+  .banner-text { flex: 1; }
+  .banner-text h1 { font-size: 13px; color: #003399; margin-bottom: 1px; }
+  .banner-text p { color: #555; font-size: 10px; }
+  .lang-box { display: flex; align-items: center; gap: 4px; }
+  fieldset { border: 1px solid #a0a0a0; padding: 9px; margin-bottom: 10px; background: #f7f6f0; }
+  legend { padding: 0 4px; color: #003399; font-weight: bold; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .form-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .form-row label { width: 130px; flex-shrink: 0; }
+  .input-retro, .select-retro {
+    flex: 1; width: 100%; border: 2px solid; border-color: #7a7a7a #ffffff #ffffff #7a7a7a;
+    background: #fff; padding: 4px 6px; font-size: 11px; outline: none;
+  }
+  .lang-select {
+    border: 2px solid; border-color: #7a7a7a #ffffff #ffffff #7a7a7a;
+    background: #fff; padding: 2px 5px; font-size: 11px; cursor: pointer;
+  }
+  .input-retro:focus { background: #ffffe0; }
+  .btn-retro {
+    background-color: #ece9d8; border: 2px solid;
+    border-color: #ffffff #7a7a7a #7a7a7a #ffffff;
+    padding: 4px 12px; font-size: 11px; font-weight: bold; color: #000;
+    cursor: pointer; text-decoration: none; display: inline-block;
+  }
+  .btn-retro:active { border-color: #7a7a7a #ffffff #ffffff #7a7a7a; }
+  .log-box {
+    background: #ffffff; border: 2px solid; border-color: #7a7a7a #ffffff #ffffff #7a7a7a;
+    padding: 8px; height: 250px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+    user-select: text; -webkit-user-select: text; font-family: "Lucida Console", Consolas, monospace;
+    font-size: 11px; line-height: 1.35; color: #111; cursor: text;
+  }
+  .window-statusbar {
+    border-top: 1px solid #7a7a7a; background: #ece9d8; padding: 3px 8px;
+    font-size: 10px; color: #555; display: flex; justify-content: space-between;
+  }
+  .taskbar {
+    position: fixed; bottom: 0; left: 0; width: 100%; height: 28px;
+    background: #ece9d8; border-top: 2px solid #fff; display: flex; align-items: center;
+    gap: 4px; padding: 2px 6px; z-index: 1000; user-select: none;
+  }
+  .taskbar-item {
+    display: flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+    background: #ece9d8; border: 2px solid; border-color: #ffffff #7a7a7a #7a7a7a #ffffff;
+    font-size: 11px; cursor: pointer;
+  }
+  .taskbar-item.active { background: #ded9cd; border-color: #7a7a7a #ffffff #ffffff #7a7a7a; font-weight: bold; }
+  .taskbar-tray {
+    margin-left: auto; border: 1px solid; border-color: #7a7a7a #ffffff #ffffff #7a7a7a;
+    padding: 2px 8px; font-size: 10px; height: 20px; display: flex; align-items: center;
+  }
+  #zipBox { margin-top: 8px; font-weight: bold; color: #003399; }
+  @media (max-width: 720px) {
+    .desktop-icons { position: static; flex-direction: row; flex-wrap: wrap; justify-content: center; margin-bottom: 12px; }
+    .window { position: static !important; width: 100% !important; margin: 0 auto 12px auto; }
+    .server-banner { flex-wrap: wrap; }
+    .form-row { flex-direction: column; align-items: stretch; }
+    .form-row label { width: auto; }
+    .input-retro, .select-retro { font-size: 16px; padding: 6px; }
+    .btn-retro { width: 100%; text-align: center; }
+  }
+</style>
+</head>
+<body>
+  <div class="desktop-icons">
+    <a class="desktop-icon nc-only" href="https://nextcloud.com/" target="_blank" rel="noopener noreferrer">
+      <img src="https://nextcloud.com/favicon.ico" alt="Nextcloud" referrerpolicy="no-referrer"
+           onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+      <svg style="display:none;" viewBox="0 0 24 24" fill="#0082c9"><circle cx="12" cy="12" r="9"/></svg>
+      <span>Nextcloud</span>
+    </a>
+    <a class="desktop-icon" href="https://www.navidrome.org/" target="_blank" rel="noopener noreferrer">
+      <img src="https://www.navidrome.org/favicon.ico" alt="Navidrome" referrerpolicy="no-referrer"
+           onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+      <svg style="display:none;" viewBox="0 0 24 24" fill="#ffffff"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 13a3 3 0 1 1 3-3 3 3 0 0 1-3 3z"/></svg>
+      <span>Navidrome</span>
+    </a>
+    <a class="desktop-icon" href="https://tidal.com/" target="_blank" rel="noopener noreferrer">
+      <img src="https://tidal.com/favicon.ico" alt="TIDAL" referrerpolicy="no-referrer"
+           onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+      <svg style="display:none;" viewBox="0 0 24 24" fill="#ffffff"><path d="M4 8l4-4 4 4-4 4zm8 0l4-4 4 4-4 4zm0 8l4-4 4 4-4 4zM8 12l4-4 4 4-4 4z"/></svg>
+      <span>TIDAL</span>
+    </a>
+    <a class="desktop-icon" href="https://listenbrainz.org/" target="_blank" rel="noopener noreferrer">
+      <img src="https://listenbrainz.org/static/img/favicon-32x32.png" alt="ListenBrainz" referrerpolicy="no-referrer"
+           onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+      <svg style="display:none;" viewBox="0 0 24 24" fill="#eb743b"><path d="M12 2l9 5v10l-9 5-9-5V7z"/></svg>
+      <span>ListenBrainz</span>
+    </a>
+  </div>
+
+  <div class="window" id="main-window" onmousedown="focusWindow('main-window')">
+    <div class="window-header" data-target="main-window">
+      <div data-i18n="win_main">📁 Daily Discovery – Control Portal</div>
+      <div class="window-controls">
+        <span class="win-btn" onclick="minimizeWindow('main-window')" data-i18n-title="minimize" title="Minimize">_</span>
+        <span class="win-btn disabled">□</span>
+        <span class="win-btn disabled">✕</span>
+      </div>
+    </div>
+    <div class="window-body">
+      <div class="server-banner">
+        <svg class="banner-icon" viewBox="0 0 24 24"><path d="M4 4h16v12H4zM2 18h20v2H2zM8 8h8v2H8zM6 14h2v2H6z"/></svg>
+        <div class="banner-text">
+          <h1 data-i18n="banner_title">Daily Discovery &amp; TIDAL Manager</h1>
+          <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal • Nextcloud occ</p>
+        </div>
+        <div class="lang-box">
+          <label for="lang-select" data-i18n="lang_label">Lang:</label>
+          <select id="lang-select" class="lang-select" onchange="setLanguage(this.value)">
+            <option value="en">English</option>
+            <option value="de">Deutsch</option>
+            <option value="es">Español</option>
+            <option value="ru">Русский</option>
+            <option value="uk">Українська</option>
+            <option value="zh">中文</option>
+            <option value="ja">日本語</option>
+          </select>
+        </div>
+      </div>
+      <fieldset>
+        <legend data-i18n="sec_playlists">Playlists</legend>
+        <div class="btn-row">
+          <button type="button" class="btn-retro" onclick="triggerRebuild(false)" data-i18n="btn_rebuild">Rebuild playlist</button>
+          <button type="button" class="btn-retro" onclick="triggerRebuild(true)" data-i18n="btn_init">Initialize all 3 (--init)</button>
+        </div>
+      </fieldset>
+      <fieldset class="nc-only" id="nc-fieldset">
+        <legend data-i18n="sec_nc">Nextcloud Scan (occ files:scan)</legend>
+        <div class="btn-row">
+          <button type="button" class="btn-retro" onclick="triggerScan('all')" data-i18n="btn_scan_all">Scan Nextcloud (all)</button>
+          <button type="button" class="btn-retro" onclick="triggerScan('music')">music</button>
+          <button type="button" class="btn-retro" onclick="triggerScan('various')">Various</button>
+          <button type="button" class="btn-retro" onclick="triggerScan('various_albums')">Various Albums</button>
+          <button type="button" class="btn-retro" onclick="triggerScan('discovery')">DailyDiscovery</button>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend data-i18n="sec_tidal">TIDAL Download (yadal)</legend>
+        <form id="dlForm">
+          <div class="form-row">
+            <label for="tidal-url" data-i18n="lbl_url">URL or ID:</label>
+            <input type="text" id="tidal-url" name="url" class="input-retro"
+                   data-i18n-placeholder="ph_url" placeholder="https://tidal.com/album/... or 582787486" required>
+          </div>
+          <div class="form-row">
+            <label for="tidal-target" data-i18n="lbl_target">Destination:</label>
+            <select id="tidal-target" name="target" class="select-retro">
+              <option value="various" data-i18n="opt_various">Various</option>
+              <option value="various_albums" data-i18n="opt_various_albums">Various Albums</option>
+              <option value="music" data-i18n="opt_music">music</option>
+              <option value="zip" data-i18n="opt_zip">Download ZIP (Artist - Album)</option>
+            </select>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn-retro" data-i18n="btn_download">Download »</button>
+          </div>
+        </form>
+        <div id="zipBox"></div>
+      </fieldset>
+    </div>
+    <div class="window-statusbar">
+      <span id="status-text" data-i18n="status_ready">Ready.</span>
+      <span>SSL • flock</span>
+    </div>
+  </div>
+
+  <div class="window" id="logs-window" onmousedown="focusWindow('logs-window')">
+    <div class="window-header" data-target="logs-window">
+      <div data-i18n="win_logs">📄 Execution Log (cron.log)</div>
+      <div class="window-controls">
+        <span class="win-btn" onclick="minimizeWindow('logs-window')" data-i18n-title="minimize" title="Minimize">_</span>
+        <span class="win-btn disabled">□</span>
+        <span class="win-btn disabled">✕</span>
+      </div>
+    </div>
+    <div class="window-body">
+      <div class="btn-row" style="margin-top:0; margin-bottom:8px;">
+        <button type="button" class="btn-retro" onclick="copyLogs()" data-i18n="btn_copy">Copy log</button>
+        <button type="button" class="btn-retro" onclick="downloadLogs()" data-i18n="btn_dl_log">Download .txt</button>
+        <button type="button" class="btn-retro" onclick="refreshLogs()" data-i18n="btn_refresh">Refresh</button>
+        <label style="display:flex; align-items:center; gap:4px; margin-left:auto; cursor:pointer;">
+          <input type="checkbox" id="autoScroll" checked> <span data-i18n="lbl_autoscroll">Auto-scroll</span>
+        </label>
+      </div>
+      <pre class="log-box" id="logs">Loading...</pre>
+    </div>
+    <div class="window-statusbar">
+      <span id="log-status" data-i18n="log_select_hint">Selection and copying enabled</span>
+      <span data-i18n="log_interval">Refresh: 2 sec</span>
+    </div>
+  </div>
+
+  <div class="taskbar">
+    <div class="taskbar-item active" id="tb-main-window" onclick="toggleWindow('main-window')" data-i18n="tb_main">📁 Daily Discovery</div>
+    <div class="taskbar-item active" id="tb-logs-window" onclick="toggleWindow('logs-window')" data-i18n="tb_logs">📄 Log Viewer</div>
+    <div class="taskbar-tray" id="tray-clock">00:00</div>
+  </div>
+
+<script>
+const SUPPORTED_LANGS = ["en", "de", "es", "ru", "uk", "zh", "ja"];
+const I18N = {
+  en: {
+    title: "Daily Discovery – Web Portal", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Execution Log (cron.log)",
+    minimize: "Minimize", banner_title: "Daily Discovery & TIDAL Manager",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
+    lang_label: "Lang:", sec_playlists: "Playlists", btn_rebuild: "Rebuild playlist", btn_init: "Initialize all 3 (--init)",
+    sec_nc: "Nextcloud Scan (occ files:scan)", btn_scan_all: "Scan Nextcloud (all)", sec_tidal: "TIDAL Download (yadal)",
+    lbl_url: "URL or ID:", ph_url: "https://tidal.com/album/... or 582787486", lbl_target: "Destination:",
+    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Download ZIP (Artist - Album)",
+    btn_download: "Download »", status_ready: "Ready.", status_running: "Running: ", btn_copy: "Copy log",
+    btn_dl_log: "Download .txt", btn_refresh: "Refresh", lbl_autoscroll: "Auto-scroll",
+    log_select_hint: "Selection and copying enabled", log_copied: "Log copied to clipboard.", log_copy_err: "Failed to copy log automatically.",
+    log_interval: "Refresh: 2 sec", log_empty: "(log is empty)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Log Viewer",
+    zip_download: "Download ", zip_error: "Download/packaging failed — check logs.", zip_building: "Downloading and building ZIP (job ",
+    job_started: "Background job started (job ", err_start: "Failed to start"
+  },
+  de: {
+    title: "Daily Discovery – Webportal", win_main: "📁 Daily Discovery – Steuerzentrale", win_logs: "📄 Ausführungsprotokoll (cron.log)",
+    minimize: "Minimieren", banner_title: "Daily Discovery & TIDAL Manager",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
+    lang_label: "Sprache:", sec_playlists: "Playlists", btn_rebuild: "Playlist neu erstellen", btn_init: "Alle 3 initialisieren (--init)",
+    sec_nc: "Nextcloud-Scan (occ files:scan)", btn_scan_all: "Nextcloud scannen (alle)", sec_tidal: "TIDAL-Download (yadal)",
+    lbl_url: "URL oder ID:", ph_url: "https://tidal.com/album/... oder 582787486", lbl_target: "Ziel:",
+    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "ZIP herunterladen (Interpret - Album)",
+    btn_download: "Herunterladen »", status_ready: "Bereit.", status_running: "Läuft: ", btn_copy: "Log kopieren",
+    btn_dl_log: ".txt speichern", btn_refresh: "Aktualisieren", lbl_autoscroll: "Autoscroll",
+    log_select_hint: "Markieren und Kopieren aktiviert", log_copied: "Log in Zwischenablage kopiert.", log_copy_err: "Automatisches Kopieren fehlgeschlagen.",
+    log_interval: "Intervall: 2 Sek.", log_empty: "(Log ist leer)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Log-Ansicht",
+    zip_download: "Herunterladen ", zip_error: "Download/Packen fehlgeschlagen — siehe Logs.", zip_building: "Lade herunter und erstelle ZIP (Job ",
+    job_started: "Hintergrundjob gestartet (Job ", err_start: "Start fehlgeschlagen"
+  },
+  es: {
+    title: "Daily Discovery – Portal Web", win_main: "📁 Daily Discovery – Panel de Control", win_logs: "📄 Registro de ejecución (cron.log)",
+    minimize: "Minimizar", banner_title: "Daily Discovery & TIDAL Manager",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
+    lang_label: "Idioma:", sec_playlists: "Listas", btn_rebuild: "Reconstruir lista", btn_init: "Inicializar las 3 (--init)",
+    sec_nc: "Escaneo de Nextcloud (occ files:scan)", btn_scan_all: "Escanear Nextcloud (todo)", sec_tidal: "Descarga de TIDAL (yadal)",
+    lbl_url: "URL o ID:", ph_url: "https://tidal.com/album/... o 582787486", lbl_target: "Destino:",
+    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Descargar ZIP (Artista - Álbum)",
+    btn_download: "Descargar »", status_ready: "Listo.", status_running: "Ejecutando: ", btn_copy: "Copiar registro",
+    btn_dl_log: "Descargar .txt", btn_refresh: "Actualizar", lbl_autoscroll: "Desplazamiento auto.",
+    log_select_hint: "Selección y copia activadas", log_copied: "Registro copiado al portapapeles.", log_copy_err: "No se pudo copiar automáticamente.",
+    log_interval: "Actualización: 2 s", log_empty: "(registro vacío)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Registros",
+    zip_download: "Descargar ", zip_error: "Error al descargar/empaquetar — revisa los registros.", zip_building: "Descargando y creando ZIP (tarea ",
+    job_started: "Tarea en segundo plano iniciada (tarea ", err_start: "Error al iniciar"
+  },
+  ru: {
+    title: "Daily Discovery – Веб-портал", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Журнал выполнения (cron.log)",
+    minimize: "Свернуть", banner_title: "Daily Discovery & TIDAL Manager",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
+    lang_label: "Язык:", sec_playlists: "Плейлисты", btn_rebuild: "Пересобрать плейлист", btn_init: "Инициализировать все 3 (--init)",
+    sec_nc: "Сканирование Nextcloud (occ files:scan)", btn_scan_all: "Сканировать Nextcloud (всё)", sec_tidal: "Загрузка с TIDAL (yadal)",
+    lbl_url: "Ссылка или ID:", ph_url: "https://tidal.com/album/... или 582787486", lbl_target: "Назначение:",
+    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Скачать ZIP (Исполнитель - Альбом)",
+    btn_download: "Скачать »", status_ready: "Готово.", status_running: "Выполняется: ", btn_copy: "Копировать лог",
+    btn_dl_log: "Скачать .txt", btn_refresh: "Обновить", lbl_autoscroll: "Автопрокрутка",
+    log_select_hint: "Выделение и копирование включены", log_copied: "Лог скопирован в буфер.", log_copy_err: "Не удалось скопировать лог автоматически.",
+    log_interval: "Обновление: 2 сек", log_empty: "(лог пуст)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Журнал логов",
+    zip_download: "Скачать ", zip_error: "Ошибка загрузки/упаковки — смотри окно логов.", zip_building: "Скачиваю и собираю ZIP (job ",
+    job_started: "Задача запущена в фоне (job ", err_start: "Ошибка запуска"
+  },
+  uk: {
+    title: "Daily Discovery – Вебпортал", win_main: "📁 Daily Discovery – Панель керування", win_logs: "📄 Журнал виконання (cron.log)",
+    minimize: "Згорнути", banner_title: "Daily Discovery & TIDAL Manager",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
+    lang_label: "Мова:", sec_playlists: "Плейлисти", btn_rebuild: "Перезібрати плейлист", btn_init: "Ініціалізувати всі 3 (--init)",
+    sec_nc: "Сканування Nextcloud (occ files:scan)", btn_scan_all: "Сканувати Nextcloud (усе)", sec_tidal: "Завантаження з TIDAL (yadal)",
+    lbl_url: "Посилання або ID:", ph_url: "https://tidal.com/album/... або 582787486", lbl_target: "Призначення:",
+    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Завантажити ZIP (Виконавець - Альбом)",
+    btn_download: "Завантажити »", status_ready: "Готово.", status_running: "Виконується: ", btn_copy: "Копіювати лог",
+    btn_dl_log: "Завантажити .txt", btn_refresh: "Оновити", lbl_autoscroll: "Автопрокрутка",
+    log_select_hint: "Виділення та копіювання увімкнено", log_copied: "Лог скопійовано в буфер.", log_copy_err: "Не вдалося скопіювати лог автоматично.",
+    log_interval: "Оновлення: 2 сек", log_empty: "(лог порожній)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Журнал логів",
+    zip_download: "Завантажити ", zip_error: "Помилка завантаження/пакування — дивіться логи.", zip_building: "Завантажую та збираю ZIP (job ",
+    job_started: "Задачу запущено у фоні (job ", err_start: "Помилка запуску"
+  },
+  zh: {
+    title: "Daily Discovery – 网页控制台", win_main: "📁 Daily Discovery – 控制面板", win_logs: "📄 执行日志 (cron.log)",
+    minimize: "最小化", banner_title: "Daily Discovery & TIDAL Manager",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
+    lang_label: "语言:", sec_playlists: "播放列表", btn_rebuild: "重建播放列表", btn_init: "初始化全部 3 个 (--init)",
+    sec_nc: "Nextcloud 扫描 (occ files:scan)", btn_scan_all: "扫描 Nextcloud（全部）", sec_tidal: "TIDAL 下载 (yadal)",
+    lbl_url: "链接或 ID:", ph_url: "https://tidal.com/album/... 或 582787486", lbl_target: "目标:",
+    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "下载 ZIP（艺术家 - 专辑）",
+    btn_download: "下载 »", status_ready: "就绪。", status_running: "正在运行: ", btn_copy: "复制日志",
+    btn_dl_log: "下载 .txt", btn_refresh: "刷新", lbl_autoscroll: "自动滚动",
+    log_select_hint: "已启用选择与复制", log_copied: "日志已复制到剪贴板。", log_copy_err: "无法自动复制日志。",
+    log_interval: "刷新: 2 秒", log_empty: "（日志为空）", tb_main: "📁 Daily Discovery", tb_logs: "📄 日志查看器",
+    zip_download: "下载 ", zip_error: "下载或打包失败 — 请查看日志。", zip_building: "正在下载并打包 ZIP (任务 ",
+    job_started: "后台任务已启动 (任务 ", err_start: "启动失败"
+  },
+  ja: {
+    title: "Daily Discovery – Webポータル", win_main: "📁 Daily Discovery – コントロールパネル", win_logs: "📄 実行ログ (cron.log)",
+    minimize: "最小化", banner_title: "Daily Discovery & TIDAL Manager",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
+    lang_label: "言語:", sec_playlists: "プレイリスト", btn_rebuild: "プレイリスト再構築", btn_init: "3つすべて初期化 (--init)",
+    sec_nc: "Nextcloudスキャン (occ files:scan)", btn_scan_all: "Nextcloudをスキャン（すべて）", sec_tidal: "TIDALダウンロード (yadal)",
+    lbl_url: "URL または ID:", ph_url: "https://tidal.com/album/... または 582787486", lbl_target: "保存先:",
+    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "ZIPをダウンロード（アーティスト - アルバム）",
+    btn_download: "ダウンロード »", status_ready: "準備完了。", status_running: "実行中: ", btn_copy: "ログをコピー",
+    btn_dl_log: ".txtを保存", btn_refresh: "更新", lbl_autoscroll: "自動スクロール",
+    log_select_hint: "選択とコピーが有効です", log_copied: "ログをクリップボードにコピーしました。", log_copy_err: "自動コピーに失敗しました。",
+    log_interval: "更新: 2秒", log_empty: "（ログは空です）", tb_main: "📁 Daily Discovery", tb_logs: "📄 ログビューア",
+    zip_download: "ダウンロード ", zip_error: "ダウンロード/圧縮に失敗しました — ログを確認してください。", zip_building: "ダウンロードしてZIP作成中 (ジョブ ",
+    job_started: "バックグラウンドジョブを開始しました (ジョブ ", err_start: "開始に失敗しました"
+  }
+};
+
+let currentLang = "en";
+let nextcloudEnabled = true;
+let lastRunning = false;
+let lastTask = "idle";
+let activeZipJob = null;
+let zTop = 105;
+
+function t(key) {
+  return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
+}
+function getCookie(name) {
+  const m = document.cookie.match(new RegExp("(?:^|; )" + name + "=([^;]*)"));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+function detectLanguage() {
+  const saved = (window.localStorage && localStorage.getItem("dd_lang")) || getCookie("dd_lang");
+  if (saved && SUPPORTED_LANGS.includes(saved)) return saved;
+  const candidates = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || "en"];
+  for (const raw of candidates) {
+    const base = String(raw).toLowerCase().split("-")[0];
+    if (SUPPORTED_LANGS.includes(base)) return base;
+  }
+  return "en";
+}
+function applyTranslations() {
+  document.documentElement.lang = currentLang;
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const k = el.getAttribute("data-i18n");
+    if (k === "banner_sub_full") el.textContent = nextcloudEnabled ? t("banner_sub_full") : t("banner_sub_short");
+    else el.textContent = t(k);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => { el.placeholder = t(el.getAttribute("data-i18n-placeholder")); });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.getAttribute("data-i18n-title")); });
+  document.getElementById("status-text").textContent = lastRunning ? (t("status_running") + lastTask) : t("status_ready");
+  document.getElementById("log-status").textContent = t("log_select_hint");
+}
+function setLanguage(lang) {
+  currentLang = SUPPORTED_LANGS.includes(lang) ? lang : "en";
+  try { localStorage.setItem("dd_lang", currentLang); } catch (e) {}
+  document.cookie = "dd_lang=" + encodeURIComponent(currentLang) + ";path=/;max-age=31536000;SameSite=Lax";
+  document.getElementById("lang-select").value = currentLang;
+  applyTranslations();
+}
+function focusWindow(id) { const el = document.getElementById(id); if (el) el.style.zIndex = ++zTop; }
+function minimizeWindow(id) { document.getElementById(id).style.display = "none"; document.getElementById("tb-" + id).classList.remove("active"); }
+function toggleWindow(id) {
+  const el = document.getElementById(id), tb = document.getElementById("tb-" + id);
+  if (el.style.display === "none") { el.style.display = "block"; tb.classList.add("active"); focusWindow(id); }
+  else minimizeWindow(id);
+}
+async function loadConfig() {
+  try {
+    const res = await fetch("./api/config");
+    if (!res.ok) return;
+    const cfg = await res.json();
+    nextcloudEnabled = Boolean(cfg.nextcloud_enabled);
+    if (!nextcloudEnabled) document.querySelectorAll(".nc-only").forEach((el) => { el.style.display = "none"; });
+    applyTranslations();
+  } catch (e) {}
+}
+async function copyLogs() {
+  const text = document.getElementById("logs").textContent || "";
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+    else {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
+    }
+    document.getElementById("log-status").textContent = t("log_copied");
+  } catch (e) { alert(t("log_copy_err")); }
+}
+function downloadLogs() {
+  const text = document.getElementById("logs").textContent || "";
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = "daily_discovery.log"; a.click(); URL.revokeObjectURL(url);
+}
+async function triggerRebuild(isInit) {
+  const res = await fetch("./api/rebuild?init=" + (isInit ? "1" : "0"), { method: "POST" });
+  const data = await res.json();
+  alert(data.message || data.detail);
+  refreshLogs();
+}
+async function triggerScan(scope) {
+  const res = await fetch("./api/nextcloud/scan?scope=" + encodeURIComponent(scope), { method: "POST" });
+  const data = await res.json();
+  alert(data.message || data.detail);
+  refreshLogs();
+}
+async function pollZipJob() {
+  if (!activeZipJob) return;
+  const res = await fetch("./api/tidal/status/" + encodeURIComponent(activeZipJob));
+  if (!res.ok) return;
+  const data = await res.json();
+  const box = document.getElementById("zipBox");
+  if (data.status === "ready") {
+    const name = data.zip_filename || "tidal_download.zip";
+    box.innerHTML = '<a class="btn-retro" href="./api/tidal/zip/' + encodeURIComponent(activeZipJob) + '">' + t("zip_download") + name + "</a>";
+    activeZipJob = null;
+  } else if (data.status === "error") {
+    box.textContent = t("zip_error");
+    activeZipJob = null;
+  }
+}
+async function refreshLogs() {
+  try {
+    const sel = window.getSelection();
+    const isSelectingInLogs = sel && sel.toString().length > 0 && document.getElementById("logs").contains(sel.anchorNode);
+    const res = await fetch("./api/logs");
+    if (!res.ok) return;
+    const data = await res.json();
+    lastRunning = Boolean(data.running);
+    lastTask = data.task || "idle";
+    document.getElementById("status-text").textContent = lastRunning ? (t("status_running") + lastTask) : t("status_ready");
+    if (!isSelectingInLogs) {
+      const pre = document.getElementById("logs");
+      const autoScroll = document.getElementById("autoScroll").checked;
+      pre.textContent = data.logs || t("log_empty");
+      if (autoScroll) pre.scrollTop = pre.scrollHeight;
+    }
+    await pollZipJob();
+  } catch (e) {}
+}
+document.getElementById("dlForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const res = await fetch("./api/tidal/download", { method: "POST", body: fd });
+  const data = await res.json();
+  if (!res.ok || !data.ok) { alert(data.message || data.detail || t("err_start")); return; }
+  const box = document.getElementById("zipBox");
+  if (data.target === "zip") { activeZipJob = data.job_id; box.textContent = t("zip_building") + data.job_id + ")..."; }
+  else box.textContent = t("job_started") + data.job_id + ").";
+  refreshLogs();
+});
+let activeDrag = null, dragOffsetX = 0, dragOffsetY = 0;
+document.querySelectorAll(".window-header").forEach((header) => {
+  header.addEventListener("mousedown", (e) => {
+    if (e.target.classList.contains("win-btn") || window.innerWidth <= 720) return;
+    const winId = header.getAttribute("data-target"), win = document.getElementById(winId);
+    focusWindow(winId);
+    const rect = win.getBoundingClientRect();
+    activeDrag = win; dragOffsetX = e.clientX - rect.left; dragOffsetY = e.clientY - rect.top;
+  });
+});
+document.addEventListener("mousemove", (e) => {
+  if (!activeDrag) return;
+  const maxX = Math.max(0, window.innerWidth - activeDrag.offsetWidth);
+  const maxY = Math.max(0, window.innerHeight - activeDrag.offsetHeight - 30);
+  activeDrag.style.left = Math.max(0, Math.min(e.clientX - dragOffsetX, maxX)) + "px";
+  activeDrag.style.top = Math.max(0, Math.min(e.clientY - dragOffsetY, maxY)) + "px";
+});
+document.addEventListener("mouseup", () => { activeDrag = null; });
+function updateClock() {
+  const now = new Date();
+  document.getElementById("tray-clock").textContent = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
+}
+setLanguage(detectLanguage());
+setInterval(updateClock, 1000); updateClock(); loadConfig(); refreshLogs(); setInterval(refreshLogs, 2000);
+</script>
+</body>
+</html>

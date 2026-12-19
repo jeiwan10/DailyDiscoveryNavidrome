@@ -1,0 +1,43 @@
+# Daily Discovery
+
+Автоматизированный портал открытия музыки и загрузки с TIDAL поверх Navidrome (Subsonic API), CF-рекомендаций ListenBrainz, `yadal` и опционального сканирования Nextcloud (`occ`).
+
+## Что делает
+- Ротирует три плейлиста `Daily Discovery` (`Daily Discovery 1–3`) в пропорции 50/50: локальная библиотека + новые треки через ListenBrainz / MusicBrainz / TIDAL.
+- Ограничивает число треков на исполнителя (`MAX_PER_ARTIST`), режет дубли и соблюдает антибан-паузы (`sleep`, паузы между пачками, лимиты, стоп-кран).
+- Обрабатывает фидбек: переносит лайкнутые треки из `DailyDiscovery` в `Various` и удаляет нелайкнутые старше `RETENTION_DAYS`.
+- Прогревает кэш MusicBrainz в фоне через `mb_prefetch.py` и systemd timer.
+- Даёт веб-морду на FastAPI (`web_panel.py` + `index.html`) с живыми логами, ручным сканированием, 3 профилями `yadal` (`config_single`, `config_album`, `config`) и выгрузкой в ZIP.
+
+## Что нужно сделать перед запуском
+1. Убедиться, что **Navidrome** (или другой сервер с Subsonic API) установлен, запущен и доступен.
+2. Зарегистрироваться на **ListenBrainz** (и при необходимости получить токен).
+3. Настроить обратный прокси (например, **Nginx**) с Basic Auth, если планируешь ходить в морду по HTTPS.
+4. Проверить права `www-data` на каталоги с музыкой.
+
+## Режимы установщика
+- `sudo ./install.sh` — полная интерактивная установка.
+- `sudo ./install.sh --check` — dry-run проверка без изменений на диске.
+- `sudo ./install.sh --update` — обновление скриптов, морды и юнитов с сохранением `.env`, сессий, состояния и кэшей.
+- `sudo ./install.sh --reconfigure` — перепрописывание переменных, антибана, очистки, шаблонов и Nginx.
+- `sudo ./install.sh --lang <en|de|es|ru|uk|zh|ja>` — глобальная смена локали, проверка/генерация UTF-8 локали и перезапуск сервиса.
+
+## Переменные `.env`
+- `UI_LANG`, `LANG`, `LC_ALL` — язык логов/веб-морды и системная UTF-8 локаль.
+- `NAVIDROME_URL`, `ND_USER`, `ND_PASS` — адрес и учётные данные Subsonic API.
+- `LISTENBRAINZ_USER`, `LISTENBRAINZ_TOKEN` — логин и токен ListenBrainz.
+- `MB_USER_AGENT` — контактный User-Agent по требованиям API ListenBrainz/MusicBrainz (хранится только локально в `.env`).
+- `WEB_USER`, `WEB_PASS`, `WEB_PORT` — логин/пароль и порт веб-морды (синхронизируется с `/etc/nginx/.htpasswd_discovery`).
+- `YADAL_BIN`, `YADAL_CMD_TEMPLATE`, `TIDAL_SESSION_FILES`, `TIDAL_COUNTRY` — бинарник `yadal`, шаблон команды, ротация PKCE-сессий и страна каталога.
+- `NEXTCLOUD_ENABLED`, `NEXTCLOUD_OCC_CMD`, `NEXTCLOUD_USER` — включение и команда `occ files:scan`.
+- `MUSIC_ROOT`, `DISCOVERY_DIR`, `VARIOUS_DIR`, `VARIOUS_ALBUMS_DIR` — пути к музыке.
+- `MAX_DOWNLOADS_PER_RUN`, `YADAL_MAX_FAILURES`, `YADAL_DELAY_*`, `YADAL_BATCH_*`, `CRON_SLEEP_MAX_SEC` — антибан-лимиты.
+- `RETENTION_DAYS`, `MB_RETRY_DELAY_MINUTES` — срок хранения нелайкнутых треков и пауза при 503 от MusicBrainz.
+
+## Ресурсы и благодарности
+- `yadal` от **tomkoid** (Codeberg): https://codeberg.org/tomkoid/yadal — спасибо автору за утилиту и документацию.
+- Navidrome: https://www.navidrome.org/ | ListenBrainz: https://listenbrainz.org/ | MusicBrainz: https://musicbrainz.org/ | Nextcloud: https://nextcloud.com/
+
+## Дисклеймеры
+- **Вайбкод:** Этот стек и установщик собраны в значительной степени с помощью ИИ. Перед боем обязательно проверь скрипты, права и правки Nginx.
+- **Легальность:** Скачивание контента с TIDAL может нарушать правила сервиса или законы об авторском праве. Вся ответственность лежит на пользователе.
