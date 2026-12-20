@@ -3,6 +3,7 @@ set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="/opt/daily_discovery"
+STATE_DIR="$APP_DIR/state"
 LOGS_DIR="$APP_DIR/logs"
 INSTALL_LOG_FILE="$LOGS_DIR/install.log"
 SVC_USER="navidrome"
@@ -183,22 +184,54 @@ ask_yn() {
 
 write_env_file() {
   local target="$1"
-  python3 - "$target" <<'PY'
-import os, sys
+  local example_path=""
+  local p
+  for p in "$SRC_DIR/.env.example" "$APP_DIR/.env.example"; do
+    if [[ -f "$p" ]]; then
+      example_path="$p"
+      break
+    fi
+  done
+
+  python3 - "$target" "$example_path" <<'PY'
+import os, re, sys
 from pathlib import Path
 
 target = Path(sys.argv[1])
-keys = [
+example = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+
+fallback_keys = [
     "SVC_USER", "UI_LANG", "LANG", "LC_ALL",
-    "NAVIDROME_URL", "ND_USER", "ND_PASS",
-    "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "MB_USER_AGENT", "SITE_URL",
+    "STATE_DIR", "STATE_FILE", "BLACKLIST_FILE", "MB_CACHE_FILE", "RETRY_QUEUE_FILE", "STATE_LOCK",
+    "NAVIDROME_URL", "ND_USER", "ND_PASS", "NOW_PLAYING_MAX_MINUTES", "SCAN_WAIT_SEC",
+    "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "LISTENBRAINZ_LIMIT",
+    "MB_USER_AGENT", "MB_CACHE_ONLY", "MB_PREFETCH_BATCH_SIZE", "MB_PREFETCH_SLEEP_SEC",
+    "MB_RETRY_DELAY_MINUTES", "SITE_URL",
     "WEB_USER", "WEB_PASS", "WEB_PORT",
-    "YADAL_BIN", "YADAL_QUALITY", "TIDAL_COUNTRY",
+    "YADAL_BIN", "YADAL_QUALITY", "TIDAL_COUNTRY", "TIDAL_TOKEN", "TIDAL_SESSION_FILES",
+    "YADAL_CONFIG_DIR", "YADAL_SINGLE_CONFIG_HOME", "YADAL_ALBUM_CONFIG_HOME",
+    "YADAL_CMD_TEMPLATE", "YADAL_SESSION_CMD_TEMPLATE",
+    "YADAL_TIMEOUT_SEC", "YADAL_DELAY_MIN_SEC", "YADAL_DELAY_MAX_SEC",
+    "YADAL_BATCH_SIZE", "YADAL_BATCH_PAUSE_MIN_SEC", "YADAL_BATCH_PAUSE_MAX_SEC",
+    "MAX_DOWNLOADS_PER_RUN", "YADAL_MAX_FAILURES", "MAX_RUN_MINUTES", "DRY_RUN_DOWNLOAD",
+    "TOTAL_TRACKS", "MAX_PER_ARTIST", "RETENTION_DAYS", "CRON_SLEEP_MAX_SEC",
+    "MUSIC_ROOT", "DISCOVERY_DIR", "VARIOUS_DIR", "VARIOUS_ALBUMS_DIR",
     "NEXTCLOUD_ENABLED", "NEXTCLOUD_OCC_CMD", "NEXTCLOUD_USER",
     "NC_PATH_MUSIC", "NC_PATH_DISCOVERY", "NC_PATH_VARIOUS", "NC_PATH_VARIOUS_ALBUMS",
-    "MUSIC_ROOT", "DISCOVERY_DIR", "VARIOUS_DIR", "VARIOUS_ALBUMS_DIR",
-    "RETENTION_DAYS", "MB_RETRY_DELAY_MINUTES", "CRON_SLEEP_MAX_SEC",
 ]
+
+existing_vals: dict[str, str] = {}
+if target.exists():
+    for raw in target.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            v = v[1:-1]
+        existing_vals[k] = v
 
 def esc_double(val: str) -> str:
     return (
@@ -209,9 +242,42 @@ def esc_double(val: str) -> str:
            .replace("\n", "\\n")
     )
 
-lines = [f'{k}="{esc_double(os.environ.get(k, ""))}"' for k in keys]
+def resolve_value(key: str, default_val: str) -> str:
+    if key in os.environ and os.environ[key] != "":
+        return os.environ[key]
+    if key in existing_vals and existing_vals[key] != "":
+        return existing_vals[key]
+    return os.environ.get(key, default_val)
+
+lines: list[str] = []
+seen_keys: set[str] = set()
+
+if example and example.exists():
+    key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+    for raw in example.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = key_re.match(raw.strip())
+        if not m:
+            lines.append(raw)
+            continue
+        k, default_raw = m.group(1), m.group(2).strip()
+        if len(default_raw) >= 2 and default_raw[0] == default_raw[-1] and default_raw[0] in ('"', "'"):
+            default_raw = default_raw[1:-1]
+        val = resolve_value(k, default_raw)
+        lines.append(f'{k}="{esc_double(val)}"')
+        seen_keys.add(k)
+
+for k in fallback_keys:
+    if k not in seen_keys:
+        val = resolve_value(k, "")
+        lines.append(f'{k}="{esc_double(val)}"')
+        seen_keys.add(k)
+
+for k, v in existing_vals.items():
+    if k not in seen_keys and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+        lines.append(f'{k}="{esc_double(v)}"')
+
 target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 PY
 }
 
@@ -402,8 +468,10 @@ run_check() {
   systemctl list-timers --no-pager discovery-mb-prefetch.timer 2>/dev/null || true
   echo "Log path: $LOGS_DIR/daily_discovery.log"
   echo "Install log: $INSTALL_LOG_FILE"
-  if [[ -f "$APP_DIR/mb_cache.json" ]]; then
-    echo "Cache: present ($(stat -c %y "$APP_DIR/mb_cache.json" 2>/dev/null || true))"
+  if [[ -f "$STATE_DIR/mb_cache.json" ]]; then
+    echo "Cache: present ($STATE_DIR/mb_cache.json, $(stat -c %y "$STATE_DIR/mb_cache.json" 2>/dev/null || true))"
+  elif [[ -f "$APP_DIR/mb_cache.json" ]]; then
+    echo "Cache: present ($APP_DIR/mb_cache.json, $(stat -c %y "$APP_DIR/mb_cache.json" 2>/dev/null || true))"
   else
     echo "Cache: missing"
   fi
@@ -438,7 +506,7 @@ run_remove() {
   echo "  - systemd: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
   echo "  - logrotate: /etc/logrotate.d/daily-discovery"
   echo "  - cron: daily_discovery.py for '${target_user}'"
-  echo "  - directory: ${APP_DIR} (.env, logs, cache, venv, install.sh)"
+  echo "  - directory: ${APP_DIR} (.env, logs, state, cache, venv, install.sh)"
   echo "  - untouched: music (${music_root_hint}), Nginx configs, ${HTPASSWD_FILE}"
   echo
 
@@ -1241,10 +1309,10 @@ PY
 }
 
 deploy_files_and_perms() {
-  mkdir -p "$APP_DIR" "$LOGS_DIR" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
+  mkdir -p "$APP_DIR" "$STATE_DIR" "$LOGS_DIR" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
   enable_install_log
   local f
-  for f in i18n.py daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh; do
+  for f in i18n.py daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh .env.example; do
     if [[ -f "$SRC_DIR/$f" ]]; then
       cp -f "$SRC_DIR/$f" "$APP_DIR/$f"
     fi
@@ -1252,21 +1320,21 @@ deploy_files_and_perms() {
   if [[ -f "$APP_DIR/install.sh" ]]; then
     chmod 0755 "$APP_DIR/install.sh"
   fi
+  for f in discovery_state.json discovery_blacklist.json mb_cache.json mb_retry_queue.json; do
+    if [[ -f "$APP_DIR/$f" && ! -f "$STATE_DIR/$f" ]]; then
+      mv -f "$APP_DIR/$f" "$STATE_DIR/$f"
+    fi
+  done
   chown -R root:root "$APP_DIR"
   chmod 0755 "$APP_DIR"
-  chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
+  chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$STATE_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
+  chmod 0750 "$STATE_DIR"
   chmod 0640 "$INSTALL_LOG_FILE" 2>/dev/null || true
   check_yadal_sessions || true
   if [[ -f "$APP_DIR/.env" ]]; then
     chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
     chmod 0600 "$APP_DIR/.env"
   fi
-  for f in "$APP_DIR/discovery_state.json" "$APP_DIR/discovery_blacklist.json" "$APP_DIR/mb_cache.json"; do
-    if [[ -f "$f" ]]; then
-      chown "$SVC_USER:$SVC_GROUP" "$f"
-      chmod 0660 "$f"
-    fi
-  done
 }
 
 setup_venv() {
@@ -1342,6 +1410,11 @@ collect_env() {
   naming_menu "$audio_quality"
 
   export SVC_USER UI_LANG LANG="$SYS_LOCALE" LC_ALL="$SYS_LOCALE"
+  export STATE_DIR="$STATE_DIR"
+  export STATE_FILE="$STATE_DIR/discovery_state.json"
+  export BLACKLIST_FILE="$STATE_DIR/discovery_blacklist.json"
+  export MB_CACHE_FILE="$STATE_DIR/mb_cache.json"
+  export RETRY_QUEUE_FILE="$STATE_DIR/mb_retry_queue.json"
   export NAVIDROME_URL="$nd_url" ND_USER="$nd_user" ND_PASS="$nd_pass"
   export LISTENBRAINZ_USER="$lb_user" LISTENBRAINZ_TOKEN="$lb_token" MB_USER_AGENT="$mb_ua" SITE_URL="$SITE_URL_INPUT"
   export WEB_USER="$web_user" WEB_PASS="$web_pass" WEB_PORT="$web_port"
@@ -1403,7 +1476,7 @@ ExecStart=${APP_DIR}/venv/bin/uvicorn web_panel:app --host 127.0.0.1 --port ${we
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
-ReadWritePaths=${LOGS_DIR} ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album ${APP_DIR}/.env /tmp ${music_root}
+ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album ${APP_DIR}/.env /tmp ${music_root}
 
 [Install]
 WantedBy=multi-user.target

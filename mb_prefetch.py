@@ -1,33 +1,23 @@
 #!/usr/bin/env python3
-from __future__ import annotations
-
 import argparse
-import email.utils
-import fcntl
 import json
 import os
-import sys
+import random
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from i18n import tr
 
-APP_DIR = Path(__file__).resolve().parent
-LOGS_DIR = APP_DIR / "logs"
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
-LOCK_FILE = Path("/tmp/daily_discovery.lock")
-CACHE_FILE = APP_DIR / "mb_cache.json"
+SCRIPT_DIR = Path(__file__).resolve().parent
+
 
 def _split_env_value_and_comment(raw: str) -> str:
     in_single = False
     in_double = False
     escaped = False
     out: list[str] = []
-
     for ch in raw:
         if escaped:
             out.append(ch)
@@ -45,12 +35,9 @@ def _split_env_value_and_comment(raw: str) -> str:
             in_double = not in_double
             out.append(ch)
             continue
-        if ch == "#" and not in_single and not in_double:
-            # Комментарий вне кавычек (если перед ним пробел/таб или начало строки)
-            if not out or out[-1].isspace():
-                break
+        if ch == "#" and not in_single and not in_double and (not out or out[-1].isspace()):
+            break
         out.append(ch)
-
     return "".join(out).strip()
 
 
@@ -62,15 +49,13 @@ def _unquote_env_value(raw: str) -> str:
         if quote == '"':
             buf: list[str] = []
             i = 0
+            mapping = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
             while i < len(inner):
                 ch = inner[i]
-                if ch == "\\" and i + 1 < len(inner):
-                    nxt = inner[i + 1]
-                    mapping = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
-                    if nxt in mapping:
-                        buf.append(mapping[nxt])
-                        i += 2
-                        continue
+                if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in mapping:
+                    buf.append(mapping[inner[i + 1]])
+                    i += 2
+                    continue
                 buf.append(ch)
                 i += 1
             return "".join(buf)
@@ -78,10 +63,10 @@ def _unquote_env_value(raw: str) -> str:
     return val
 
 
-def load_env_file(path: Path, *, override: bool = True) -> None:
-    if not path.exists():
+def load_env_file(env_path: Path = SCRIPT_DIR / ".env", *, override: bool = True) -> None:
+    if not env_path.exists():
         return
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -93,148 +78,184 @@ def load_env_file(path: Path, *, override: bool = True) -> None:
         if override or key not in os.environ:
             os.environ[key] = val
 
-load_env_file(APP_DIR / ".env")
-UI_LANG = os.environ.get("UI_LANG", "en")
+
+load_env_file()
+
+STATE_DIR = Path(os.getenv("STATE_DIR", str(SCRIPT_DIR / "state")))
+
+CONFIG = {
+    "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", "").strip(),
+    "listenbrainz_token": os.getenv("LISTENBRAINZ_TOKEN", "").strip(),
+    "listenbrainz_limit": int(os.getenv("LISTENBRAINZ_LIMIT", "150")),
+    "mb_cache_file": Path(os.getenv("MB_CACHE_FILE", str(STATE_DIR / "mb_cache.json"))),
+    "retry_queue_file": Path(os.getenv("RETRY_QUEUE_FILE", str(STATE_DIR / "mb_retry_queue.json"))),
+    "batch_size": int(os.getenv("MB_PREFETCH_BATCH_SIZE", "25")),
+    "sleep_sec": float(os.getenv("MB_PREFETCH_SLEEP_SEC", "1.6")),
+    "retry_delay_minutes": int(os.getenv("MB_RETRY_DELAY_MINUTES", "10")),
+    "user_agent": os.getenv("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)"),
+}
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-
-
-def load_cache() -> dict[str, Any]:
-    default = {"entries": {}, "queue": [], "backoff_until": 0.0}
-    if not CACHE_FILE.exists():
-        return default
+def atomic_write_json(target: Path, payload: object) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
     try:
-        data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("invalid root")
-        data.setdefault("entries", {})
-        data.setdefault("queue", [])
-        data.setdefault("backoff_until", 0.0)
-        return data
-    except Exception:
-        backup = CACHE_FILE.with_name(f"mb_cache.json.corrupt.{int(time.time())}")
-        try:
-            CACHE_FILE.replace(backup)
-        except OSError:
-            pass
-        return default
-
-
-def parse_retry_after(header_val: str | None, fallback_sec: float) -> float:
-    if not header_val:
-        return fallback_sec
-    try:
-        return max(1.0, float(header_val))
-    except ValueError:
-        try:
-            dt = email.utils.parsedate_to_datetime(header_val)
-            return max(1.0, dt.timestamp() - time.time())
-        except Exception:
-            return fallback_sec
-
-
-def fetch_mb_recording(mbid: str, ua: str, backoff_min: float) -> tuple[str, dict[str, Any] | None, float]:
-    url = f"https://musicbrainz.org/ws/2/recording/{mbid}?inc=isrcs&fmt=json"
-    req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            isrcs = payload.get("isrcs") or []
-            return "ok", {"isrcs": isrcs, "checked_at": time.time()}, 0.0
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return "not_found", {"isrcs": [], "checked_at": time.time(), "missing": True}, 0.0
-        if exc.code in (429, 503):
-            wait = parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None, backoff_min * 60.0)
-            return "retry", None, wait
-        return "retry", None, backoff_min * 60.0
-    except Exception:
-        return "retry", None, backoff_min * 60.0
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Prefetch MusicBrainz cache")
-    parser.add_argument("--force", action="store_true", help="Ignore backoff timer")
-    parser.add_argument("--batch-size", type=int, default=25)
-    args = parser.parse_args()
-
-    fh = LOCK_FILE.open("w", encoding="utf-8")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print(tr("pf_locked", UI_LANG), flush=True)
-        return 0
-
-    try:
-        cache = load_cache()
-        now = time.time()
-        backoff_min = float(os.environ.get("MB_RETRY_DELAY_MINUTES", "15"))
-        if not args.force and cache.get("backoff_until", 0.0) > now:
-            until = datetime.fromtimestamp(cache["backoff_until"], tz=timezone.utc).isoformat()
-            print(tr("pf_paused", UI_LANG, until=until), flush=True)
-            return 0
-
-        lb_user = os.environ.get("LISTENBRAINZ_USER", "").strip()
-        if not lb_user and not cache.get("queue"):
-            print(tr("pf_no_lb_user", UI_LANG), flush=True)
-            print(tr("pf_source_summary", UI_LANG, src="listenbrainz", fetched=0, queued=0, status="skipped"), flush=True)
-            return 0
-
-        ua = os.environ.get("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)")
-        queue: list[str] = []
-        seen_q: set[str] = set()
-        for m in cache.get("queue") or []:
-            if m not in seen_q:
-                seen_q.add(m)
-                queue.append(m)
-
-        retries = 0
-        errors = 0
-        processed = 0
-        remaining: list[str] = []
-
-        try:
-            for idx, mbid in enumerate(queue[: args.batch_size], start=1):
-                status, entry, wait_sec = fetch_mb_recording(mbid, ua, backoff_min)
-                processed += 1
-                if status == "ok" and entry is not None:
-                    cache["entries"][mbid] = entry
-                elif status == "not_found" and entry is not None:
-                    cache["entries"][mbid] = entry
-                else:
-                    retries += 1
-                    errors += 1
-                    if mbid not in remaining:
-                        remaining.append(mbid)
-                    if wait_sec > 0:
-                        cache["backoff_until"] = max(cache.get("backoff_until", 0.0), time.time() + wait_sec)
-                        remaining.extend([x for x in queue[idx : args.batch_size] if x not in remaining])
-                        break
-                if idx % 10 == 0:
-                    cached_cnt = len(cache["entries"])
-                    print(tr("pf_progress", UI_LANG, done=idx, total=min(len(queue), args.batch_size), cached=cached_cnt, errors=errors), flush=True)
-                time.sleep(1.1)
-        finally:
-            leftover = remaining + [x for x in queue[processed:] if x not in remaining]
-            cache["queue"] = leftover
-            atomic_write_json(CACHE_FILE, cache)
-
-        cached_total = len(cache["entries"])
-        with_isrc = sum(1 for v in cache["entries"].values() if isinstance(v, dict) and v.get("isrcs"))
-        print(tr("pf_done", UI_LANG, cached=cached_total, with_isrc=with_isrc, pending=len(cache["queue"]), retries=retries), flush=True)
-        return 0 if retries == 0 else 1
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
     finally:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        fh.close()
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def load_cache(path: Path) -> dict[str, dict]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def load_queue(path: Path) -> dict:
+    if not path.exists():
+        return {"retry_after": 0.0, "retry_streak": 0, "mbids": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "retry_after": float(data.get("retry_after", 0.0)),
+                "retry_streak": int(data.get("retry_streak", 0)),
+                "mbids": [str(x).strip() for x in (data.get("mbids") or []) if str(x).strip()],
+            }
+    except Exception:
+        pass
+    return {"retry_after": 0.0, "retry_streak": 0, "mbids": []}
+
+
+def fetch_listenbrainz_mbids(username: str, token: str, limit: int, ua: str) -> list[str]:
+    if not username:
+        return []
+    url = f"https://api.listenbrainz.org/1/cf/recommendation/user/{username}/recording?count={limit}"
+    headers = {"User-Agent": ua, "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Token {token}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+    if status == 204 or not raw:
+        print(tr("pf_lb_empty", status=status, user=username), flush=True)
+        return []
+    if "json" not in ctype or raw.lstrip().startswith("<"):
+        print(tr("pf_lb_non_json", ctype=ctype or "unknown"), flush=True)
+        return []
+    return [str(i["recording_mbid"]).strip() for i in json.loads(raw).get("payload", {}).get("mbids", []) if i.get("recording_mbid")]
+
+
+def resolve_recording(mbid: str, ua: str) -> dict | None:
+    url = f"https://musicbrainz.org/ws/2/recording/{mbid}?inc=artist-credits+isrcs&fmt=json"
+    headers = {"User-Agent": ua, "Accept": "application/json"}
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                if not raw or "json" not in (resp.headers.get("Content-Type") or "").lower() or raw.lstrip().startswith("<"):
+                    return None
+                rec = json.loads(raw)
+                break
+        except urllib.error.HTTPError as exc:
+            ra = exc.headers.get("Retry-After") if exc.headers else None
+            try:
+                wait_sec = float(ra) if ra is not None else (2 ** attempt) * 2.0
+            except ValueError:
+                wait_sec = (2 ** attempt) * 2.0
+            if exc.code == 503 and exc.headers and exc.headers.get("x-ratelimit-who") == "global":
+                raise RuntimeError(f"GLOBAL_503:{wait_sec}")
+            if exc.code in (429, 503, 502, 504) and attempt < 2:
+                time.sleep(max(1.0, wait_sec) + random.uniform(0.2, 0.8))
+                continue
+            return None
+        except Exception:
+            if attempt < 2:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            return None
+    else:
+        return None
+    title = (rec.get("title") or "").strip()
+    credits = rec.get("artist-credit") or []
+    artist = (credits[0].get("name") or (credits[0].get("artist") or {}).get("name") or "").strip() if credits else ""
+    isrcs = [c.strip() for c in (rec.get("isrcs") or []) if c and c.strip()]
+    return {"artist": artist, "title": title, "isrcs": isrcs} if artist and title else None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+    cache_path, queue_path = CONFIG["mb_cache_file"], CONFIG["retry_queue_file"]
+    cache, queue, now = load_cache(cache_path), load_queue(queue_path), time.time()
+    if not args.force and now < queue["retry_after"] and queue["mbids"]:
+        print(tr("pf_paused", mins=int((queue["retry_after"] - now) / 60), count=len(queue["mbids"])), flush=True)
+        return
+    candidates, seen = [], set()
+    for m in queue["mbids"]:
+        if m not in seen:
+            seen.add(m); candidates.append(m)
+    try:
+        for m in fetch_listenbrainz_mbids(CONFIG["listenbrainz_user"], CONFIG["listenbrainz_token"], CONFIG["listenbrainz_limit"], CONFIG["user_agent"]):
+            if m not in seen:
+                seen.add(m); candidates.append(m)
+    except Exception as exc:
+        print(tr("pf_lb_err", err=exc), flush=True)
+    pending = [m for m in candidates if m not in cache]
+    if not pending:
+        print(tr("pf_actual", count=len(cache)), flush=True)
+        atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": []})
+        return
+    batch, rest = pending[:CONFIG["batch_size"]], pending[CONFIG["batch_size"]:]
+    added, cache_dirty, retry_gap, idx = 0, False, max(CONFIG["sleep_sec"], 1.6), 0
+    print(tr("pf_start", cached=len(cache), batch=len(batch), total=len(pending)), flush=True)
+    while idx < len(batch):
+        mbid, tries, entry, hit_backoff = batch[idx], 0, None, False
+        while True:
+            try:
+                entry = resolve_recording(mbid, CONFIG["user_agent"])
+                break
+            except RuntimeError as exc:
+                if not str(exc).startswith("GLOBAL_503:"):
+                    raise
+                tries += 1
+                if tries < 3:
+                    print(tr("pf_503_retry", mbid=mbid, n=tries, gap=retry_gap), flush=True)
+                    time.sleep(retry_gap)
+                    continue
+                streak = 1 if added > 0 else int(queue.get("retry_streak", 0)) + 1
+                delay_min = min(60, CONFIG["retry_delay_minutes"] * (2 ** (streak - 1)))
+                remaining = batch[idx:] + rest
+                atomic_write_json(queue_path, {"retry_after": time.time() + delay_min * 60, "retry_streak": streak, "mbids": remaining})
+                print(tr("pf_503_defer", streak=streak, count=len(remaining), mins=delay_min), flush=True)
+                hit_backoff = True
+                break
+        if hit_backoff:
+            break
+        if entry:
+            cache[mbid] = entry; cache_dirty = True; added += 1
+        idx += 1
+        if CONFIG["sleep_sec"] > 0:
+            time.sleep(CONFIG["sleep_sec"])
+    else:
+        atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": rest})
+    if cache_dirty:
+        atomic_write_json(cache_path, cache)
+    print(tr("pf_done", added=added, total=len(cache)), flush=True)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

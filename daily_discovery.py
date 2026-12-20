@@ -1,35 +1,29 @@
 #!/usr/bin/env python3
-from __future__ import annotations
-
 import argparse
-import fcntl
 import hashlib
 import json
 import os
 import random
+import re
+import shlex
 import shutil
-import sys
+import subprocess
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from urllib.parse import urlencode
 
 from i18n import tr
 
-APP_DIR = Path(__file__).resolve().parent
-LOGS_DIR = APP_DIR / "logs"
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
-LOCK_FILE = Path("/tmp/daily_discovery.lock")
+SCRIPT_DIR = Path(__file__).resolve().parent
+
 
 def _split_env_value_and_comment(raw: str) -> str:
     in_single = False
     in_double = False
     escaped = False
     out: list[str] = []
-
     for ch in raw:
         if escaped:
             out.append(ch)
@@ -47,12 +41,9 @@ def _split_env_value_and_comment(raw: str) -> str:
             in_double = not in_double
             out.append(ch)
             continue
-        if ch == "#" and not in_single and not in_double:
-            # Комментарий вне кавычек (если перед ним пробел/таб или начало строки)
-            if not out or out[-1].isspace():
-                break
+        if ch == "#" and not in_single and not in_double and (not out or out[-1].isspace()):
+            break
         out.append(ch)
-
     return "".join(out).strip()
 
 
@@ -64,15 +55,13 @@ def _unquote_env_value(raw: str) -> str:
         if quote == '"':
             buf: list[str] = []
             i = 0
+            mapping = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
             while i < len(inner):
                 ch = inner[i]
-                if ch == "\\" and i + 1 < len(inner):
-                    nxt = inner[i + 1]
-                    mapping = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
-                    if nxt in mapping:
-                        buf.append(mapping[nxt])
-                        i += 2
-                        continue
+                if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in mapping:
+                    buf.append(mapping[inner[i + 1]])
+                    i += 2
+                    continue
                 buf.append(ch)
                 i += 1
             return "".join(buf)
@@ -80,10 +69,10 @@ def _unquote_env_value(raw: str) -> str:
     return val
 
 
-def load_env_file(path: Path, *, override: bool = True) -> None:
-    if not path.exists():
+def load_env_file(env_path: Path = SCRIPT_DIR / ".env", *, override: bool = True) -> None:
+    if not env_path.exists():
         return
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -95,437 +84,683 @@ def load_env_file(path: Path, *, override: bool = True) -> None:
         if override or key not in os.environ:
             os.environ[key] = val
 
-load_env_file(APP_DIR / ".env")
-UI_LANG = os.environ.get("UI_LANG", "en")
+
+load_env_file()
+
+STATE_DIR = Path(os.getenv("STATE_DIR", str(SCRIPT_DIR / "state")))
+
+PLAYLIST_SLOTS = [
+    "Daily Discovery 1",
+    "Daily Discovery 2",
+    "Daily Discovery 3",
+]
 
 
-def log_line(msg: str, log_path: Path | None = None) -> None:
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    line = f"[{ts}] {msg}"
-    print(line, flush=True)
-    target = log_path or (LOGS_DIR / "daily_discovery.log")
+def parse_session_files(raw: str) -> list[str]:
+    if not raw:
+        return []
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+NEXTCLOUD_ENABLED = os.getenv("NEXTCLOUD_ENABLED", "1") == "1"
+
+CONFIG = {
+    "navidrome_url": os.getenv("NAVIDROME_URL", "http://127.0.0.1:4533"),
+    "nd_user": os.getenv("ND_USER", "admin"),
+    "nd_pass": os.getenv("ND_PASS", "password"),
+    "now_playing_max_minutes": int(os.getenv("NOW_PLAYING_MAX_MINUTES", "15")),
+    "scan_wait_sec": int(os.getenv("SCAN_WAIT_SEC", "10")),
+    "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", ""),
+    "listenbrainz_token": os.getenv("LISTENBRAINZ_TOKEN", "").strip(),
+    "listenbrainz_limit": int(os.getenv("LISTENBRAINZ_LIMIT", "150")),
+    "mb_cache_file": Path(os.getenv("MB_CACHE_FILE", str(STATE_DIR / "mb_cache.json"))),
+    "mb_user_agent": os.getenv("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)"),
+    "tidal_country": os.getenv("TIDAL_COUNTRY", "US"),
+    "tidal_token": os.getenv("TIDAL_TOKEN", "CzET4vdadNUFQ5JU"),
+    "tidal_session_files": parse_session_files(os.getenv("TIDAL_SESSION_FILES", "")),
+    "total_tracks": int(os.getenv("TOTAL_TRACKS", "150")),
+    "max_per_artist": int(os.getenv("MAX_PER_ARTIST", "3")),
+    "music_root": Path(os.getenv("MUSIC_ROOT", "/path/to/music")),
+    "discovery_dir": Path(os.getenv("DISCOVERY_DIR", "/path/to/music/DailyDiscovery")),
+    "various_dir": Path(os.getenv("VARIOUS_DIR", "/path/to/music/Various")),
+    "retention_days": int(os.getenv("RETENTION_DAYS", "30")),
+    "state_file": Path(os.getenv("STATE_FILE", str(STATE_DIR / "discovery_state.json"))),
+    "blacklist_file": Path(os.getenv("BLACKLIST_FILE", str(STATE_DIR / "discovery_blacklist.json"))),
+    "yadal_config_dir": Path(os.getenv("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))),
+    "yadal_single_config_home": Path(os.getenv("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))),
+    "nextcloud_enabled": NEXTCLOUD_ENABLED,
+    "nextcloud_occ_cmd": os.getenv("NEXTCLOUD_OCC_CMD", "").strip() if NEXTCLOUD_ENABLED else "",
+    "nextcloud_user": os.getenv("NEXTCLOUD_USER", "your_user"),
+    "yadal_cmd_template": os.getenv("YADAL_CMD_TEMPLATE", "/usr/local/bin/yadal download --output {outdir} {url}"),
+    "yadal_session_cmd_template": os.getenv(
+        "YADAL_SESSION_CMD_TEMPLATE",
+        "/usr/local/bin/yadal download --session-file {session_file} --output {outdir} {url}",
+    ),
+    "yadal_timeout_sec": int(os.getenv("YADAL_TIMEOUT_SEC", "120")),
+    "yadal_delay_min_sec": float(os.getenv("YADAL_DELAY_MIN_SEC", "5.0")),
+    "yadal_delay_max_sec": float(os.getenv("YADAL_DELAY_MAX_SEC", "20.0")),
+    "yadal_batch_size": int(os.getenv("YADAL_BATCH_SIZE", "6")),
+    "yadal_batch_pause_min_sec": float(os.getenv("YADAL_BATCH_PAUSE_MIN_SEC", "60.0")),
+    "yadal_batch_pause_max_sec": float(os.getenv("YADAL_BATCH_PAUSE_MAX_SEC", "79.0")),
+    "max_downloads_per_run": int(os.getenv("MAX_DOWNLOADS_PER_RUN", "20")),
+    "yadal_max_failures": int(os.getenv("YADAL_MAX_FAILURES", "3")),
+    "max_run_minutes": int(os.getenv("MAX_RUN_MINUTES", "45")),
+    "dry_run_download": os.getenv("DRY_RUN_DOWNLOAD", "0") == "1",
+}
+
+
+def atomic_write_json(target: Path, payload: object) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-    except OSError:
-        pass
-
-
-def archive_weekly_log(log_path: Path) -> Path | None:
-    if not log_path.exists() or log_path.stat().st_size == 0:
-        return None
-    stamp = datetime.now(timezone.utc).strftime("%Y-W%V_%Y%m%d")
-    archive_path = LOGS_DIR / f"weekly_{stamp}.log"
-    idx = 1
-    while archive_path.exists():
-        archive_path = LOGS_DIR / f"weekly_{stamp}_{idx}.log"
-        idx += 1
-    shutil.move(str(log_path), str(archive_path))
-    return archive_path
-
-
-def atomic_write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading_tid()}")
-    data = json.dumps(payload, ensure_ascii=False, indent=2)
-    with tmp.open("w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-
-
-def threading_tid() -> int:
-    try:
-        import threading
-        return threading.get_ident()
-    except Exception:
-        return os.getpid()
-
-
-def safe_read_json(path: Path, default: dict[str, Any], required_keys: tuple[str, ...] = ()) -> tuple[dict[str, Any], str | None]:
-    if not path.exists():
-        return dict(default), None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("root is not object")
-        for key in required_keys:
-            if key not in raw:
-                raise ValueError(f"missing key {key}")
-        return raw, None
-    except Exception as exc:
-        corrupt = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
-        try:
-            shutil.copy2(path, corrupt)
-        except OSError:
-            pass
-        return dict(default), str(corrupt)
-
-
-def validate_media_paths() -> tuple[bool, dict[str, Path], str]:
-    try:
-        retention = int(os.environ.get("RETENTION_DAYS", "30"))
-        if retention <= 0:
-            return False, {}, "RETENTION_DAYS must be positive"
-    except ValueError:
-        return False, {}, "RETENTION_DAYS invalid"
-
-    music_root_s = os.environ.get("MUSIC_ROOT", "").strip()
-    disc_s = os.environ.get("DISCOVERY_DIR", "").strip()
-    var_s = os.environ.get("VARIOUS_DIR", "").strip()
-    var_alb_s = os.environ.get("VARIOUS_ALBUMS_DIR", "").strip()
-    if not all([music_root_s, disc_s, var_s, var_alb_s]):
-        return False, {}, "missing media directory env vars"
-
-    root = Path(music_root_s).resolve()
-    disc = Path(disc_s).resolve()
-    var = Path(var_s).resolve()
-    var_alb = Path(var_alb_s).resolve()
-
-    if not root.is_absolute():
-        return False, {}, "MUSIC_ROOT must be absolute"
-    for name, p in [("DISCOVERY_DIR", disc), ("VARIOUS_DIR", var), ("VARIOUS_ALBUMS_DIR", var_alb)]:
-        if p == root or root not in p.parents:
-            return False, {}, f"{name} must be a strict subdirectory of MUSIC_ROOT"
-    dirs = [disc, var, var_alb]
-    if len({str(d) for d in dirs}) != len(dirs):
-        return False, {}, "media subdirectories must not overlap/duplicate"
-    return True, {"root": root, "discovery": disc, "various": var, "various_albums": var_alb}, "ok"
-
-
-def is_safe_child_file(path: Path, root: Path) -> tuple[bool, str]:
-    if path.is_symlink():
-        return False, "symlink rejected"
-    try:
-        resolved = path.resolve(strict=True)
-    except OSError:
-        return False, "missing/unresolvable"
-    if resolved == root or root not in resolved.parents:
-        return False, "escapes root"
-    if not resolved.is_file():
-        return False, "not a regular file"
-    return True, "ok"
-
-
-def unique_dest_path(dest_dir: Path, filename: str) -> Path:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    candidate = dest_dir / filename
-    if not candidate.exists():
-        return candidate
-    stem = candidate.stem
-    suffix = candidate.suffix
-    i = 1
-    while True:
-        alt = dest_dir / f"{stem} (dup {i}){suffix}"
-        if not alt.exists():
-            return alt
-        i += 1
-
-
-class SubsonicClient:
-    def __init__(self, base_url: str, user: str, password: str) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.user = user
-        self.password = password
-
-    def call(self, endpoint: str, params: dict[str, Any] | None = None) -> tuple[str, dict[str, Any] | None, str]:
-        if not self.base_url or not self.user or not self.password:
-            return "error", None, "missing Subsonic credentials"
-        salt = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
-        token = hashlib.md5((self.password + salt).encode("utf-8")).hexdigest()
-        q = {
-            "u": self.user,
-            "t": token,
-            "s": salt,
-            "v": "1.16.1",
-            "c": "DailyDiscovery",
-            "f": "json",
-        }
-        if params:
-            q.update({k: str(v) for k, v in params.items()})
-        url = f"{self.base_url}/rest/{endpoint}.view?{urllib.parse.urlencode(q)}"
-        req = urllib.request.Request(url, headers={"User-Agent": os.environ.get("MB_USER_AGENT", "DailyDiscovery/1.0")})
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403):
-                return "auth_error", None, f"HTTP {exc.code}"
-            return "error", None, f"HTTP {exc.code}"
-        except Exception as exc:
-            return "error", None, str(exc)
-
-        sub = data.get("subsonic-response", {})
-        if sub.get("status") != "ok":
-            err = sub.get("error", {})
-            code = err.get("code", 0)
-            if code in (40, 41, 50):
-                return "auth_error", None, err.get("message", f"code {code}")
-            return "error", None, err.get("message", f"code {code}")
-        return "ok", sub, "ok"
-
-    def get_now_playing_ids(self) -> tuple[str, set[str], str]:
-        status, payload, err = self.call("getNowPlaying")
-        if status != "ok" or not payload:
-            return status, set(), err
-        entries = payload.get("nowPlaying", {}).get("entry", [])
-        if isinstance(entries, dict):
-            entries = [entries]
-        ids = {str(e.get("id")) for e in entries if isinstance(e, dict) and e.get("id")}
-        return "ok", ids, "ok"
-
-    def get_starred_ids(self) -> tuple[str, set[str], str]:
-        status, payload, err = self.call("getStarred2")
-        if status != "ok" or not payload:
-            return status, set(), err
-        songs = payload.get("starred2", {}).get("song", [])
-        if isinstance(songs, dict):
-            songs = [songs]
-        ids = {str(s.get("id")) for s in songs if isinstance(s, dict) and s.get("id")}
-        return "ok", ids, "ok"
-
-    def list_songs_paged(self, max_pages: int = 200, page_size: int = 500) -> tuple[str, list[dict[str, Any]], bool, str]:
-        songs: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        offset = 0
-        truncated = False
-        for _ in range(max_pages):
-            status, payload, err = self.call("search3", {"query": "", "songCount": page_size, "songOffset": offset})
-            if status != "ok" or not payload:
-                return status, songs, True, err
-            chunk = payload.get("searchResult3", {}).get("song", [])
-            if isinstance(chunk, dict):
-                chunk = [chunk]
-            if not chunk:
-                break
-            added = 0
-            for item in chunk:
-                sid = str(item.get("id", ""))
-                if sid and sid not in seen_ids:
-                    seen_ids.add(sid)
-                    songs.append(item)
-                    added += 1
-            if len(chunk) < page_size or added == 0:
-                break
-            offset += page_size
-        else:
-            truncated = True
-        return "ok", songs, truncated, "ok"
-
-    def start_scan_and_wait(self, timeout_sec: int = 90) -> bool:
-        status, _, _ = self.call("startScan")
-        if status != "ok":
-            return False
-        deadline = time.monotonic() + timeout_sec
-        time.sleep(3)
-        while time.monotonic() < deadline:
-            st, payload, _ = self.call("getScanStatus")
-            if st != "ok" or not payload:
-                return False
-            scanning = bool(payload.get("scanStatus", {}).get("scanning", False))
-            if not scanning:
-                return True
-            time.sleep(3)
-        return False
-
-
-def classify_tidal_lookup(found: bool, transient_err: str | None = None, auth_err: bool = False) -> str:
-    if found:
-        return "found"
-    if auth_err:
-        return "auth_error"
-    if transient_err:
-        return "transient_error"
-    return "confirmed_missing"
-
-
-def run_nextcloud_scan(scope: str) -> tuple[bool, int]:
-    if os.environ.get("NEXTCLOUD_ENABLED", "0") != "1":
-        return True, 0
-    occ_cmd = os.environ.get("NEXTCLOUD_OCC_CMD", "").strip()
-    nc_user = os.environ.get("NEXTCLOUD_USER", "").strip()
-    if not occ_cmd or not nc_user:
-        return False, 2
-    subpath_map = {
-        "all": os.environ.get("NC_PATH_MUSIC", ""),
-        "music": os.environ.get("NC_PATH_MUSIC", ""),
-        "various": os.environ.get("NC_PATH_VARIOUS", ""),
-        "various_albums": os.environ.get("NC_PATH_VARIOUS_ALBUMS", ""),
-        "discovery": os.environ.get("NC_PATH_DISCOVERY", ""),
-    }
-    subpath = subpath_map.get(scope, "").strip()
-    if not subpath:
-        log_line(f"Nextcloud scan skipped for scope={scope}: NC_PATH_* mapping not set")
-        return False, 2
-    cmd = f"{occ_cmd} files:scan --path={urllib.parse.quote(subpath, safe='/')}"
-    if os.geteuid() == 0:
-        full_cmd = ["su", "-s", "/bin/sh", nc_user, "-c", cmd]
-    else:
-        full_cmd = ["/bin/sh", "-c", cmd]
-    import subprocess
-    proc = subprocess.run(full_cmd, capture_output=True, text=True)
-    return proc.returncode == 0, proc.returncode
-
-
-def acquire_lock() -> Any:
-    fh = LOCK_FILE.open("w", encoding="utf-8")
-    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-    return fh
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Daily Discovery playlist rotation")
-    parser.add_argument("--dry-run", action="store_true", help="Read-only connectivity and path checks")
-    parser.add_argument("--init", action="store_true", help="Initialize all 3 playlists")
-    args = parser.parse_args()
-
-    ok_paths, paths, reason = validate_media_paths()
-    if not ok_paths:
-        log_line(tr("dd_path_guard", UI_LANG, path=os.environ.get("MUSIC_ROOT", ""), reason=reason))
-        return 2
-
-    client = SubsonicClient(
-        os.environ.get("NAVIDROME_URL", "http://127.0.0.1:4533"),
-        os.environ.get("ND_USER", ""),
-        os.environ.get("ND_PASS", ""),
-    )
-
-    if args.dry_run:
-        log_line(tr("dd_dry_run", UI_LANG))
-        st_ping, _, err_ping = client.call("ping")
-        st_pl, _, err_pl = client.call("getPlaylists")
-        log_line(f"ping={st_ping} ({err_ping}), getPlaylists={st_pl} ({err_pl})")
-        for key, p in paths.items():
-            log_line(f"dir {key}={p} exists={p.exists()} writable={os.access(p, os.W_OK)}")
-        return 0 if (st_ping == "ok" and st_pl == "ok") else 1
-
-    fh = acquire_lock()
-    try:
-        state_path = APP_DIR / "discovery_state.json"
-        blacklist_path = APP_DIR / "discovery_blacklist.json"
-        state, state_corrupt = safe_read_json(state_path, {"playlists": {}, "pending_downloads": [], "unindexed_local_fills": 0}, ("playlists",))
-        if state_corrupt:
-            log_line(f"Corrupted state backed up to {state_corrupt}")
-        blacklist, bl_corrupt = safe_read_json(blacklist_path, {"tracks": []}, ("tracks",))
-        if bl_corrupt:
-            log_line(f"Corrupted blacklist backed up to {bl_corrupt}")
-
-        np_status, now_playing, np_err = client.get_now_playing_ids()
-        if np_status != "ok":
-            log_line(tr("dd_api_error", UI_LANG, endpoint="getNowPlaying", err=np_err))
-            return 1
-
-        st_status, starred, st_err = client.get_starred_ids()
-        if st_status != "ok":
-            log_line(tr("dd_api_error", UI_LANG, endpoint="getStarred2", err=st_err))
-            return 1
-
-        lib_status, songs, truncated, lib_err = client.list_songs_paged()
-        if lib_status != "ok":
-            log_line(tr("dd_api_error", UI_LANG, endpoint="search3", err=lib_err))
-            return 1
-        if truncated:
-            log_line("Warning: Subsonic library listing hit page cap; results may be incomplete")
-
-        retention_days = int(os.environ.get("RETENTION_DAYS", "30"))
-        now_ts = time.time()
-        retention_sec = retention_days * 86400
-
-        for song in songs:
-            sid = str(song.get("id", ""))
-            rel = str(song.get("path", "")).strip()
-            if not sid or not rel or Path(rel).is_absolute():
-                continue
-            candidate = (paths["root"] / rel)
-            safe, why = is_safe_child_file(candidate, paths["discovery"])
-            if not safe:
-                continue
-            if sid in now_playing:
-                continue
-            if sid in starred:
-                dest = unique_dest_path(paths["various"], candidate.name)
-                shutil.move(str(candidate), str(dest))
-                log_line(f"Starred -> Various: {dest.name}")
-            else:
-                age = now_ts - candidate.stat().st_mtime
-                if age >= retention_sec:
-                    candidate.unlink()
-                    log_line(f"Expired ({retention_days}d) removed: {candidate.name}")
-
-        # Загрузка ожидающих после скана (счёт ровно один раз)
-        pending: list[dict[str, Any]] = list(state.get("pending_downloads") or [])
-        resolved_ids: list[str] = []
-        used_artists: set[str] = set()
-        unindexed_fills = int(state.get("unindexed_local_fills") or 0)
-        song_by_path = {str(s.get("path", "")): str(s.get("id", "")) for s in songs if s.get("path") and s.get("id")}
-
-        if pending and os.environ.get("DRY_RUN_DOWNLOAD", "0") != "1":
-            client.start_scan_and_wait()
-            _, refreshed_songs, _, _ = client.list_songs_paged()
-            song_by_path = {str(s.get("path", "")): str(s.get("id", "")) for s in refreshed_songs if s.get("path") and s.get("id")}
-            still_pending: list[dict[str, Any]] = []
-            for item in pending:
-                artist = str(item.get("artist", "")).lower()
-                rel_path = str(item.get("rel_path", ""))
-                sid = song_by_path.get(rel_path)
-                if sid and sid not in resolved_ids:
-                    resolved_ids.append(sid)
-                    if artist:
-                        used_artists.add(artist)
-                else:
-                    unindexed_fills += 1
-                    still_pending.append(item)
-            pending = still_pending
-            if unindexed_fills:
-                log_line(tr("dd_dedup_missing", UI_LANG, count=unindexed_fills))
-
-        target_count = 30
-        local_pool = [str(s.get("id")) for s in songs if s.get("id") and str(s.get("id")) not in now_playing]
-        random.shuffle(local_pool)
-
-        targets = ["Daily Discovery 1", "Daily Discovery 2", "Daily Discovery 3"] if args.init else ["Daily Discovery 1"]
-        for pl_name in targets:
-            ids = list(resolved_ids)
-            for sid in local_pool:
-                if len(ids) >= target_count:
-                    break
-                if sid not in ids:
-                    ids.append(sid)
-            # Повторная проверка перед записью
-            pl_status, pl_payload, _ = client.call("getPlaylists")
-            if pl_status != "ok" or not pl_payload:
-                log_line(tr("dd_api_error", UI_LANG, endpoint="getPlaylists", err="skip write"))
-                continue
-            existing_id = None
-            for pl in pl_payload.get("playlists", {}).get("playlist", []):
-                if pl.get("name") == pl_name:
-                    existing_id = pl.get("id")
-                    break
-            params: dict[str, Any] = {"name": pl_name, "songId": ids}
-            if existing_id:
-                params["playlistId"] = existing_id
-            client.call("createPlaylist", params)
-            state["playlists"][pl_name] = {"updated_at": datetime.now(timezone.utc).isoformat(), "count": len(ids)}
-
-        state["pending_downloads"] = pending
-        state["unindexed_local_fills"] = unindexed_fills
-        atomic_write_json(state_path, state)
-        atomic_write_json(blacklist_path, blacklist)
-
-        nc_ok, nc_rc = run_nextcloud_scan("discovery")
-        if not nc_ok and os.environ.get("NEXTCLOUD_ENABLED", "0") == "1":
-            log_line(tr("dd_occ_warn", UI_LANG, count=len(resolved_ids), rc=nc_rc))
-
-        archived = archive_weekly_log(LOGS_DIR / "daily_discovery.log")
-        if archived:
-            log_line(f"Archived weekly log to {archived.name}", log_path=LOGS_DIR / "daily_discovery.log")
-        return 0
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
     finally:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        fh.close()
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def normalize(text: str) -> str:
+    text = text.lower()
+    text = re.sub(r"\(.*?\)|\[.*?\]", "", text)
+    text = re.sub(r"\b(feat\.?|ft\.?|remaster(ed)?|mix|version|edit|live)\b.*", "", text)
+    return re.sub(r"[^a-zа-яё0-9]+", " ", text).strip()
+
+
+def subsonic_req(endpoint: str, extra_params: list[tuple[str, object]] | dict[str, object] | None = None) -> dict:
+    salt = os.urandom(6).hex()
+    token = hashlib.md5((CONFIG["nd_pass"] + salt).encode()).hexdigest()
+    params: list[tuple[str, object]] = [
+        ("u", CONFIG["nd_user"]), ("t", token), ("s", salt),
+        ("v", "1.16.1"), ("c", "daily_discovery_yadal"), ("f", "json"),
+    ]
+    if isinstance(extra_params, dict):
+        params.extend(extra_params.items())
+    elif isinstance(extra_params, list):
+        params.extend(extra_params)
+
+    url = f"{CONFIG['navidrome_url'].rstrip('/')}/rest/{endpoint}?{urlencode(params)}"
+    with urllib.request.urlopen(url, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    sub_resp = data.get("subsonic-response", {})
+    if sub_resp.get("status") != "ok":
+        raise RuntimeError(f"Subsonic API error in {endpoint}: {sub_resp.get('error')}")
+    return sub_resp
+
+
+def load_state() -> dict:
+    p: Path = CONFIG["state_file"]
+    if not p.exists():
+        return {"playlists": {}, "session_index": 0}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("playlists", {})
+            data.setdefault("session_index", 0)
+            return data
+    except Exception:
+        pass
+    return {"playlists": {}, "session_index": 0}
+
+
+def save_state(state: dict) -> None:
+    atomic_write_json(CONFIG["state_file"], state)
+
+
+def load_blacklist() -> set[str]:
+    p: Path = CONFIG["blacklist_file"]
+    if not p.exists():
+        return set()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {str(x) for x in data if x}
+    except Exception:
+        pass
+    return set()
+
+
+def save_blacklist(items: set[str]) -> None:
+    atomic_write_json(CONFIG["blacklist_file"], sorted(items))
+
+
+def load_mb_cache() -> dict[str, dict]:
+    p: Path = CONFIG["mb_cache_file"]
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def save_mb_cache(cache: dict[str, dict]) -> None:
+    atomic_write_json(CONFIG["mb_cache_file"], cache)
+
+
+class SessionRotator:
+    def __init__(self, session_files: list[str], start_index: int = 0) -> None:
+        self.files = session_files
+        self.index = start_index % len(session_files) if session_files else 0
+
+    def current(self) -> str | None:
+        return self.files[self.index % len(self.files)] if self.files else None
+
+    def advance(self) -> str | None:
+        if not self.files:
+            return None
+        self.index = (self.index + 1) % len(self.files)
+        return self.files[self.index]
+
+
+def get_existing_playlists_by_name() -> dict[str, str]:
+    pl_res = subsonic_req("getPlaylists")
+    playlists = pl_res.get("playlists", {}).get("playlist", [])
+    if isinstance(playlists, dict):
+        playlists = [playlists]
+    return {str(pl["name"]): str(pl["id"]) for pl in playlists if pl.get("name") and pl.get("id")}
+
+
+def get_or_create_playlist_id(name: str, existing_map: dict[str, str] | None = None) -> str:
+    if existing_map and name in existing_map:
+        return existing_map[name]
+    current = get_existing_playlists_by_name()
+    if name in current:
+        return current[name]
+    created = subsonic_req("createPlaylist", {"name": name})
+    pl_id = created.get("playlist", {}).get("id")
+    if not pl_id:
+        raise RuntimeError(tr("pl_create_err", name=name))
+    return str(pl_id)
+
+
+def get_playlist_track_ids(playlist_id: str) -> set[str]:
+    pl_data = subsonic_req("getPlaylist", {"id": playlist_id})
+    entries = pl_data.get("playlist", {}).get("entry", [])
+    if isinstance(entries, dict):
+        entries = [entries]
+    return {str(e.get("id")) for e in entries if e.get("id")}
+
+
+def get_currently_playing_song_ids(max_minutes: int = 15) -> set[str]:
+    try:
+        data = subsonic_req("getNowPlaying")
+    except Exception as exc:
+        print(tr("np_err", err=exc), flush=True)
+        return set()
+    entries = data.get("nowPlaying", {}).get("entry", [])
+    if isinstance(entries, dict):
+        entries = [entries]
+    return {
+        str(e.get("id"))
+        for e in entries
+        if e.get("id") and (e.get("minutesAgo") is None or int(e["minutesAgo"]) <= max_minutes)
+    }
+
+
+def is_playlist_currently_playing(playlist_id: str | None, active_song_ids: set[str]) -> bool:
+    return bool(playlist_id and active_song_ids and (get_playlist_track_ids(playlist_id) & active_song_ids))
+
+
+def sync_playlist(name: str, song_ids: list[str], existing_map: dict[str, str] | None = None, batch_size: int = 50) -> str:
+    playlist_id = get_or_create_playlist_id(name, existing_map=existing_map)
+    pl_data = subsonic_req("getPlaylist", {"id": playlist_id})
+    entries = pl_data.get("playlist", {}).get("entry", [])
+    if isinstance(entries, dict):
+        entries = [entries]
+    if entries:
+        remove_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
+        for idx in range(len(entries)):
+            remove_params.append(("songIndexToRemove", idx))
+        subsonic_req("updatePlaylist", remove_params)
+    for start in range(0, len(song_ids), batch_size):
+        chunk = song_ids[start:start + batch_size]
+        add_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
+        for sid in chunk:
+            add_params.append(("songIdToAdd", sid))
+        subsonic_req("updatePlaylist", add_params)
+    print(tr("pl_updated", name=name, pid=playlist_id, count=len(song_ids)), flush=True)
+    return playlist_id
+
+
+def get_random_local_songs(count: int = 6500) -> list[dict]:
+    songs, seen_ids, stale_rounds = [], set(), 0
+    while len(songs) < count and stale_rounds < 5:
+        res = subsonic_req("getRandomSongs", {"size": min(500, count - len(songs))})
+        items = res.get("randomSongs", {}).get("song", [])
+        if not items:
+            break
+        added = 0
+        for s in items:
+            sid = s.get("id")
+            if sid and str(sid) not in seen_ids:
+                seen_ids.add(str(sid))
+                songs.append({
+                    "id": str(sid),
+                    "artist": (s.get("artist") or "").strip(),
+                    "title": (s.get("title") or "").strip(),
+                    "path": s.get("path", ""),
+                    "starred": bool(s.get("starred")),
+                    "norm": normalize(f"{s.get('artist', '')} {s.get('title', '')}"),
+                    "artist_norm": normalize(s.get("artist", "")),
+                })
+                added += 1
+        stale_rounds = stale_rounds + 1 if added == 0 else 0
+    return songs
+
+
+def get_all_discovery_songs() -> list[dict]:
+    music_root: Path = CONFIG["music_root"]
+    discovery_dir: Path = CONFIG["discovery_dir"]
+    if not discovery_dir.exists():
+        return []
+    try:
+        discovery_rel = discovery_dir.resolve().relative_to(music_root.resolve()).as_posix()
+    except ValueError:
+        return []
+    found, seen = [], set()
+    for query in ("", "a", "e", "i", "o", "u", "the"):
+        res = subsonic_req("search3", {"query": query, "songCount": 1000, "artistCount": 0, "albumCount": 0})
+        for s in res.get("searchResult3", {}).get("song", []):
+            rel_path = (s.get("path") or "").replace("\\", "/")
+            sid = s.get("id")
+            if sid and str(sid) not in seen and rel_path.startswith(discovery_rel + "/"):
+                seen.add(str(sid))
+                found.append({
+                    "id": str(sid),
+                    "artist": (s.get("artist") or "").strip(),
+                    "title": (s.get("title") or "").strip(),
+                    "path": rel_path,
+                    "starred": bool(s.get("starred")),
+                    "norm": normalize(f"{s.get('artist', '')} {s.get('title', '')}"),
+                    "artist_norm": normalize(s.get("artist", "")),
+                })
+    return found
+
+
+def trigger_scan_and_wait(seconds: int | None = None) -> None:
+    wait_sec = CONFIG["scan_wait_sec"] if seconds is None else seconds
+    subsonic_req("startScan")
+    if wait_sec > 0:
+        time.sleep(wait_sec)
+
+
+def run_nextcloud_scan(rel_paths: list[str] | None = None) -> None:
+    if not CONFIG["nextcloud_enabled"] or not CONFIG["nextcloud_occ_cmd"]:
+        return
+    nc_user = CONFIG["nextcloud_user"]
+    paths = rel_paths or [f"{nc_user}/files/music/DailyDiscovery", f"{nc_user}/files/music/Various"]
+    base_cmd = shlex.split(CONFIG["nextcloud_occ_cmd"])
+    for rel in paths:
+        try:
+            proc = subprocess.run(base_cmd + ["files:scan", f"--path={rel}"], capture_output=True, text=True, timeout=600)
+            if proc.returncode != 0:
+                print(tr("nc_scan_warn", rel=rel, err=proc.stderr.strip() or proc.stdout.strip()), flush=True)
+            else:
+                print(tr("nc_scan_ok", rel=rel), flush=True)
+        except Exception as exc:
+            print(tr("nc_scan_exc", rel=rel, exc=exc), flush=True)
+
+
+def process_discovery_feedback() -> None:
+    discovery_dir: Path = CONFIG["discovery_dir"]
+    various_dir: Path = CONFIG["various_dir"]
+    music_root: Path = CONFIG["music_root"]
+    retention_sec = CONFIG["retention_days"] * 86400
+    now = time.time()
+    if not discovery_dir.exists():
+        return
+    various_dir.mkdir(parents=True, exist_ok=True)
+    changed = False
+    for song in get_all_discovery_songs():
+        full_path = music_root / song["path"]
+        if not full_path.exists():
+            continue
+        if song.get("starred"):
+            target = various_dir / full_path.name
+            if target.exists():
+                target = various_dir / f"{full_path.stem}_{int(now)}{full_path.suffix}"
+            print(tr("keep_liked", name=full_path.name), flush=True)
+            shutil.move(str(full_path), str(target))
+            changed = True
+            continue
+        if (now - full_path.stat().st_ctime) >= retention_sec:
+            print(tr("del_old", days=CONFIG["retention_days"], name=full_path.name), flush=True)
+            full_path.unlink(missing_ok=True)
+            changed = True
+    for root, dirs, files in os.walk(discovery_dir, topdown=False):
+        rp = Path(root)
+        if rp != discovery_dir and not dirs and not files:
+            try:
+                rp.rmdir()
+            except OSError:
+                pass
+    if changed:
+        nc_user = CONFIG["nextcloud_user"]
+        run_nextcloud_scan([f"{nc_user}/files/music/DailyDiscovery", f"{nc_user}/files/music/Various"])
+        trigger_scan_and_wait()
+
+
+def get_recommendations_listenbrainz(username: str, limit: int = 150) -> list[dict]:
+    if not username:
+        print(tr("lb_no_user"), flush=True)
+        return []
+    url = f"https://api.listenbrainz.org/1/cf/recommendation/user/{username}/recording?count={limit}"
+    lb_headers = {"User-Agent": CONFIG["mb_user_agent"], "Accept": "application/json"}
+    if CONFIG["listenbrainz_token"]:
+        lb_headers["Authorization"] = f"Token {CONFIG['listenbrainz_token']}"
+    cache_only = os.getenv("MB_CACHE_ONLY", "1") == "1"
+    try:
+        req = urllib.request.Request(url, headers=lb_headers)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+        if status == 204 or not raw_body:
+            print(tr("lb_empty", status=status, user=username), flush=True)
+            return []
+        if "json" not in content_type or raw_body.lstrip().startswith("<"):
+            print(tr("lb_non_json", ctype=content_type or "unknown"), flush=True)
+            return []
+        mbids = [
+            str(i["recording_mbid"]).strip()
+            for i in json.loads(raw_body).get("payload", {}).get("mbids", [])
+            if i.get("recording_mbid")
+        ]
+        if not mbids:
+            return []
+        cache, cache_dirty, result = load_mb_cache(), False, []
+        mb_headers = {"User-Agent": CONFIG["mb_user_agent"], "Accept": "application/json"}
+        target_mbids = mbids[:limit]
+        cached_count = sum(1 for m in target_mbids if m in cache)
+        print(tr("lb_mbids", total=len(target_mbids), cached=cached_count), flush=True)
+        for idx, mbid in enumerate(target_mbids, start=1):
+            cached = cache.get(mbid)
+            if cached and cached.get("artist") and cached.get("title"):
+                result.append({
+                    "artist": cached["artist"],
+                    "title": cached["title"],
+                    "isrcs": list(cached.get("isrcs") or []),
+                })
+                continue
+            if cache_only:
+                continue
+            mb_url = f"https://musicbrainz.org/ws/2/recording/{mbid}?inc=artist-credits+isrcs&fmt=json"
+            rec, global_503 = None, False
+            for attempt in range(4):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(mb_url, headers=mb_headers), timeout=15) as r:
+                        raw = r.read().decode("utf-8", errors="replace").strip()
+                        if raw and "json" in (r.headers.get("Content-Type") or "").lower() and not raw.lstrip().startswith("<"):
+                            rec = json.loads(raw)
+                    break
+                except urllib.error.HTTPError as exc:
+                    ra = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        wait_sec = float(ra) if ra is not None else (2 ** attempt) * 2.0
+                    except ValueError:
+                        wait_sec = (2 ** attempt) * 2.0
+                    if exc.code == 503 and exc.headers and exc.headers.get("x-ratelimit-who") == "global":
+                        print(tr("mb_global_503", wait=wait_sec), flush=True)
+                        global_503 = True
+                        break
+                    if exc.code in (429, 503, 502, 504) and attempt < 3:
+                        time.sleep(max(1.0, wait_sec) + random.uniform(0.2, 0.8))
+                        continue
+                    print(tr("mb_skip_http", mbid=mbid, code=exc.code, reason=exc.reason), flush=True)
+                    break
+                except Exception as exc:
+                    if attempt < 3:
+                        time.sleep(2.0 * (attempt + 1))
+                        continue
+                    print(tr("mb_skip_exc", mbid=mbid, err=exc), flush=True)
+                    break
+            if global_503:
+                break
+            if not rec:
+                time.sleep(1.5)
+                continue
+            title = (rec.get("title") or "").strip()
+            credits = rec.get("artist-credit") or []
+            artist = (
+                credits[0].get("name") or (credits[0].get("artist") or {}).get("name") or ""
+            ).strip() if credits else ""
+            isrcs = [c.strip() for c in (rec.get("isrcs") or []) if c and c.strip()]
+            if artist and title:
+                entry = {"artist": artist, "title": title, "isrcs": isrcs}
+                cache[mbid] = entry
+                cache_dirty = True
+                result.append(entry)
+            if idx % 10 == 0:
+                print(tr("mb_progress", idx=idx, total=len(target_mbids)), flush=True)
+            time.sleep(1.5)
+        if cache_dirty:
+            save_mb_cache(cache)
+        return result
+    except Exception as exc:
+        print(tr("lb_err", err=exc), flush=True)
+        return []
+
+
+def _tidal_api_get(path: str, query_params: dict[str, object]) -> dict | None:
+    url = f"https://api.tidal.com/v1/{path.lstrip('/')}?{urlencode(query_params)}"
+    req = urllib.request.Request(url, headers={"x-tidal-token": CONFIG["tidal_token"], "User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def find_tidal_url(artist: str, title: str, isrcs: list[str] | None = None) -> str | None:
+    country = CONFIG["tidal_country"]
+    for isrc in (isrcs or []):
+        data = _tidal_api_get("tracks", {"isrc": isrc, "countryCode": country})
+        for item in (data or {}).get("items") or []:
+            if item.get("id"):
+                return f"https://tidal.com/browse/track/{item['id']}"
+    data = _tidal_api_get("search/tracks", {"query": f"{artist} {title}", "limit": 10, "countryCode": country})
+    items = (data or {}).get("items") or []
+    ta, tt = normalize(artist), normalize(title)
+    for item in items:
+        it = normalize(item.get("title") or "")
+        ia = " ".join(normalize(a.get("name") or "") for a in (item.get("artists") or [])) or normalize((item.get("artist") or {}).get("name") or "")
+        if tt and tt == it and ta and ta in ia and item.get("id"):
+            return f"https://tidal.com/browse/track/{item['id']}"
+    for item in items:
+        if tt and tt in normalize(item.get("title") or "") and ta and ta in normalize((item.get("artist") or {}).get("name") or "") and item.get("id"):
+            return f"https://tidal.com/browse/track/{item['id']}"
+    return None
+
+
+def build_yadal_cmd(tidal_url: str, outdir: Path, session_file: str | None) -> str:
+    tpl = CONFIG["yadal_session_cmd_template"] if session_file else CONFIG["yadal_cmd_template"]
+    return tpl.format(url=tidal_url, outdir=str(outdir), session_file=session_file or "")
+
+
+def download_with_yadal(artist: str, title: str, outdir: Path, rotator: SessionRotator, isrcs: list[str] | None = None) -> tuple[bool, bool]:
+    outdir.mkdir(parents=True, exist_ok=True)
+    tidal_url = find_tidal_url(artist, title, isrcs=isrcs)
+    if not tidal_url:
+        print(tr("tidal_not_found", artist=artist, title=title), flush=True)
+        return False, False
+    session_file = rotator.current()
+    cmd_str = build_yadal_cmd(tidal_url, outdir, session_file)
+    if CONFIG["dry_run_download"]:
+        print(tr("dry_run", artist=artist, title=title, cmd=cmd_str, sess=f" [session={session_file}]" if session_file else ""), flush=True)
+        rotator.advance()
+        return False, False
+    yadal_dir = Path(CONFIG["yadal_config_dir"])
+    yadal_cache = yadal_dir / ".cache"
+    yadal_cache.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["HOME"] = str(yadal_dir)
+    env["XDG_CONFIG_HOME"] = str(Path(CONFIG["yadal_single_config_home"]))
+    env["XDG_CACHE_HOME"] = str(yadal_cache)
+    sess_info = f" session={Path(session_file).name}" if session_file else ""
+    print(tr("yadal_dl", artist=artist, title=title, url=tidal_url, sess=sess_info, outdir=outdir), flush=True)
+    try:
+        proc = subprocess.run(shlex.split(cmd_str), cwd=str(outdir), env=env, capture_output=True, text=True, timeout=CONFIG["yadal_timeout_sec"])
+    except subprocess.TimeoutExpired:
+        print(tr("yadal_timeout", sec=CONFIG["yadal_timeout_sec"], artist=artist, title=title), flush=True)
+        rotator.advance()
+        return False, True
+    if proc.returncode != 0:
+        print(tr("yadal_err", code=proc.returncode, err=(proc.stderr or proc.stdout or "").strip()), flush=True)
+        rotator.advance()
+        return False, True
+    rotator.advance()
+    return True, False
+
+
+def sleep_jitter(min_sec: float, max_sec: float) -> None:
+    if max(min_sec, max_sec) > 0:
+        time.sleep(random.uniform(min_sec, max(min_sec, max_sec)))
+
+
+def build_playlist_tracks(
+    local_pool: list[dict], recs: list[dict], shared_picked_norms: set[str], shared_artist_counts: dict[str, int],
+    run_deadline: float, blacklist: set[str], rotator: SessionRotator, dl_counter: dict[str, int], download_new: bool = True,
+) -> tuple[list[str], bool]:
+    total, half, max_per_artist = CONFIG["total_tracks"], CONFIG["total_tracks"] // 2, CONFIG["max_per_artist"]
+    picked_norms, artist_counts = set(shared_picked_norms), dict(shared_artist_counts)
+    can_take = lambda a: (not a or max_per_artist <= 0 or artist_counts.get(a, 0) < max_per_artist)
+    mark = lambda a: artist_counts.__setitem__(a, artist_counts.get(a, 0) + 1) if a else None
+
+    existing_ids: list[str] = []
+    shuffled_local = list(local_pool)
+    random.shuffle(shuffled_local)
+    for s in shuffled_local:
+        if len(existing_ids) >= half:
+            break
+        if s["norm"] in picked_norms or not can_take(s["artist_norm"]):
+            continue
+        picked_norms.add(s["norm"]); mark(s["artist_norm"]); existing_ids.append(s["id"])
+
+    new_ids: list[str] = []
+    downloaded_any, consecutive_failures = False, 0
+    local_by_norm = {s["norm"]: s["id"] for s in local_pool if s["norm"]}
+    shuffled_recs = list(recs)
+    random.shuffle(shuffled_recs)
+    for rec in shuffled_recs:
+        if len(new_ids) >= half:
+            break
+        norm, a_norm = normalize(f"{rec['artist']} {rec['title']}"), normalize(rec["artist"])
+        if not norm or norm in picked_norms:
+            continue
+        if norm in local_by_norm:
+            if can_take(a_norm):
+                picked_norms.add(norm); mark(a_norm); new_ids.append(local_by_norm[norm])
+            continue
+        if not download_new or norm in blacklist or not can_take(a_norm):
+            continue
+        if dl_counter["count"] >= CONFIG["max_downloads_per_run"]:
+            print(tr("cap_reached", cap=CONFIG["max_downloads_per_run"]), flush=True)
+            break
+        if consecutive_failures >= CONFIG["yadal_max_failures"]:
+            print(tr("breaker", fails=consecutive_failures), flush=True)
+            break
+        if time.monotonic() >= run_deadline:
+            print(tr("budget"), flush=True)
+            break
+        ok, failed = download_with_yadal(rec["artist"], rec["title"], CONFIG["discovery_dir"], rotator, rec.get("isrcs"))
+        if ok:
+            picked_norms.add(norm); mark(a_norm); downloaded_any = True; consecutive_failures = 0; dl_counter["count"] += 1
+            if CONFIG["yadal_batch_size"] > 0 and dl_counter["count"] % CONFIG["yadal_batch_size"] == 0:
+                print(tr("batch_pause"), flush=True)
+                sleep_jitter(CONFIG["yadal_batch_pause_min_sec"], CONFIG["yadal_batch_pause_max_sec"])
+            else:
+                sleep_jitter(CONFIG["yadal_delay_min_sec"], CONFIG["yadal_delay_max_sec"])
+        elif failed:
+            consecutive_failures += 1
+            sleep_jitter(CONFIG["yadal_delay_min_sec"], CONFIG["yadal_delay_max_sec"])
+        elif not CONFIG["dry_run_download"]:
+            blacklist.add(norm)
+
+    if downloaded_any:
+        run_nextcloud_scan([f"{CONFIG['nextcloud_user']}/files/music/DailyDiscovery"])
+        trigger_scan_and_wait()
+        refreshed = {s["norm"]: s["id"] for s in get_all_discovery_songs() if s["norm"] and s["id"]}
+        for s in get_random_local_songs(count=1000):
+            if s["norm"] and s["id"]:
+                refreshed.setdefault(s["norm"], s["id"])
+        for rec in shuffled_recs:
+            if len(new_ids) >= half:
+                break
+            sid = refreshed.get(normalize(f"{rec['artist']} {rec['title']}"))
+            if sid and sid not in new_ids and sid not in existing_ids:
+                new_ids.append(sid)
+
+    if len(existing_ids) + len(new_ids) < total:
+        needed, added_extra = total - (len(existing_ids) + len(new_ids)), 0
+        for s in shuffled_local:
+            if added_extra >= needed:
+                break
+            if s["norm"] in picked_norms or not can_take(s["artist_norm"]):
+                continue
+            picked_norms.add(s["norm"]); mark(s["artist_norm"]); new_ids.append(s["id"]); added_extra += 1
+        if added_extra > 0:
+            print(tr("extra_local", added=added_extra, cur=len(existing_ids) + len(new_ids), total=total), flush=True)
+
+    shared_picked_norms.update(picked_norms)
+    shared_artist_counts.clear(); shared_artist_counts.update(artist_counts)
+    combined_ids = existing_ids + new_ids
+    random.shuffle(combined_ids)
+    return combined_ids, downloaded_any
+
+
+def choose_targets_for_update(existing_map: dict[str, str], state: dict, force_init: bool = False) -> list[str]:
+    pl_state = state.setdefault("playlists", {})
+    if force_init or any(name not in existing_map for name in PLAYLIST_SLOTS):
+        print(tr("init_all"), flush=True)
+        return list(PLAYLIST_SLOTS)
+    ordered = sorted(PLAYLIST_SLOTS, key=lambda n: float(pl_state.get(n, {}).get("last_updated", 0.0)))
+    active = get_currently_playing_song_ids(CONFIG["now_playing_max_minutes"])
+    for cand in ordered:
+        if is_playlist_currently_playing(existing_map.get(cand), active):
+            print(tr("pl_busy", name=cand), flush=True)
+            continue
+        print(tr("pl_rotate", name=cand), flush=True)
+        return [cand]
+    print(tr("pl_all_busy"), flush=True)
+    return []
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Daily Discovery rotator for Navidrome + ListenBrainz + yadal")
+    parser.add_argument("--init", action="store_true")
+    args = parser.parse_args()
+    run_deadline = time.monotonic() + max(60, CONFIG["max_run_minutes"] * 60)
+    blacklist, state = load_blacklist(), load_state()
+    rotator = SessionRotator(CONFIG["tidal_session_files"], start_index=int(state.get("session_index", 0)))
+    process_discovery_feedback()
+    existing_map = get_existing_playlists_by_name()
+    targets = choose_targets_for_update(existing_map, state, force_init=args.init)
+    if not targets:
+        save_blacklist(blacklist)
+        return
+    local_pool = get_random_local_songs(count=max(6500, CONFIG["total_tracks"] * len(targets) * 4))
+    if not local_pool:
+        print(tr("lib_empty"), flush=True)
+        save_blacklist(blacklist)
+        return
+    recs = get_recommendations_listenbrainz(CONFIG["listenbrainz_user"], limit=max(CONFIG["listenbrainz_limit"], CONFIG["total_tracks"]))
+    shared_norms, shared_artists, dl_counter, now_ts = set(), {}, {"count": 0}, time.time()
+    for pl_name in targets:
+        track_ids, _ = build_playlist_tracks(local_pool, recs, shared_norms, shared_artists, run_deadline, blacklist, rotator, dl_counter, True)
+        pid = sync_playlist(pl_name, track_ids, existing_map=existing_map)
+        existing_map[pl_name] = pid
+        state["playlists"][pl_name] = {"id": pid, "last_updated": now_ts, "count": len(track_ids)}
+        state["session_index"] = rotator.index
+        save_state(state)
+    save_blacklist(blacklist)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
