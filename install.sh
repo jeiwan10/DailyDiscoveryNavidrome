@@ -20,7 +20,6 @@ YADAL_BIN_SELECTED="/usr/local/bin/yadal"
 YADAL_BUILT_BY_SCRIPT=0
 INSTALLED_RUSTUP=0
 INSTALLED_BUILD_PKGS=()
-SESSION_FILES_LIST=()
 ORIG_ARGS=("$@")
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +39,15 @@ log()  { printf "\n\033[1;34m==>\033[0m %s\n" "$*"; }
 ok()   { printf "\033[1;32m[OK]\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[WARN]\033[0m %s\n" "$*"; }
 err()  { printf "\033[1;31m[ERR]\033[0m %s\n" "$*" >&2; }
+
+t() {
+  local en="$1" ru="$2"
+  if [[ "$UI_LANG" == "ru" ]]; then
+    printf "%s" "$ru"
+  else
+    printf "%s" "$en"
+  fi
+}
 
 read_tty() {
   local prompt="$1" silent="${2:-0}" out=""
@@ -93,6 +101,71 @@ ask_yn() {
   [[ "$ans" =~ ^[YyДд]$ ]]
 }
 
+write_env_file() {
+  local target="$1"
+  python3 - "$target" <<'PY'
+import os, sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+keys = [
+    "SVC_USER", "UI_LANG", "LANG", "LC_ALL",
+    "NAVIDROME_URL", "ND_USER", "ND_PASS",
+    "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "MB_USER_AGENT",
+    "WEB_USER", "WEB_PASS", "WEB_PORT",
+    "YADAL_BIN", "TIDAL_COUNTRY",
+    "NEXTCLOUD_ENABLED", "NEXTCLOUD_OCC_CMD", "NEXTCLOUD_USER",
+    "NC_PATH_MUSIC", "NC_PATH_DISCOVERY", "NC_PATH_VARIOUS", "NC_PATH_VARIOUS_ALBUMS",
+    "MUSIC_ROOT", "DISCOVERY_DIR", "VARIOUS_DIR", "VARIOUS_ALBUMS_DIR",
+    "RETENTION_DAYS", "MB_RETRY_DELAY_MINUTES", "CRON_SLEEP_MAX_SEC",
+]
+
+def esc_double(val: str) -> str:
+    return (
+        val.replace("\\", "\\\\")
+           .replace('"', '\\"')
+           .replace("$", "\\$")
+           .replace("`", "\\`")
+           .replace("\n", "\\n")
+    )
+
+lines = [f'{k}="{esc_double(os.environ.get(k, ""))}"' for k in keys]
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+}
+
+load_env_safe() {
+  local target="$1"
+  if [[ ! -f "$target" ]]; then
+    return 0
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    if [[ -z "$line" || "${line:0:1}" == "#" || "$line" != *=* ]]; then
+      continue
+    fi
+    local k="${line%%=*}"
+    local v="${line#*=}"
+    k="${k%"${k##*[![:space:]]}"}"
+    if [[ ! "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      continue
+    fi
+    if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
+      v="${v:1:${#v}-2}"
+      v="${v//\\n/$'\n'}"
+      v="${v//\\\\/\\}"
+      v="${v//\\\"/\"}"
+      v="${v//\\\$/\$}"
+      v="${v//\\\`/\`}"
+    elif [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
+      v="${v:1:${#v}-2}"
+    fi
+    printf -v "$k" '%s' "$v"
+    export "$k"
+  done < "$target"
+}
+
 detect_distro() {
   PKG_MGR="unknown"
   OS_ID="unknown"
@@ -116,6 +189,7 @@ detect_repo_url() {
   if git -C "$SRC_DIR" remote get-url origin >/dev/null 2>&1; then
     REPO_URL="$(git -C "$SRC_DIR" remote get-url origin | sed -E 's#\.git$##; s#^git@github\.com:#https://github.com/#')"
   fi
+  REPO_URL="${REPO_URL%/}"
 }
 
 map_sys_locale() {
@@ -153,12 +227,9 @@ ensure_system_locale() {
 
 choose_language() {
   local current="en"
-  if [[ -f "$APP_DIR/.env" ]]; then
-    local env_lang
-    env_lang="$(grep -E '^UI_LANG=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
-    if [[ "$env_lang" == "ru" || "$env_lang" == "en" ]]; then
-      current="$env_lang"
-    fi
+  load_env_safe "$APP_DIR/.env"
+  if [[ "${UI_LANG:-}" == "ru" || "${UI_LANG:-}" == "en" ]]; then
+    current="$UI_LANG"
   fi
   echo "1) en — English"
   echo "2) ru — Русский"
@@ -178,8 +249,7 @@ maybe_wrap_in_screen() {
   if [[ -n "${STY:-}" || -n "${TMUX:-}" || ! -r /dev/tty ]]; then
     return 0
   fi
-  local q="Launch in screen to survive SSH disconnects? / Запустить в screen?"
-  if ask_yn "$q" "y"; then
+  if ask_yn "Launch in screen to survive SSH disconnects? / Запустить в screen?" "y"; then
     if ! command -v screen >/dev/null 2>&1; then
       case "$PKG_MGR" in
         apt)    apt-get update -qq && apt-get install -y screen ;;
@@ -200,8 +270,9 @@ detect_previous_service_user() {
     PREV_SVC_USER="$(awk -F= '/^User=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]' || true)"
     PREV_SVC_GROUP="$(awk -F= '/^Group=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]' || true)"
   fi
-  if [[ -z "$PREV_SVC_USER" && -f "$APP_DIR/.env" ]]; then
-    PREV_SVC_USER="$(grep -E '^SVC_USER=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  if [[ -z "$PREV_SVC_USER" ]]; then
+    load_env_safe "$APP_DIR/.env"
+    PREV_SVC_USER="${SVC_USER:-}"
   fi
   if [[ -n "$PREV_SVC_USER" && -z "$PREV_SVC_GROUP" ]]; then
     PREV_SVC_GROUP="$(id -gn "$PREV_SVC_USER" 2>/dev/null || echo "$PREV_SVC_USER")"
@@ -221,31 +292,24 @@ choose_service_user() {
 
   local users
   users="$(awk -F: '$3>=100 && $3<65534 {printf "%s ", $1}' /etc/passwd || true)"
-  if [[ "$UI_LANG" == "ru" ]]; then
-    log "Выбор пользователя службы"
-    [[ -n "$users" ]] && echo "Пользователи: $users"
-  else
-    log "Service user selection"
-    [[ -n "$users" ]] && echo "Users: $users"
+  log "$(t 'Service user selection' 'Выбор пользователя службы')"
+  if [[ -n "$users" ]]; then
+    echo "$(t 'Available users' 'Доступные пользователи'): $users"
   fi
 
   local chosen
   while true; do
-    if [[ "$UI_LANG" == "ru" ]]; then
-      chosen="$(ask "Пользователь службы" "$default_user")"
-    else
-      chosen="$(ask "Service user" "$default_user")"
-    fi
+    chosen="$(ask "$(t 'Service user' 'Пользователь службы')" "$default_user")"
     chosen="$(printf "%s" "$chosen" | tr -d '[:space:]')"
-    [[ -z "$chosen" ]] && continue
+    if [[ -z "$chosen" ]]; then
+      continue
+    fi
     if id "$chosen" >/dev/null 2>&1; then
       SVC_USER="$chosen"
       SVC_GROUP="$(id -gn "$SVC_USER")"
       break
     fi
-    local create_q="Create system user '$chosen'?"
-    [[ "$UI_LANG" == "ru" ]] && create_q="Создать системного пользователя '$chosen'?"
-    if ask_yn "$create_q" "n"; then
+    if ask_yn "$(t "Create system user '$chosen'?" "Создать системного пользователя '$chosen'?")" "n"; then
       useradd --system --no-create-home --shell /usr/sbin/nologin "$chosen"
       SVC_USER="$chosen"
       SVC_GROUP="$(id -gn "$SVC_USER")"
@@ -258,17 +322,12 @@ choose_service_user() {
   else
     USER_CHANGED=0
   fi
-  ok "User: ${SVC_USER}:${SVC_GROUP}"
+  ok "$(t 'User' 'Пользователь'): ${SVC_USER}:${SVC_GROUP}"
 }
 
 run_check() {
   detect_previous_service_user
-  if [[ -f "$APP_DIR/.env" ]]; then
-    set -a
-    # shellcheck disable=SC1091
-    . "$APP_DIR/.env"
-    set +a
-  fi
+  load_env_safe "$APP_DIR/.env"
   local port="${WEB_PORT:-8765}"
   echo "Service user: ${PREV_SVC_USER:-none}"
   echo "discovery-web.service: $(systemctl is-active discovery-web.service 2>/dev/null || echo unknown)"
@@ -281,7 +340,7 @@ run_check() {
     echo "Cache: missing"
   fi
   if command -v "${YADAL_BIN:-/usr/local/bin/yadal}" >/dev/null 2>&1; then
-    echo "yadal: ok"
+    echo "yadal: ok (${YADAL_BIN:-/usr/local/bin/yadal})"
   else
     echo "yadal: missing"
   fi
@@ -302,7 +361,8 @@ run_remove() {
   local target_user="${PREV_SVC_USER:-navidrome}"
   local music_root_hint="not set"
   if [[ -f "$APP_DIR/.env" ]]; then
-    music_root_hint="$(grep -E '^MUSIC_ROOT=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- || echo "not set")"
+    load_env_safe "$APP_DIR/.env"
+    music_root_hint="${MUSIC_ROOT:-not set}"
   fi
 
   log "Remove Daily Discovery / Удаление Daily Discovery"
@@ -344,13 +404,20 @@ run_remove() {
   if [[ -f /usr/local/bin/yadal ]] && ask_yn "Remove /usr/local/bin/yadal? / Удалить бинарник yadal?" "n"; then
     rm -f /usr/local/bin/yadal
   fi
-  ok "Removed."
+
+  ok "Removed / Удалено. If you added an Nginx block, remove '# --- Daily Discovery BEGIN ---' ... '# --- Daily Discovery END ---' and run 'sudo nginx -t && sudo systemctl reload nginx'."
   exit 0
 }
 
 check_api_credentials() {
-  local nd_url="$1" nd_user="$2" nd_pass="$3" lb_user="$4" lb_token="$5" code
-  code="$(curl -s -o /dev/null -w '%{http_code}' "${nd_url%/}/rest/ping.view?u=${nd_user}&p=${nd_pass}&v=1.16.1&c=DailyDiscovery&f=json" || echo 000)"
+  local nd_url="$1" nd_user="$2" nd_pass="$3" lb_token="$4" code
+  code="$(curl -s -G -o /dev/null -w '%{http_code}' \
+    --data-urlencode "u=${nd_user}" \
+    --data-urlencode "p=${nd_pass}" \
+    --data-urlencode "v=1.16.1" \
+    --data-urlencode "c=DailyDiscovery" \
+    --data-urlencode "f=json" \
+    "${nd_url%/}/rest/ping.view" || echo 000)"
   if [[ "$code" == "403" || "$code" == "401" ]]; then
     warn "Navidrome API returned HTTP $code"
     return 1
@@ -376,39 +443,27 @@ acquire_yadal_binary() {
   esac
 
   echo
-  if [[ "$UI_LANG" == "ru" ]]; then
-    warn "ДИСКЛЕЙМЕР: yadal скачивает музыку с TIDAL. Использование может нарушать условия сервиса (ToS) или местные законы; вся ответственность лежит исключительно на вас."
-  else
-    warn "DISCLAIMER: yadal downloads from TIDAL. Usage may violate ToS or local laws; you are solely responsible."
-  fi
+  warn "$(t 'DISCLAIMER: yadal downloads from TIDAL. Usage may violate ToS or local laws; you are solely responsible.' 'ДИСКЛЕЙМЕР: yadal скачивает музыку с TIDAL. Использование может нарушать условия сервиса (ToS) или местные законы; вся ответственность лежит исключительно на вас.')"
 
   if command -v yadal >/dev/null 2>&1; then
-    if ask_yn "Use existing yadal at $(command -v yadal)? / Использовать найденный yadal?" "y"; then
+    if ask_yn "$(t "Use existing yadal at $(command -v yadal)?" "Использовать найденный yadal ($(command -v yadal))?")" "y"; then
       YADAL_BIN_SELECTED="$(command -v yadal)"
       return 0
     fi
   fi
 
   while true; do
+    REPO_URL="${REPO_URL%/}"
     echo
-    if [[ "$UI_LANG" == "ru" ]]; then
-      echo "Как установить yadal?"
-      echo "  1) Скачать готовый бинарник из репозитория (${REPO_URL}, ${pkg_arch})"
-      echo "  2) Указать свой URL репозитория с релизом"
-      echo "  3) Указать путь к локальному бинарнику вручную"
-      echo "  4) Собрать из исходников (Rust / cargo)"
-      echo "  5) Пропустить"
-    else
-      echo "How do you want to install yadal?"
-      echo "  1) Download prebuilt binary from repository (${REPO_URL}, ${pkg_arch})"
-      echo "  2) Enter custom repository URL"
-      echo "  3) Specify local binary path"
-      echo "  4) Build from source (Rust / cargo)"
-      echo "  5) Skip"
-    fi
+    echo "$(t 'How do you want to install yadal?' 'Как установить yadal?')"
+    echo "  1) $(t "Download prebuilt binary from repository (${REPO_URL}, ${pkg_arch})" "Скачать готовый бинарник из репозитория (${REPO_URL}, ${pkg_arch})")"
+    echo "  2) $(t 'Enter custom repository URL' 'Указать свой URL репозитория с релизом')"
+    echo "  3) $(t 'Specify local binary path' 'Указать путь к локальному бинарнику вручную')"
+    echo "  4) $(t 'Build from source (Rust / cargo)' 'Собрать из исходников (Rust / cargo)')"
+    echo "  5) $(t 'Skip' 'Пропустить')"
 
     local choice
-    choice="$(ask "Option [1-5]" "1")"
+    choice="$(ask "$(t 'Option [1-5]' 'Вариант [1-5]')" "1")"
     case "$choice" in
       1)
         local archive_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz"
@@ -434,11 +489,12 @@ acquire_yadal_binary() {
         warn "Failed to download yadal from ${archive_url} (or ${raw_url})"
         ;;
       2)
-        REPO_URL="$(ask "Repository URL" "$REPO_URL")"
+        REPO_URL="$(ask "$(t 'Repository URL' 'URL репозитория')" "$REPO_URL")"
+        REPO_URL="${REPO_URL%/}"
         ;;
       3)
         local p
-        p="$(ask "Path to yadal binary" "")"
+        p="$(ask "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
         if [[ -x "$p" ]]; then
           install -m 0755 "$p" /usr/local/bin/yadal
           YADAL_BIN_SELECTED="/usr/local/bin/yadal"
@@ -449,11 +505,7 @@ acquire_yadal_binary() {
         fi
         ;;
       4)
-        if [[ "$UI_LANG" == "ru" ]]; then
-          warn "Сборка yadal из исходников: установит пакеты сборки, rustup (--profile minimal) и скомпилирует релизный бинарник."
-        else
-          warn "Building yadal from source: installs build tools, rustup (--profile minimal), and compiles release binary."
-        fi
+        warn "$(t 'Building yadal from source: installs build tools, rustup (--profile minimal), and compiles release binary.' 'Сборка yadal из исходников: установит пакеты сборки, rustup (--profile minimal) и скомпилирует релизный бинарник.')"
         case "$PKG_MGR" in
           apt)
             local pkg
@@ -499,7 +551,7 @@ cleanup_yadal_build_env() {
   if [[ "$YADAL_BUILT_BY_SCRIPT" -eq 0 && "$INSTALLED_RUSTUP" -eq 0 && ${#INSTALLED_BUILD_PKGS[@]} -eq 0 ]]; then
     return 0
   fi
-  if ask_yn "Clean up yadal build environment? / Очистить окружение сборки yadal?" "y"; then
+  if ask_yn "$(t 'Clean up yadal build environment?' 'Очистить окружение сборки yadal?')" "y"; then
     if [[ "$INSTALLED_RUSTUP" -eq 1 ]]; then
       rustup self uninstall -y || true
       rm -rf "$HOME/.rustup" "$HOME/.cargo"
@@ -511,8 +563,48 @@ cleanup_yadal_build_env() {
   fi
 }
 
+choose_yadal_template() {
+  local label="$1" path="$2" default_tpl="$3" example="$4"
+  local current_tpl=""
+  if [[ -f "$path" ]]; then
+    current_tpl="$(python3 - "$path" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8", errors="replace")
+m = re.search(r"(?m)^output_template\s*=\s*(?:'((?:''|[^'])*)'|\"((?:\\\"|[^\"])*)\")", txt)
+if m:
+    print((m.group(1) or "").replace("''", "'") if m.group(1) is not None else (m.group(2) or ""))
+PY
+)"
+  fi
+  echo
+  echo "$(t 'Profile' 'Профиль'): $label ($path)"
+  echo "  1) $(t 'Default' 'По умолчанию'): $example"
+  if [[ -n "$current_tpl" ]]; then
+    echo "  2) $(t 'Keep current template' 'Оставить текущий шаблон')"
+  fi
+  echo "  3) $(t 'Custom MiniJinja template' 'Свой шаблон MiniJinja')"
+  local def_opt="1"
+  if [[ -n "$current_tpl" ]]; then
+    def_opt="2"
+  fi
+  local ch
+  ch="$(ask "$(t 'Choice' 'Выбор')" "$def_opt")"
+  if [[ "$ch" == "2" && -n "$current_tpl" ]]; then
+    printf "%s\n" "$current_tpl"
+  elif [[ "$ch" == "3" ]]; then
+    ask "$(t 'Template' 'Шаблон')" "${current_tpl:-$default_tpl}"
+  else
+    printf "%s\n" "$default_tpl"
+  fi
+}
+
 write_yadal_toml_if_safe() {
   local path="$1" tpl="$2" qual="$3"
+  if [[ "$tpl" == *$'\n'* || "$tpl" == *$'\r'* ]]; then
+    warn "Multiline output_template is not supported; keeping original for $path"
+    return 0
+  fi
   mkdir -p "$(dirname "$path")"
   if [[ -f "$path" ]]; then
     if ! grep -q '^\[download\]' "$path"; then
@@ -564,12 +656,12 @@ location = /run/updatedailydiscovery { return 301 /run/updatedailydiscovery/; }
 # --- Daily Discovery END ---
 EOF
 )"
-  if ! ask_yn "Configure Nginx location block automatically?" "n"; then
+  if ! ask_yn "$(t 'Configure Nginx location block automatically?' 'Настроить блок location в Nginx автоматически?')" "n"; then
     echo "$snippet"
     return 0
   fi
   local ng_file real_ng
-  ng_file="$(ask "Nginx site file" "/etc/nginx/sites-enabled/default")"
+  ng_file="$(ask "$(t 'Nginx site file' 'Файл сайта Nginx')" "/etc/nginx/sites-enabled/default")"
   real_ng="$(readlink -f "$ng_file" 2>/dev/null || echo "$ng_file")"
   if [[ ! -f "$real_ng" ]]; then
     warn "Nginx file not found: $real_ng"
@@ -586,10 +678,45 @@ import pathlib, re, sys
 p, snippet = pathlib.Path(sys.argv[1]), sys.argv[2]
 txt = p.read_text(encoding="utf-8")
 txt = re.sub(r"# --- Daily Discovery BEGIN ---.*?# --- Daily Discovery END ---\n?", "", txt, flags=re.S)
-idx = txt.rfind("}")
-if idx == -1:
+
+server_match = re.search(r"\bserver\s*\{", txt)
+if not server_match:
     sys.exit(2)
-p.write_text(txt[:idx] + "\n" + snippet + "\n" + txt[idx:], encoding="utf-8")
+
+depth = 0
+in_single = False
+in_double = False
+escaped = False
+insert_idx = -1
+
+for i in range(server_match.start(), len(txt)):
+    ch = txt[i]
+    if escaped:
+        escaped = False
+        continue
+    if ch == "\\" and in_double:
+        escaped = True
+        continue
+    if ch == "'" and not in_double:
+        in_single = not in_single
+        continue
+    if ch == '"' and not in_single:
+        in_double = not in_double
+        continue
+    if in_single or in_double:
+        continue
+    if ch == "{":
+        depth += 1
+    elif ch == "}":
+        depth -= 1
+        if depth == 0:
+            insert_idx = i
+            break
+
+if insert_idx == -1:
+    sys.exit(2)
+
+p.write_text(txt[:insert_idx] + "\n" + snippet + "\n" + txt[insert_idx:], encoding="utf-8")
 PY
   if nginx -t && systemctl reload nginx; then
     ok "Nginx reloaded (backup: $backup)"
@@ -632,10 +759,107 @@ setup_venv() {
   chown -R root:root "$APP_DIR/venv"
 }
 
+collect_env() {
+  load_env_safe "$APP_DIR/.env"
+  local nd_url nd_user nd_pass lb_user lb_token web_user web_pass web_port
+  while true; do
+    nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
+    nd_user="$(ask "Navidrome user" "${ND_USER:-admin}")"
+    nd_pass="$(ask_secret "Navidrome password" "${ND_PASS:-}")"
+    lb_user="$(ask "ListenBrainz user" "${LISTENBRAINZ_USER:-}")"
+    lb_token="$(ask_secret "ListenBrainz token" "${LISTENBRAINZ_TOKEN:-}")"
+    if check_api_credentials "$nd_url" "$nd_user" "$nd_pass" "$lb_token"; then
+      break
+    fi
+    if ! ask_yn "$(t 'Retry credentials?' 'Повторить ввод данных?')" "y"; then
+      break
+    fi
+  done
+
+  web_user="$(ask "Web UI user" "${WEB_USER:-admin}")"
+  web_pass="$(ask_secret "Web UI password" "${WEB_PASS:-}")"
+  web_port="$(ask "Web UI port" "${WEB_PORT:-8765}")"
+
+  local ua_url ua_email mb_ua
+  ua_url="$(ask "Site URL (for MusicBrainz User-Agent)" "https://example.com")"
+  ua_email="$(ask "Contact email (for MusicBrainz User-Agent)" "admin@example.com")"
+  mb_ua="DailyDiscoveryYadal/1.0 (${ua_url}; ${ua_email})"
+
+  local nc_enabled="0" nc_occ="" nc_user="${NEXTCLOUD_USER:-}"
+  local nc_disc="${NC_PATH_DISCOVERY:-}" nc_var="${NC_PATH_VARIOUS:-}"
+  local nc_var_alb="${NC_PATH_VARIOUS_ALBUMS:-}" nc_music="${NC_PATH_MUSIC:-}"
+  local nc_default="n"
+  if [[ "${NEXTCLOUD_ENABLED:-0}" == "1" ]]; then
+    nc_default="y"
+  fi
+  if ask_yn "$(t 'Enable Nextcloud occ scan?' 'Включить сканирование Nextcloud (occ)?')" "$nc_default"; then
+    nc_enabled="1"
+    nc_occ="$(ask "occ command" "${NEXTCLOUD_OCC_CMD:-php /var/www/nextcloud/occ}")"
+    nc_user="$(ask "Nextcloud user" "${NEXTCLOUD_USER:-admin}")"
+    nc_music="$(ask "Nextcloud path for music" "$nc_music")"
+    nc_disc="$(ask "Nextcloud path for DailyDiscovery" "$nc_disc")"
+    nc_var="$(ask "Nextcloud path for Various" "$nc_var")"
+    nc_var_alb="$(ask "Nextcloud path for Various Albums" "$nc_var_alb")"
+  fi
+
+  local music_root="${MUSIC_ROOT:-/srv/music}"
+  music_root="$(ask "Music root" "$music_root")"
+  local discovery_dir="${DISCOVERY_DIR:-$music_root/DailyDiscovery}"
+  local various_dir="${VARIOUS_DIR:-$music_root/Various}"
+  local various_albums_dir="${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}"
+  local audio_quality
+  audio_quality="$(ask "yadal quality" "hi-res")"
+
+  local tpl_single_def='{{ album.artists[0] }} - {{ album.title }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local tpl_album_def='{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local tpl_music_def='{{ album.artists[0] }}/{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+
+  local tpl_single tpl_album tpl_music
+  tpl_single="$(choose_yadal_template "DailyDiscovery / Various" "$APP_DIR/config_single/yadal/config.toml" "$tpl_single_def" "Muse - Origin - Bliss.flac")"
+  tpl_album="$(choose_yadal_template "Various Albums / ZIP" "$APP_DIR/config_album/yadal/config.toml" "$tpl_album_def" "Muse - Origin/02 Bliss.flac")"
+  tpl_music="$(choose_yadal_template "music" "$APP_DIR/config/yadal/config.toml" "$tpl_music_def" "Muse/Muse - Origin/02 Bliss.flac")"
+
+  write_yadal_toml_if_safe "$APP_DIR/config_single/yadal/config.toml" "$tpl_single" "$audio_quality"
+  write_yadal_toml_if_safe "$APP_DIR/config_album/yadal/config.toml" "$tpl_album" "$audio_quality"
+  write_yadal_toml_if_safe "$APP_DIR/config/yadal/config.toml" "$tpl_music" "$audio_quality"
+
+  export SVC_USER UI_LANG LANG="$SYS_LOCALE" LC_ALL="$SYS_LOCALE"
+  export NAVIDROME_URL="$nd_url" ND_USER="$nd_user" ND_PASS="$nd_pass"
+  export LISTENBRAINZ_USER="$lb_user" LISTENBRAINZ_TOKEN="$lb_token" MB_USER_AGENT="$mb_ua"
+  export WEB_USER="$web_user" WEB_PASS="$web_pass" WEB_PORT="$web_port"
+  export YADAL_BIN="$YADAL_BIN_SELECTED" TIDAL_COUNTRY="${TIDAL_COUNTRY:-US}"
+  export NEXTCLOUD_ENABLED="$nc_enabled" NEXTCLOUD_OCC_CMD="$nc_occ" NEXTCLOUD_USER="$nc_user"
+  export NC_PATH_MUSIC="$nc_music" NC_PATH_DISCOVERY="$nc_disc" NC_PATH_VARIOUS="$nc_var" NC_PATH_VARIOUS_ALBUMS="$nc_var_alb"
+  export MUSIC_ROOT="$music_root" DISCOVERY_DIR="$discovery_dir"
+  export VARIOUS_DIR="$various_dir" VARIOUS_ALBUMS_DIR="$various_albums_dir"
+  export RETENTION_DAYS="${RETENTION_DAYS:-30}" MB_RETRY_DELAY_MINUTES="${MB_RETRY_DELAY_MINUTES:-15}" CRON_SLEEP_MAX_SEC="${CRON_SLEEP_MAX_SEC:-129600}"
+
+  write_env_file "$APP_DIR/.env"
+  chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
+  chmod 0600 "$APP_DIR/.env"
+
+  if command -v htpasswd >/dev/null 2>&1 && [[ -n "$web_user" && -n "$web_pass" ]]; then
+    mkdir -p "$(dirname "$HTPASSWD_FILE")"
+    if [[ -f "$HTPASSWD_FILE" ]]; then
+      printf "%s\n" "$web_pass" | htpasswd -i -b "$HTPASSWD_FILE" "$web_user" >/dev/null
+    else
+      printf "%s\n" "$web_pass" | htpasswd -i -c -b "$HTPASSWD_FILE" "$web_user" >/dev/null
+    fi
+  fi
+
+  configure_nginx_flow "$web_port"
+  echo "Summary: .env=$APP_DIR/.env (secrets: ND_PASS, WEB_PASS, LISTENBRAINZ_TOKEN)"
+  echo "Services: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
+}
+
 install_units_and_cron() {
   local music_root="${MUSIC_ROOT:-/srv/music}"
   local web_port="${WEB_PORT:-8765}"
   local sleep_max="${CRON_SLEEP_MAX_SEC:-129600}"
+  local py_bin="${APP_DIR}/venv/bin/python"
+  if [[ ! -x "$py_bin" ]]; then
+    py_bin="/usr/bin/python3"
+  fi
 
   cat > /etc/systemd/system/discovery-web.service <<EOF
 [Unit]
@@ -669,7 +893,7 @@ User=${SVC_USER}
 Group=${SVC_GROUP}
 WorkingDirectory=${APP_DIR}
 EnvironmentFile=-${APP_DIR}/.env
-ExecStart=/usr/bin/flock -n /tmp/daily_discovery.lock /usr/bin/python3 -u ${APP_DIR}/mb_prefetch.py
+ExecStart=/usr/bin/flock -n /tmp/daily_discovery.lock ${py_bin} -u ${APP_DIR}/mb_prefetch.py
 EOF
 
   cat > /etc/systemd/system/discovery-mb-prefetch.timer <<EOF
@@ -687,7 +911,7 @@ EOF
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
   systemctl restart discovery-web.service
 
-  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${sleep_max})) && cd ${APP_DIR} && /usr/bin/flock -n /tmp/daily_discovery.lock /usr/bin/python3 ${APP_DIR}/daily_discovery.py >> ${LOGS_DIR}/cron.log 2>&1"
+  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${sleep_max})) && cd ${APP_DIR} && /usr/bin/flock -n /tmp/daily_discovery.lock ${py_bin} ${APP_DIR}/daily_discovery.py >> ${LOGS_DIR}/cron.log 2>&1"
   local tmp_cron old_cron
   tmp_cron="$(mktemp)"
   if old_cron="$(crontab -u "$SVC_USER" -l 2>/dev/null)"; then
@@ -711,114 +935,6 @@ EOF
   fi
 }
 
-collect_env() {
-  if [[ -f "$APP_DIR/.env" ]]; then
-    set -a
-    # shellcheck disable=SC1091
-    . "$APP_DIR/.env"
-    set +a
-  fi
-  local nd_url nd_user nd_pass lb_user lb_token web_user web_pass web_port
-  while true; do
-    nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
-    nd_user="$(ask "Navidrome user" "${ND_USER:-admin}")"
-    nd_pass="$(ask_secret "Navidrome password" "${ND_PASS:-}")"
-    lb_user="$(ask "ListenBrainz user" "${LISTENBRAINZ_USER:-}")"
-    lb_token="$(ask_secret "ListenBrainz token" "${LISTENBRAINZ_TOKEN:-}")"
-    if check_api_credentials "$nd_url" "$nd_user" "$nd_pass" "$lb_user" "$lb_token"; then
-      break
-    fi
-    if ! ask_yn "Retry credentials?" "y"; then
-      break
-    fi
-  done
-  web_user="$(ask "Web UI user" "${WEB_USER:-admin}")"
-  web_pass="$(ask_secret "Web UI password" "${WEB_PASS:-}")"
-  web_port="$(ask "Web UI port" "${WEB_PORT:-8765}")"
-  local ua_url ua_email mb_ua
-  ua_url="$(ask "Site URL" "https://example.com")"
-  ua_email="$(ask "Contact email" "admin@example.com")"
-  mb_ua="DailyDiscoveryYadal/1.0 (${ua_url}; ${ua_email})"
-
-  local nc_enabled="0" nc_occ="" nc_user="${NEXTCLOUD_USER:-}"
-  local nc_disc="${NC_PATH_DISCOVERY:-}" nc_var="${NC_PATH_VARIOUS:-}"
-  local nc_var_alb="${NC_PATH_VARIOUS_ALBUMS:-}" nc_music="${NC_PATH_MUSIC:-}"
-  local nc_default="n"
-  if [[ "${NEXTCLOUD_ENABLED:-0}" == "1" ]]; then
-    nc_default="y"
-  fi
-  if ask_yn "Enable Nextcloud scan?" "$nc_default"; then
-    nc_enabled="1"
-    nc_occ="$(ask "occ command" "${NEXTCLOUD_OCC_CMD:-php /var/www/nextcloud/occ}")"
-    nc_user="$(ask "Nextcloud user" "${NEXTCLOUD_USER:-admin}")"
-    nc_music="$(ask "Nextcloud path for music" "$nc_music")"
-    nc_disc="$(ask "Nextcloud path for DailyDiscovery" "$nc_disc")"
-    nc_var="$(ask "Nextcloud path for Various" "$nc_var")"
-    nc_var_alb="$(ask "Nextcloud path for Various Albums" "$nc_var_alb")"
-  fi
-
-  local music_root="${MUSIC_ROOT:-/srv/music}"
-  music_root="$(ask "Music root" "$music_root")"
-  local discovery_dir="${DISCOVERY_DIR:-$music_root/DailyDiscovery}"
-  local various_dir="${VARIOUS_DIR:-$music_root/Various}"
-  local various_albums_dir="${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}"
-  local audio_quality
-  audio_quality="$(ask "yadal quality" "hi-res")"
-
-  local tpl_single='{{ album.artists[0] }} - {{ album.title }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  local tpl_album='{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  local tpl_music='{{ album.artists[0] }}/{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  write_yadal_toml_if_safe "$APP_DIR/config_single/yadal/config.toml" "$tpl_single" "$audio_quality"
-  write_yadal_toml_if_safe "$APP_DIR/config_album/yadal/config.toml" "$tpl_album" "$audio_quality"
-  write_yadal_toml_if_safe "$APP_DIR/config/yadal/config.toml" "$tpl_music" "$audio_quality"
-
-  cat > "$APP_DIR/.env" <<EOF
-SVC_USER=${SVC_USER}
-UI_LANG=${UI_LANG}
-LANG=${SYS_LOCALE}
-LC_ALL=${SYS_LOCALE}
-NAVIDROME_URL=${nd_url}
-ND_USER=${nd_user}
-ND_PASS=${nd_pass}
-LISTENBRAINZ_USER=${lb_user}
-LISTENBRAINZ_TOKEN=${lb_token}
-MB_USER_AGENT=${mb_ua}
-WEB_USER=${web_user}
-WEB_PASS=${web_pass}
-WEB_PORT=${web_port}
-YADAL_BIN=${YADAL_BIN_SELECTED}
-TIDAL_COUNTRY=${TIDAL_COUNTRY:-US}
-NEXTCLOUD_ENABLED=${nc_enabled}
-NEXTCLOUD_OCC_CMD=${nc_occ}
-NEXTCLOUD_USER=${nc_user}
-NC_PATH_MUSIC=${nc_music}
-NC_PATH_DISCOVERY=${nc_disc}
-NC_PATH_VARIOUS=${nc_var}
-NC_PATH_VARIOUS_ALBUMS=${nc_var_alb}
-MUSIC_ROOT=${music_root}
-DISCOVERY_DIR=${discovery_dir}
-VARIOUS_DIR=${various_dir}
-VARIOUS_ALBUMS_DIR=${various_albums_dir}
-RETENTION_DAYS=${RETENTION_DAYS:-30}
-MB_RETRY_DELAY_MINUTES=${MB_RETRY_DELAY_MINUTES:-15}
-CRON_SLEEP_MAX_SEC=${CRON_SLEEP_MAX_SEC:-129600}
-EOF
-  chmod 0600 "$APP_DIR/.env"
-  chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
-
-  if command -v htpasswd >/dev/null 2>&1 && [[ -n "$web_user" && -n "$web_pass" ]]; then
-    mkdir -p "$(dirname "$HTPASSWD_FILE")"
-    if [[ -f "$HTPASSWD_FILE" ]]; then
-      printf "%s\n" "$web_pass" | htpasswd -i -b "$HTPASSWD_FILE" "$web_user" >/dev/null
-    else
-      printf "%s\n" "$web_pass" | htpasswd -i -c -b "$HTPASSWD_FILE" "$web_user" >/dev/null
-    fi
-  fi
-  configure_nginx_flow "$web_port"
-  echo "Summary: .env=$APP_DIR/.env (secrets: ND_PASS, WEB_PASS, LISTENBRAINZ_TOKEN)"
-  echo "Services: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
-}
-
 if [[ "$MODE" == "check" ]]; then
   run_check
 fi
@@ -826,12 +942,7 @@ if [[ "$MODE" == "remove" ]]; then
   run_remove
 fi
 if [[ "$MODE" == "dry_run" ]]; then
-  if [[ -f "$APP_DIR/.env" ]]; then
-    set -a
-    # shellcheck disable=SC1091
-    . "$APP_DIR/.env"
-    set +a
-  fi
+  load_env_safe "$APP_DIR/.env"
   python3 "$APP_DIR/daily_discovery.py" --dry-run
   exit $?
 fi
@@ -843,12 +954,14 @@ maybe_wrap_in_screen
 if [[ "$MODE" == "lang" ]]; then
   case "$UI_LANG_ARG" in
     en|ru) UI_LANG="$UI_LANG_ARG" ;;
-    *) err "Unsupported language: $UI_LANG_ARG (use en or ru)"; exit 1 ;;
+    *) err "Use en or ru"; exit 1 ;;
   esac
   ensure_system_locale "$UI_LANG"
   detect_previous_service_user
+  load_env_safe "$APP_DIR/.env"
+  export UI_LANG LANG="$(map_sys_locale "$UI_LANG")" LC_ALL="$(map_sys_locale "$UI_LANG")"
   if [[ -f "$APP_DIR/.env" ]]; then
-    sed -i "s/^UI_LANG=.*/UI_LANG=${UI_LANG}/" "$APP_DIR/.env"
+    write_env_file "$APP_DIR/.env"
   fi
   systemctl restart discovery-web.service || true
   exit 0
@@ -867,7 +980,7 @@ if [[ "$MODE" == "install" ]]; then
   collect_env
   install_units_and_cron
   cleanup_yadal_build_env
-  if ask_yn "Run read-only --dry-run check now?" "y"; then
+  if ask_yn "$(t 'Run read-only --dry-run check now?' 'Запустить проверку --dry-run прямо сейчас?')" "y"; then
     sudo -u "$SVC_USER" "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run || true
     echo "Repeat later: sudo -u $SVC_USER $APP_DIR/venv/bin/python $APP_DIR/daily_discovery.py --dry-run"
   fi

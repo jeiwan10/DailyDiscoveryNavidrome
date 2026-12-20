@@ -24,19 +24,76 @@ LOGS_DIR = APP_DIR / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 LOCK_FILE = Path("/tmp/daily_discovery.lock")
 
+def _split_env_value_and_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    out: list[str] = []
 
-def load_env_file(path: Path) -> None:
+    for ch in raw:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            continue
+        if ch == "#" and not in_single and not in_double:
+            # Комментарий вне кавычек (если перед ним пробел/таб или начало строки)
+            if not out or out[-1].isspace():
+                break
+        out.append(ch)
+
+    return "".join(out).strip()
+
+
+def _unquote_env_value(raw: str) -> str:
+    val = _split_env_value_and_comment(raw)
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        quote = val[0]
+        inner = val[1:-1]
+        if quote == '"':
+            buf: list[str] = []
+            i = 0
+            while i < len(inner):
+                ch = inner[i]
+                if ch == "\\" and i + 1 < len(inner):
+                    nxt = inner[i + 1]
+                    mapping = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
+                    if nxt in mapping:
+                        buf.append(mapping[nxt])
+                        i += 2
+                        continue
+                buf.append(ch)
+                i += 1
+            return "".join(buf)
+        return inner
+    return val
+
+
+def load_env_file(path: Path, *, override: bool = True) -> None:
     if not path.exists():
         return
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip().strip('"').strip("'")
-        os.environ.setdefault(k, v)
-
+        key, val_raw = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = _unquote_env_value(val_raw)
+        if override or key not in os.environ:
+            os.environ[key] = val
 
 load_env_file(APP_DIR / ".env")
 UI_LANG = os.environ.get("UI_LANG", "en")
