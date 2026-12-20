@@ -683,7 +683,8 @@ def download_with_yadal(artist: str, title: str, outdir: Path, rotator: SessionR
         rotator.advance()
         return False, True
     if proc.returncode != 0:
-        log_msg(tr("yadal_err", code=proc.returncode, err=(proc.stderr or proc.stdout or "").strip()))
+        err_out = "\n".join(x.strip() for x in (proc.stdout, proc.stderr) if x and x.strip())
+        log_msg(tr("yadal_err", code=proc.returncode, err=err_out))
         rotator.advance()
         return False, True
     rotator.advance()

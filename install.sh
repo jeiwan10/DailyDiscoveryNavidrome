@@ -29,6 +29,7 @@ SITE_URL_INPUT="https://example.com"
 WEB_UI_URL=""
 INSTALL_LOG_ACTIVE=0
 TMP_FETCH_DIR=""
+DETECTED_TIDAL_COUNTRY=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -305,9 +306,14 @@ sync_env_from_example() {
   done
   [[ -n "$example_path" ]] || return 0
 
+  local current_svc_user="$SVC_USER"
   load_env_safe "$target"
+  export SVC_USER="$current_svc_user"
   export LOGS_DIR="$LOGS_DIR"
   export LOG_FILE="$APP_LOG_FILE"
+  if [[ -n "$DETECTED_TIDAL_COUNTRY" ]]; then
+    export TIDAL_COUNTRY="$DETECTED_TIDAL_COUNTRY"
+  fi
   write_env_file "$target"
   chown "$SVC_USER:$SVC_GROUP" "$target"
   chmod 0600 "$target"
@@ -789,6 +795,60 @@ sync_yadal_session_file() {
   done
 }
 
+detect_tidal_country_from_session() {
+  local session_path="${1:-}"
+  if [[ -z "$session_path" ]]; then
+    local p
+    for p in \
+      "$APP_DIR/config/yadal/session.json" \
+      "$APP_DIR/config_single/yadal/session.json" \
+      "$APP_DIR/config_album/yadal/session.json"; do
+      if [[ -s "$p" ]]; then
+        session_path="$p"
+        break
+      fi
+    done
+  fi
+  [[ -s "$session_path" ]] || return 1
+
+  local country
+  country="$(python3 - "$session_path" <<'PY' 2>/dev/null || true
+import json, re, sys
+from pathlib import Path
+
+def find_cc(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() in ("country_code", "countrycode") and isinstance(v, str) and re.fullmatch(r"[A-Za-z]{2}", v.strip()):
+                return v.strip().upper()
+        for v in obj.values():
+            res = find_cc(v)
+            if res:
+                return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = find_cc(item)
+            if res:
+                return res
+    return ""
+
+try:
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"))
+    print(find_cc(data))
+except Exception:
+    pass
+PY
+)"
+  if [[ -n "$country" ]]; then
+    DETECTED_TIDAL_COUNTRY="$country"
+    TIDAL_COUNTRY="$country"
+    export TIDAL_COUNTRY
+    ok "$(t "Detected TIDAL country from session: $TIDAL_COUNTRY" "Определён регион TIDAL из сессии: $TIDAL_COUNTRY")"
+    return 0
+  fi
+  return 1
+}
+
 check_yadal_sessions() {
   local targets=(
     "$APP_DIR/config/yadal/session.json"
@@ -806,6 +866,7 @@ check_yadal_sessions() {
     return 1
   fi
   sync_yadal_session_file "$found"
+  detect_tidal_country_from_session "$found" || true
   ok "$(t "TIDAL session.json found ($found)" "Найден TIDAL session.json ($found)")"
   return 0
 }
@@ -890,6 +951,7 @@ run_renew_session_menu() {
 
       if test_yadal_session_file "$src_file"; then
         sync_yadal_session_file "$src_file"
+        detect_tidal_country_from_session "$src_file" || true
         ok "$(t "session.json synced to target directories" "session.json разложен по целевым папкам")"
       else
         print_session_instructions
@@ -921,9 +983,13 @@ run_renew_session_menu() {
 
 run_yadal_pkce_auth() {
   if [[ -z "$YADAL_BIN_SELECTED" || ! -x "$YADAL_BIN_SELECTED" ]]; then
-    warn "$(t "yadal binary not found; skipping PKCE login" "Бинарник yadal не найден; пропускаю PKCE-авторизацию")"
-    print_session_instructions
-    return 0
+    if command -v yadal >/dev/null 2>&1; then
+      YADAL_BIN_SELECTED="$(command -v yadal)"
+    else
+      warn "$(t "yadal binary not found; skipping PKCE login" "Бинарник yadal не найден; пропускаю PKCE-авторизацию")"
+      print_session_instructions
+      return 0
+    fi
   fi
 
   if check_yadal_sessions; then
@@ -1477,7 +1543,13 @@ setup_venv() {
 }
 
 collect_env() {
+  local current_svc_user="$SVC_USER"
   load_env_safe "$APP_DIR/.env"
+  SVC_USER="$current_svc_user"
+  if [[ -n "$DETECTED_TIDAL_COUNTRY" ]]; then
+    TIDAL_COUNTRY="$DETECTED_TIDAL_COUNTRY"
+  fi
+
   local nd_url nd_user nd_pass lb_user lb_token web_user web_pass web_port
   nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
   while true; do
@@ -1732,6 +1804,11 @@ if [[ "$MODE" == "renew_session" ]]; then
   YADAL_BIN_SELECTED="${YADAL_BIN:-/usr/local/bin/yadal}"
   enable_install_log
   run_renew_session_menu
+  if detect_tidal_country_from_session && [[ -f "$APP_DIR/.env" ]]; then
+    write_env_file "$APP_DIR/.env"
+    chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
+    chmod 0600 "$APP_DIR/.env"
+  fi
   hold_screen_before_exit
   exit 0
 fi
@@ -1762,8 +1839,8 @@ if [[ "$MODE" == "install" ]]; then
   deploy_files_and_perms
   setup_venv
   acquire_yadal_binary
-  collect_env
   run_yadal_pkce_auth
+  collect_env
   install_units_and_cron
   cleanup_yadal_build_env
   print_final_summary
@@ -1782,17 +1859,21 @@ elif [[ "$MODE" == "update" ]]; then
   detect_previous_service_user
   SVC_USER="${PREV_SVC_USER:-navidrome}"
   SVC_GROUP="$(id -gn "$SVC_USER")"
+  export SVC_USER
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   sync_env_from_example
+  SVC_USER="${PREV_SVC_USER:-$SVC_USER}"
+  SVC_GROUP="$(id -gn "$SVC_USER")"
+  export SVC_USER
   setup_venv
   install_units_and_cron
   print_final_summary
 elif [[ "$MODE" == "reconfigure" ]]; then
   choose_service_user
   ensure_system_locale "$UI_LANG"
-  collect_env
   run_yadal_pkce_auth
+  collect_env
   deploy_files_and_perms
   install_units_and_cron
   print_final_summary
