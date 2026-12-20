@@ -163,12 +163,7 @@
           <label for="lang-select" data-i18n="lang_label">Lang:</label>
           <select id="lang-select" class="lang-select" onchange="setLanguage(this.value)">
             <option value="en">English</option>
-            <option value="de">Deutsch</option>
-            <option value="es">Español</option>
             <option value="ru">Русский</option>
-            <option value="uk">Українська</option>
-            <option value="zh">中文</option>
-            <option value="ja">日本語</option>
           </select>
         </div>
       </div>
@@ -221,7 +216,7 @@
 
   <div class="window" id="logs-window" onmousedown="focusWindow('logs-window')">
     <div class="window-header" data-target="logs-window">
-      <div data-i18n="win_logs">📄 Execution Log (cron.log)</div>
+      <div data-i18n="win_logs">📄 Execution Log (daily_discovery.log)</div>
       <div class="window-controls">
         <span class="win-btn" onclick="minimizeWindow('logs-window')" data-i18n-title="minimize" title="Minimize">_</span>
         <span class="win-btn disabled">□</span>
@@ -252,10 +247,10 @@
   </div>
 
 <script>
-const SUPPORTED_LANGS = ["en", "de", "es", "ru", "uk", "zh", "ja"];
+const SUPPORTED_LANGS = ["en", "ru"];
 const I18N = {
   en: {
-    title: "Daily Discovery – Web Portal", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Execution Log (cron.log)",
+    title: "Daily Discovery – Web Portal", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Execution Log (daily_discovery.log)",
     minimize: "Minimize", banner_title: "Daily Discovery & TIDAL Manager",
     banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
     lang_label: "Lang:", sec_playlists: "Playlists", btn_rebuild: "Rebuild playlist", btn_init: "Initialize all 3 (--init)",
@@ -269,38 +264,8 @@ const I18N = {
     zip_download: "Download ", zip_error: "Download/packaging failed — check logs.", zip_building: "Downloading and building ZIP (job ",
     job_started: "Background job started (job ", err_start: "Failed to start"
   },
-  de: {
-    title: "Daily Discovery – Webportal", win_main: "📁 Daily Discovery – Steuerzentrale", win_logs: "📄 Ausführungsprotokoll (cron.log)",
-    minimize: "Minimieren", banner_title: "Daily Discovery & TIDAL Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
-    lang_label: "Sprache:", sec_playlists: "Playlists", btn_rebuild: "Playlist neu erstellen", btn_init: "Alle 3 initialisieren (--init)",
-    sec_nc: "Nextcloud-Scan (occ files:scan)", btn_scan_all: "Nextcloud scannen (alle)", sec_tidal: "TIDAL-Download (yadal)",
-    lbl_url: "URL oder ID:", ph_url: "https://tidal.com/album/... oder 582787486", lbl_target: "Ziel:",
-    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "ZIP herunterladen (Interpret - Album)",
-    btn_download: "Herunterladen »", status_ready: "Bereit.", status_running: "Läuft: ", btn_copy: "Log kopieren",
-    btn_dl_log: ".txt speichern", btn_refresh: "Aktualisieren", lbl_autorefresh: "Auto-Aktualisierung",
-    log_select_hint: "Markieren und Kopieren aktiviert", log_copied: "Log in Zwischenablage kopiert.", log_copy_err: "Automatisches Kopieren fehlgeschlagen.",
-    log_interval: "Intervall: 2 Sek.", log_empty: "(Log ist leer)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Log-Ansicht",
-    zip_download: "Herunterladen ", zip_error: "Download/Packen fehlgeschlagen — siehe Logs.", zip_building: "Lade herunter und erstelle ZIP (Job ",
-    job_started: "Hintergrundjob gestartet (Job ", err_start: "Start fehlgeschlagen"
-  },
-  es: {
-    title: "Daily Discovery – Portal Web", win_main: "📁 Daily Discovery – Panel de Control", win_logs: "📄 Registro de ejecución (cron.log)",
-    minimize: "Minimizar", banner_title: "Daily Discovery & TIDAL Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
-    lang_label: "Idioma:", sec_playlists: "Listas", btn_rebuild: "Reconstruir lista", btn_init: "Inicializar las 3 (--init)",
-    sec_nc: "Escaneo de Nextcloud (occ files:scan)", btn_scan_all: "Escanear Nextcloud (todo)", sec_tidal: "Descarga de TIDAL (yadal)",
-    lbl_url: "URL o ID:", ph_url: "https://tidal.com/album/... o 582787486", lbl_target: "Destino:",
-    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Descargar ZIP (Artista - Álbum)",
-    btn_download: "Descargar »", status_ready: "Listo.", status_running: "Ejecutando: ", btn_copy: "Copiar registro",
-    btn_dl_log: "Descargar .txt", btn_refresh: "Actualizar", lbl_autorefresh: "Actualización auto.",
-    log_select_hint: "Selección y copia activadas", log_copied: "Registro copiado al portapapeles.", log_copy_err: "No se pudo copiar automáticamente.",
-    log_interval: "Actualización: 2 s", log_empty: "(registro vacío)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Registros",
-    zip_download: "Descargar ", zip_error: "Error al descargar/empaquetar — revisa los registros.", zip_building: "Descargando y creando ZIP (tarea ",
-    job_started: "Tarea en segundo plano iniciada (tarea ", err_start: "Error al iniciar"
-  },
   ru: {
-    title: "Daily Discovery – Веб-портал", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Журнал выполнения (cron.log)",
+    title: "Daily Discovery – Веб-портал", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Журнал выполнения (daily_discovery.log)",
     minimize: "Свернуть", banner_title: "Daily Discovery & TIDAL Manager",
     banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
     lang_label: "Язык:", sec_playlists: "Плейлисты", btn_rebuild: "Пересобрать плейлист", btn_init: "Инициализировать все 3 (--init)",
@@ -313,51 +278,6 @@ const I18N = {
     log_interval: "Обновление: 2 сек", log_empty: "(лог пуст)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Журнал логов",
     zip_download: "Скачать ", zip_error: "Ошибка загрузки/упаковки — смотри окно логов.", zip_building: "Скачиваю и собираю ZIP (job ",
     job_started: "Задача запущена в фоне (job ", err_start: "Ошибка запуска"
-  },
-  uk: {
-    title: "Daily Discovery – Вебпортал", win_main: "📁 Daily Discovery – Панель керування", win_logs: "📄 Журнал виконання (cron.log)",
-    minimize: "Згорнути", banner_title: "Daily Discovery & TIDAL Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
-    lang_label: "Мова:", sec_playlists: "Плейлисти", btn_rebuild: "Перезібрати плейлист", btn_init: "Ініціалізувати всі 3 (--init)",
-    sec_nc: "Сканування Nextcloud (occ files:scan)", btn_scan_all: "Сканувати Nextcloud (усе)", sec_tidal: "Завантаження з TIDAL (yadal)",
-    lbl_url: "Посилання або ID:", ph_url: "https://tidal.com/album/... або 582787486", lbl_target: "Призначення:",
-    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "Завантажити ZIP (Виконавець - Альбом)",
-    btn_download: "Завантажити »", status_ready: "Готово.", status_running: "Виконується: ", btn_copy: "Копіювати лог",
-    btn_dl_log: "Завантажити .txt", btn_refresh: "Оновити", lbl_autorefresh: "Автооновлення",
-    log_select_hint: "Виділення та копіювання увімкнено", log_copied: "Лог скопійовано в буфер.", log_copy_err: "Не вдалося скопіювати лог автоматично.",
-    log_interval: "Оновлення: 2 сек", log_empty: "(лог порожній)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Журнал логів",
-    zip_download: "Завантажити ", zip_error: "Помилка завантаження/пакування — дивіться логи.", zip_building: "Завантажую та збираю ZIP (job ",
-    job_started: "Задачу запущено у фоні (job ", err_start: "Помилка запуску"
-  },
-  zh: {
-    title: "Daily Discovery – 网页控制台", win_main: "📁 Daily Discovery – 控制面板", win_logs: "📄 执行日志 (cron.log)",
-    minimize: "最小化", banner_title: "Daily Discovery & TIDAL Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
-    lang_label: "语言:", sec_playlists: "播放列表", btn_rebuild: "重建播放列表", btn_init: "初始化全部 3 个 (--init)",
-    sec_nc: "Nextcloud 扫描 (occ files:scan)", btn_scan_all: "扫描 Nextcloud（全部）", sec_tidal: "TIDAL 下载 (yadal)",
-    lbl_url: "链接或 ID:", ph_url: "https://tidal.com/album/... 或 582787486", lbl_target: "目标:",
-    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "下载 ZIP（艺术家 - 专辑）",
-    btn_download: "下载 »", status_ready: "就绪。", status_running: "正在运行: ", btn_copy: "复制日志",
-    btn_dl_log: "下载 .txt", btn_refresh: "刷新", lbl_autorefresh: "自动刷新",
-    log_select_hint: "已启用选择与复制", log_copied: "日志已复制到剪贴板。", log_copy_err: "无法自动复制日志。",
-    log_interval: "刷新: 2 秒", log_empty: "（日志为空）", tb_main: "📁 Daily Discovery", tb_logs: "📄 日志查看器",
-    zip_download: "下载 ", zip_error: "下载或打包失败 — 请查看日志。", zip_building: "正在下载并打包 ZIP (任务 ",
-    job_started: "后台任务已启动 (任务 ", err_start: "启动失败"
-  },
-  ja: {
-    title: "Daily Discovery – Webポータル", win_main: "📁 Daily Discovery – コントロールパネル", win_logs: "📄 実行ログ (cron.log)",
-    minimize: "最小化", banner_title: "Daily Discovery & TIDAL Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal • Nextcloud occ", banner_sub_short: "Navidrome • ListenBrainz • yadal",
-    lang_label: "言語:", sec_playlists: "プレイリスト", btn_rebuild: "プレイリスト再構築", btn_init: "3つすべて初期化 (--init)",
-    sec_nc: "Nextcloudスキャン (occ files:scan)", btn_scan_all: "Nextcloudをスキャン（すべて）", sec_tidal: "TIDALダウンロード (yadal)",
-    lbl_url: "URL または ID:", ph_url: "https://tidal.com/album/... または 582787486", lbl_target: "保存先:",
-    opt_various: "Various", opt_various_albums: "Various Albums", opt_music: "music", opt_zip: "ZIPをダウンロード（アーティスト - アルバム）",
-    btn_download: "ダウンロード »", status_ready: "準備完了。", status_running: "実行中: ", btn_copy: "ログをコピー",
-    btn_dl_log: ".txtを保存", btn_refresh: "更新", lbl_autorefresh: "自動更新",
-    log_select_hint: "選択とコピーが有効です", log_copied: "ログをクリップボードにコピーしました。", log_copy_err: "自動コピーに失敗しました。",
-    log_interval: "更新: 2秒", log_empty: "（ログは空です）", tb_main: "📁 Daily Discovery", tb_logs: "📄 ログビューア",
-    zip_download: "ダウンロード ", zip_error: "ダウンロード/圧縮に失敗しました — ログを確認してください。", zip_building: "ダウンロードしてZIP作成中 (ジョブ ",
-    job_started: "バックグラウンドジョブを開始しました (ジョブ ", err_start: "開始に失敗しました"
   }
 };
 

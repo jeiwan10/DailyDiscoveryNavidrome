@@ -1,7 +1,7 @@
 import os
 from typing import Any
 
-SUPPORTED_LANGS = ("en", "de", "es", "ru", "uk", "zh", "ja")
+SUPPORTED_LANGS = ("en", "ru")
 
 CATALOG: dict[str, dict[str, str]] = {
     "en": {
@@ -66,6 +66,26 @@ CATALOG: dict[str, dict[str, str]] = {
         "job_zip_error": "ZIP failed: {err}",
         "job_missing": "Job not found",
         "lock_released": "Released stale/failed lock: {path} ({reason})",
+        "web_nc_busy": "[{tag}] Nextcloud scan is already running",
+        "web_nc_start": "[{tag}] Starting Nextcloud scan: {rel}",
+        "web_nc_err": "[{tag}] Nextcloud scan failed ({rel}): {err}",
+        "web_nc_ok": "[{tag}] Nextcloud scan done: {out}",
+        "web_nc_exc": "[{tag}] Nextcloud scan exception ({rel}): {exc}",
+        "web_dd_start": "[WEB] Starting {label} (cfg={cfg})",
+        "web_dd_done": "[WEB] Finished {label}",
+        "web_yadal_busy": "[YADAL {job}] Another yadal download is already running",
+        "web_yadal_start": "[YADAL {job}] Downloading {url} -> {outdir} (cfg={cfg}, session={sess})",
+        "web_yadal_err": "[YADAL {job}] yadal failed (rc={code})",
+        "web_yadal_nofiles": "[YADAL {job}] No downloaded files found",
+        "web_yadal_done": "[YADAL {job}] Download finished",
+        "web_zip_pack": "[YADAL {job}] Packing {count} files into {name}",
+        "web_zip_ready": "[YADAL {job}] ZIP ready: {name}",
+        "web_scan_start": "[WEB] Nextcloud scan started (scope={scope})",
+        "web_scan_done": "[WEB] Nextcloud scan finished",
+        "web_scan_bg": "Nextcloud scan started in background (scope={scope})",
+        "web_lock_busy": "Busy: another job holds the lock",
+        "web_task_busy": "Busy: task '{task}' is already running",
+        "web_started_bg": "Task started in background",
     },
     "ru": {
         "pf_no_lb_user": "Не задан пользователь ListenBrainz; пропуск загрузки CF",
@@ -129,11 +149,28 @@ CATALOG: dict[str, dict[str, str]] = {
         "job_zip_error": "Ошибка ZIP: {err}",
         "job_missing": "Задание не найдено",
         "lock_released": "Снята зависшая/упавшая блокировка: {path} ({reason})",
+        "web_nc_busy": "[{tag}] Сканирование Nextcloud уже выполняется",
+        "web_nc_start": "[{tag}] Запуск сканирования Nextcloud: {rel}",
+        "web_nc_err": "[{tag}] Ошибка сканирования Nextcloud ({rel}): {err}",
+        "web_nc_ok": "[{tag}] Сканирование Nextcloud завершено: {out}",
+        "web_nc_exc": "[{tag}] Исключение при сканировании Nextcloud ({rel}): {exc}",
+        "web_dd_start": "[WEB] Запуск {label} (cfg={cfg})",
+        "web_dd_done": "[WEB] Завершено {label}",
+        "web_yadal_busy": "[YADAL {job}] Другая загрузка yadal уже выполняется",
+        "web_yadal_start": "[YADAL {job}] Загрузка {url} -> {outdir} (cfg={cfg}, session={sess})",
+        "web_yadal_err": "[YADAL {job}] Ошибка yadal (rc={code})",
+        "web_yadal_nofiles": "[YADAL {job}] Скачанные файлы не найдены",
+        "web_yadal_done": "[YADAL {job}] Загрузка завершена",
+        "web_zip_pack": "[YADAL {job}] Упаковка {count} файлов в {name}",
+        "web_zip_ready": "[YADAL {job}] ZIP готов: {name}",
+        "web_scan_start": "[WEB] Сканирование Nextcloud запущено (scope={scope})",
+        "web_scan_done": "[WEB] Сканирование Nextcloud завершено",
+        "web_scan_bg": "Сканирование Nextcloud запущено в фоне (scope={scope})",
+        "web_lock_busy": "Занято: блокировка удерживается другим процессом",
+        "web_task_busy": "Занято: уже выполняется задача «{task}»",
+        "web_started_bg": "Задача запущена в фоне",
     },
 }
-
-for _lang in ("de", "es", "uk", "zh", "ja"):
-    CATALOG[_lang] = dict(CATALOG["en"])
 
 
 def normalize_lang(lang: str | None) -> str:

@@ -31,21 +31,21 @@ def load_env_file(env_path: Path = SCRIPT_DIR / ".env") -> None:
 
 load_env_file()
 
-STATE_DIR = Path(os.getenv("STATE_DIR", str(SCRIPT_DIR / "state")))
-LOGS_DIR = Path(os.getenv("LOGS_DIR", str(SCRIPT_DIR / "logs")))
-LOG_FILE = Path(os.getenv("LOG_FILE", str(LOGS_DIR / "daily_discovery.log")))
-LOCK_FILE = Path(os.getenv("STATE_LOCK", "/tmp/daily_discovery.lock"))
+STATE_DIR = Path(os.getenv("STATE_DIR") or str(SCRIPT_DIR / "state"))
+LOGS_DIR = Path(os.getenv("LOGS_DIR") or str(SCRIPT_DIR / "logs"))
+LOG_FILE = Path(os.getenv("LOG_FILE") or str(LOGS_DIR / "daily_discovery.log"))
+LOCK_FILE = Path(os.getenv("STATE_LOCK") or "/tmp/daily_discovery.lock")
 
 CONFIG = {
     "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", "").strip(),
     "listenbrainz_token": os.getenv("LISTENBRAINZ_TOKEN", "").strip(),
-    "listenbrainz_limit": int(os.getenv("LISTENBRAINZ_LIMIT", "150")),
-    "mb_cache_file": Path(os.getenv("MB_CACHE_FILE", str(STATE_DIR / "mb_cache.json"))),
-    "retry_queue_file": Path(os.getenv("RETRY_QUEUE_FILE", str(STATE_DIR / "mb_retry_queue.json"))),
-    "batch_size": int(os.getenv("MB_PREFETCH_BATCH_SIZE", "25")),
-    "sleep_sec": float(os.getenv("MB_PREFETCH_SLEEP_SEC", "1.6")),
-    "retry_delay_minutes": int(os.getenv("MB_RETRY_DELAY_MINUTES", "10")),
-    "user_agent": os.getenv("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)"),
+    "listenbrainz_limit": int(os.getenv("LISTENBRAINZ_LIMIT") or "150"),
+    "mb_cache_file": Path(os.getenv("MB_CACHE_FILE") or str(STATE_DIR / "mb_cache.json")),
+    "retry_queue_file": Path(os.getenv("RETRY_QUEUE_FILE") or str(STATE_DIR / "mb_retry_queue.json")),
+    "batch_size": int(os.getenv("MB_PREFETCH_BATCH_SIZE") or "25"),
+    "sleep_sec": float(os.getenv("MB_PREFETCH_SLEEP_SEC") or "1.6"),
+    "retry_delay_minutes": int(os.getenv("MB_RETRY_DELAY_MINUTES") or "10"),
+    "user_agent": os.getenv("MB_USER_AGENT") or "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)",
 }
 
 
@@ -61,6 +61,29 @@ def log_msg(msg: str) -> None:
         pass
 
 
+def _pid_alive(pid: int) -> bool:
+    return pid > 0 and Path(f"/proc/{pid}").exists()
+
+
+def _stale_lock_reason(lock_path: Path, stale_after_sec: int) -> str:
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+        if age > stale_after_sec:
+            return f"stale>{stale_after_sec}s"
+    except OSError:
+        return "stat_error"
+    try:
+        content = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        first_line = content.splitlines()[0].strip() if content else ""
+        if first_line:
+            pid = int(first_line)
+            if not _pid_alive(pid):
+                return f"dead_pid={pid}"
+    except Exception:
+        return "invalid_pid"
+    return ""
+
+
 @contextlib.contextmanager
 def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,18 +94,15 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             acquired = True
         except BlockingIOError:
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-            except OSError:
-                age = 0
-            if age > stale_after_sec:
+            reason = _stale_lock_reason(lock_path, stale_after_sec)
+            if reason:
                 with contextlib.suppress(OSError):
                     lock_path.unlink()
                 fh.close()
                 fh = lock_path.open("a+", encoding="utf-8")
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
-                log_msg(tr("lock_released", path=str(lock_path), reason=f"stale>{stale_after_sec}s"))
+                log_msg(tr("lock_released", path=str(lock_path), reason=reason))
             else:
                 log_msg(tr("pf_locked"))
                 yield False
@@ -92,10 +112,9 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
         fh.write(f"{os.getpid()}\n")
         fh.flush()
         yield True
-    except Exception as exc:
-        log_msg(tr("lock_released", path=str(lock_path), reason=f"error:{exc}"))
-        with contextlib.suppress(OSError):
-            lock_path.unlink()
+    except BaseException as exc:
+        reason = "interrupted" if isinstance(exc, KeyboardInterrupt) else f"error:{exc}"
+        log_msg(tr("lock_released", path=str(lock_path), reason=reason))
         raise
     finally:
         if acquired:
@@ -301,8 +320,4 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log_msg(tr("lock_released", path=str(LOCK_FILE), reason="interrupted"))
         sys.exit(130)
-    except Exception as exc:
-        log_msg(tr("lock_released", path=str(LOCK_FILE), reason=f"fatal:{exc}"))
-        raise

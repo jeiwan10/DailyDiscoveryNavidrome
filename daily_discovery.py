@@ -90,10 +90,10 @@ def load_env_file(env_path: Path = SCRIPT_DIR / ".env", *, override: bool = True
 
 load_env_file()
 
-STATE_DIR = Path(os.getenv("STATE_DIR", str(SCRIPT_DIR / "state")))
-LOGS_DIR = Path(os.getenv("LOGS_DIR", str(SCRIPT_DIR / "logs")))
-LOG_FILE = Path(os.getenv("LOG_FILE", str(LOGS_DIR / "daily_discovery.log")))
-LOCK_FILE = Path(os.getenv("STATE_LOCK", "/tmp/daily_discovery.lock"))
+STATE_DIR = Path(os.getenv("STATE_DIR") or str(SCRIPT_DIR / "state"))
+LOGS_DIR = Path(os.getenv("LOGS_DIR") or str(SCRIPT_DIR / "logs"))
+LOG_FILE = Path(os.getenv("LOG_FILE") or str(LOGS_DIR / "daily_discovery.log"))
+LOCK_FILE = Path(os.getenv("STATE_LOCK") or "/tmp/daily_discovery.lock")
 
 PLAYLIST_SLOTS = [
     "Daily Discovery 1",
@@ -111,46 +111,44 @@ def parse_session_files(raw: str) -> list[str]:
 NEXTCLOUD_ENABLED = os.getenv("NEXTCLOUD_ENABLED", "1") == "1"
 
 CONFIG = {
-    "navidrome_url": os.getenv("NAVIDROME_URL", "http://127.0.0.1:4533"),
-    "nd_user": os.getenv("ND_USER", "admin"),
-    "nd_pass": os.getenv("ND_PASS", "password"),
-    "now_playing_max_minutes": int(os.getenv("NOW_PLAYING_MAX_MINUTES", "15")),
-    "scan_wait_sec": int(os.getenv("SCAN_WAIT_SEC", "10")),
-    "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", ""),
+    "navidrome_url": os.getenv("NAVIDROME_URL") or "http://127.0.0.1:4533",
+    "nd_user": os.getenv("ND_USER") or "admin",
+    "nd_pass": os.getenv("ND_PASS") or "password",
+    "now_playing_max_minutes": int(os.getenv("NOW_PLAYING_MAX_MINUTES") or "15"),
+    "scan_wait_sec": int(os.getenv("SCAN_WAIT_SEC") or "10"),
+    "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", "").strip(),
     "listenbrainz_token": os.getenv("LISTENBRAINZ_TOKEN", "").strip(),
-    "listenbrainz_limit": int(os.getenv("LISTENBRAINZ_LIMIT", "150")),
-    "mb_cache_file": Path(os.getenv("MB_CACHE_FILE", str(STATE_DIR / "mb_cache.json"))),
-    "mb_user_agent": os.getenv("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)"),
-    "tidal_country": os.getenv("TIDAL_COUNTRY", "US"),
-    "tidal_token": os.getenv("TIDAL_TOKEN", "CzET4vdadNUFQ5JU"),
+    "listenbrainz_limit": int(os.getenv("LISTENBRAINZ_LIMIT") or "150"),
+    "mb_cache_file": Path(os.getenv("MB_CACHE_FILE") or str(STATE_DIR / "mb_cache.json")),
+    "mb_user_agent": os.getenv("MB_USER_AGENT") or "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)",
+    "tidal_country": os.getenv("TIDAL_COUNTRY") or "US",
+    "tidal_token": os.getenv("TIDAL_TOKEN") or "CzET4vdadNUFQ5JU",
     "tidal_session_files": parse_session_files(os.getenv("TIDAL_SESSION_FILES", "")),
-    "total_tracks": int(os.getenv("TOTAL_TRACKS", "150")),
-    "max_per_artist": int(os.getenv("MAX_PER_ARTIST", "3")),
-    "music_root": Path(os.getenv("MUSIC_ROOT", "/path/to/music")),
-    "discovery_dir": Path(os.getenv("DISCOVERY_DIR", "/path/to/music/DailyDiscovery")),
-    "various_dir": Path(os.getenv("VARIOUS_DIR", "/path/to/music/Various")),
-    "retention_days": int(os.getenv("RETENTION_DAYS", "30")),
-    "state_file": Path(os.getenv("STATE_FILE", str(STATE_DIR / "discovery_state.json"))),
-    "blacklist_file": Path(os.getenv("BLACKLIST_FILE", str(STATE_DIR / "discovery_blacklist.json"))),
-    "yadal_config_dir": Path(os.getenv("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))),
-    "yadal_single_config_home": Path(os.getenv("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))),
+    "total_tracks": int(os.getenv("TOTAL_TRACKS") or "150"),
+    "max_per_artist": int(os.getenv("MAX_PER_ARTIST") or "3"),
+    "music_root": Path(os.getenv("MUSIC_ROOT") or "/path/to/music"),
+    "discovery_dir": Path(os.getenv("DISCOVERY_DIR") or "/path/to/music/DailyDiscovery"),
+    "various_dir": Path(os.getenv("VARIOUS_DIR") or "/path/to/music/Various"),
+    "retention_days": int(os.getenv("RETENTION_DAYS") or "30"),
+    "state_file": Path(os.getenv("STATE_FILE") or str(STATE_DIR / "discovery_state.json")),
+    "blacklist_file": Path(os.getenv("BLACKLIST_FILE") or str(STATE_DIR / "discovery_blacklist.json")),
+    "yadal_config_dir": Path(os.getenv("YADAL_CONFIG_DIR") or str(SCRIPT_DIR / "config" / "yadal")),
+    "yadal_single_config_home": Path(os.getenv("YADAL_SINGLE_CONFIG_HOME") or str(SCRIPT_DIR / "config_single")),
     "nextcloud_enabled": NEXTCLOUD_ENABLED,
     "nextcloud_occ_cmd": os.getenv("NEXTCLOUD_OCC_CMD", "").strip() if NEXTCLOUD_ENABLED else "",
-    "nextcloud_user": os.getenv("NEXTCLOUD_USER", "your_user"),
-    "yadal_cmd_template": os.getenv("YADAL_CMD_TEMPLATE", "/usr/local/bin/yadal download --output {outdir} {url}"),
-    "yadal_session_cmd_template": os.getenv(
-        "YADAL_SESSION_CMD_TEMPLATE",
-        "/usr/local/bin/yadal download --session-file {session_file} --output {outdir} {url}",
-    ),
-    "yadal_timeout_sec": int(os.getenv("YADAL_TIMEOUT_SEC", "120")),
-    "yadal_delay_min_sec": float(os.getenv("YADAL_DELAY_MIN_SEC", "5.0")),
-    "yadal_delay_max_sec": float(os.getenv("YADAL_DELAY_MAX_SEC", "20.0")),
-    "yadal_batch_size": int(os.getenv("YADAL_BATCH_SIZE", "6")),
-    "yadal_batch_pause_min_sec": float(os.getenv("YADAL_BATCH_PAUSE_MIN_SEC", "60.0")),
-    "yadal_batch_pause_max_sec": float(os.getenv("YADAL_BATCH_PAUSE_MAX_SEC", "79.0")),
-    "max_downloads_per_run": int(os.getenv("MAX_DOWNLOADS_PER_RUN", "20")),
-    "yadal_max_failures": int(os.getenv("YADAL_MAX_FAILURES", "3")),
-    "max_run_minutes": int(os.getenv("MAX_RUN_MINUTES", "45")),
+    "nextcloud_user": os.getenv("NEXTCLOUD_USER") or "your_user",
+    "yadal_cmd_template": os.getenv("YADAL_CMD_TEMPLATE") or "/usr/local/bin/yadal download --output {outdir} {url}",
+    "yadal_session_cmd_template": os.getenv("YADAL_SESSION_CMD_TEMPLATE")
+    or "/usr/local/bin/yadal download --session-file {session_file} --output {outdir} {url}",
+    "yadal_timeout_sec": int(os.getenv("YADAL_TIMEOUT_SEC") or "120"),
+    "yadal_delay_min_sec": float(os.getenv("YADAL_DELAY_MIN_SEC") or "5.0"),
+    "yadal_delay_max_sec": float(os.getenv("YADAL_DELAY_MAX_SEC") or "20.0"),
+    "yadal_batch_size": int(os.getenv("YADAL_BATCH_SIZE") or "6"),
+    "yadal_batch_pause_min_sec": float(os.getenv("YADAL_BATCH_PAUSE_MIN_SEC") or "60.0"),
+    "yadal_batch_pause_max_sec": float(os.getenv("YADAL_BATCH_PAUSE_MAX_SEC") or "79.0"),
+    "max_downloads_per_run": int(os.getenv("MAX_DOWNLOADS_PER_RUN") or "20"),
+    "yadal_max_failures": int(os.getenv("YADAL_MAX_FAILURES") or "3"),
+    "max_run_minutes": int(os.getenv("MAX_RUN_MINUTES") or "45"),
     "dry_run_download": os.getenv("DRY_RUN_DOWNLOAD", "0") == "1",
 }
 
@@ -167,6 +165,29 @@ def log_msg(msg: str) -> None:
         pass
 
 
+def _pid_alive(pid: int) -> bool:
+    return pid > 0 and Path(f"/proc/{pid}").exists()
+
+
+def _stale_lock_reason(lock_path: Path, stale_after_sec: int) -> str:
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+        if age > stale_after_sec:
+            return f"stale>{stale_after_sec}s"
+    except OSError:
+        return "stat_error"
+    try:
+        content = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        first_line = content.splitlines()[0].strip() if content else ""
+        if first_line:
+            pid = int(first_line)
+            if not _pid_alive(pid):
+                return f"dead_pid={pid}"
+    except Exception:
+        return "invalid_pid"
+    return ""
+
+
 @contextlib.contextmanager
 def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -177,18 +198,15 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             acquired = True
         except BlockingIOError:
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-            except OSError:
-                age = 0
-            if age > stale_after_sec:
+            reason = _stale_lock_reason(lock_path, stale_after_sec)
+            if reason:
                 with contextlib.suppress(OSError):
                     lock_path.unlink()
                 fh.close()
                 fh = lock_path.open("a+", encoding="utf-8")
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
-                log_msg(tr("lock_released", path=str(lock_path), reason=f"stale>{stale_after_sec}s"))
+                log_msg(tr("lock_released", path=str(lock_path), reason=reason))
             else:
                 log_msg(tr("job_busy"))
                 yield False
@@ -198,10 +216,9 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
         fh.write(f"{os.getpid()}\n")
         fh.flush()
         yield True
-    except Exception as exc:
-        log_msg(tr("lock_released", path=str(lock_path), reason=f"error:{exc}"))
-        with contextlib.suppress(OSError):
-            lock_path.unlink()
+    except BaseException as exc:
+        reason = "interrupted" if isinstance(exc, KeyboardInterrupt) else f"error:{exc}"
+        log_msg(tr("lock_released", path=str(lock_path), reason=reason))
         raise
     finally:
         if acquired:
@@ -828,8 +845,4 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log_msg(tr("lock_released", path=str(LOCK_FILE), reason="interrupted"))
         sys.exit(130)
-    except Exception as exc:
-        log_msg(tr("lock_released", path=str(LOCK_FILE), reason=f"fatal:{exc}"))
-        raise

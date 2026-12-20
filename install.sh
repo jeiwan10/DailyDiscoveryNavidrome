@@ -6,6 +6,7 @@ APP_DIR="/opt/daily_discovery"
 STATE_DIR="$APP_DIR/state"
 LOGS_DIR="$APP_DIR/logs"
 INSTALL_LOG_FILE="$LOGS_DIR/install.log"
+APP_LOG_FILE="$LOGS_DIR/daily_discovery.log"
 SVC_USER="navidrome"
 SVC_GROUP="navidrome"
 PREV_SVC_USER=""
@@ -31,14 +32,14 @@ TMP_FETCH_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --check)                MODE="check"; shift ;;
-    --dry-run)              MODE="dry_run"; shift ;;
-    --update)               MODE="update"; shift ;;
-    --reconfigure)          MODE="reconfigure"; shift ;;
-    --reniew-session)       MODE="renew_session"; shift ;;
-    --remove)               MODE="remove"; shift ;;
-    --lang)                 MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
-    --screen-wrapped)       SCREEN_WRAP_DONE=1; shift ;;
+    --check)                 MODE="check"; shift ;;
+    --dry-run)               MODE="dry_run"; shift ;;
+    --update)                MODE="update"; shift ;;
+    --reconfigure)           MODE="reconfigure"; shift ;;
+    --reniew-session)        MODE="renew_session"; shift ;;
+    --remove)                MODE="remove"; shift ;;
+    --lang)                  MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
+    --screen-wrapped)        SCREEN_WRAP_DONE=1; shift ;;
     --bootstrapped-from-git) BOOTSTRAPPED_FROM_GIT=1; shift ;;
     *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --reniew-session | --remove | --lang <en|ru>]"; exit 1 ;;
   esac
@@ -213,6 +214,7 @@ example = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
 fallback_keys = [
     "SVC_USER", "UI_LANG", "LANG", "LC_ALL",
     "STATE_DIR", "STATE_FILE", "BLACKLIST_FILE", "MB_CACHE_FILE", "RETRY_QUEUE_FILE", "STATE_LOCK",
+    "LOGS_DIR", "LOG_FILE",
     "NAVIDROME_URL", "ND_USER", "ND_PASS", "NOW_PLAYING_MAX_MINUTES", "SCAN_WAIT_SEC",
     "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "LISTENBRAINZ_LIMIT",
     "MB_USER_AGENT", "MB_CACHE_ONLY", "MB_PREFETCH_BATCH_SIZE", "MB_PREFETCH_SLEEP_SEC",
@@ -304,6 +306,8 @@ sync_env_from_example() {
   [[ -n "$example_path" ]] || return 0
 
   load_env_safe "$target"
+  export LOGS_DIR="$LOGS_DIR"
+  export LOG_FILE="$APP_LOG_FILE"
   write_env_file "$target"
   chown "$SVC_USER:$SVC_GROUP" "$target"
   chmod 0600 "$target"
@@ -590,7 +594,7 @@ run_check() {
   echo "discovery-web.service: $(systemctl is-active discovery-web.service 2>/dev/null || echo unknown)"
   systemctl show -p ActiveState,Result discovery-mb-prefetch.service 2>/dev/null || true
   systemctl list-timers --no-pager discovery-mb-prefetch.timer 2>/dev/null || true
-  echo "Log path: $LOGS_DIR/daily_discovery.log"
+  echo "Log path: $APP_LOG_FILE"
   echo "Install log: $INSTALL_LOG_FILE"
   if [[ -f "$STATE_DIR/mb_cache.json" ]]; then
     echo "Cache: present ($STATE_DIR/mb_cache.json, $(stat -c %y "$STATE_DIR/mb_cache.json" 2>/dev/null || true))"
@@ -651,7 +655,7 @@ run_remove() {
     local old_cron tmp_cron
     if old_cron="$(crontab -u "$target_user" -l 2>/dev/null)"; then
       tmp_cron="$(mktemp)"
-      printf "%s\n" "$old_cron" | grep -vE '^\S+ \S+ \S+ \S+ \S+ .*daily_discovery\.py' > "$tmp_cron" || true
+      printf "%s\n" "$old_cron" | grep -vE 'daily_discovery\.py|cron\.log' > "$tmp_cron" || true
       if [[ -s "$tmp_cron" ]]; then
         crontab -u "$target_user" "$tmp_cron"
       else
@@ -1451,11 +1455,12 @@ deploy_files_and_perms() {
       mv -f "$APP_DIR/$f" "$STATE_DIR/$f"
     fi
   done
+  touch "$APP_LOG_FILE" "$INSTALL_LOG_FILE"
   chown -R root:root "$APP_DIR"
   chmod 0755 "$APP_DIR"
   chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$STATE_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
   chmod 0750 "$STATE_DIR"
-  chmod 0640 "$INSTALL_LOG_FILE" 2>/dev/null || true
+  chmod 0640 "$APP_LOG_FILE" "$INSTALL_LOG_FILE" 2>/dev/null || true
   check_yadal_sessions || true
   if [[ -f "$APP_DIR/.env" ]]; then
     chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
@@ -1541,6 +1546,8 @@ collect_env() {
   export BLACKLIST_FILE="$STATE_DIR/discovery_blacklist.json"
   export MB_CACHE_FILE="$STATE_DIR/mb_cache.json"
   export RETRY_QUEUE_FILE="$STATE_DIR/mb_retry_queue.json"
+  export LOGS_DIR="$LOGS_DIR"
+  export LOG_FILE="$APP_LOG_FILE"
   export NAVIDROME_URL="$nd_url" ND_USER="$nd_user" ND_PASS="$nd_pass"
   export LISTENBRAINZ_USER="$lb_user" LISTENBRAINZ_TOKEN="$lb_token" MB_USER_AGENT="$mb_ua" SITE_URL="$SITE_URL_INPUT"
   export WEB_USER="$web_user" WEB_PASS="$web_pass" WEB_PORT="$web_port"
@@ -1582,7 +1589,7 @@ install_units_and_cron() {
   local music_root="${MUSIC_ROOT:-/srv/music}"
   local web_port="${WEB_PORT:-8765}"
   local sleep_max="${CRON_SLEEP_MAX_SEC:-129600}"
-  local log_file="${LOG_FILE:-${LOGS_DIR}/daily_discovery.log}"
+  local log_file="$APP_LOG_FILE"
   local state_lock="${STATE_LOCK:-/tmp/daily_discovery.lock}"
   local py_bin="${APP_DIR}/venv/bin/python"
   if [[ ! -x "$py_bin" ]]; then
@@ -1590,8 +1597,10 @@ install_units_and_cron() {
   fi
 
   mkdir -p "$LOGS_DIR" "$STATE_DIR"
+  touch "$log_file"
   chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$STATE_DIR"
   chmod 0750 "$STATE_DIR"
+  chmod 0640 "$log_file"
 
   cat > /etc/systemd/system/discovery-web.service <<EOF
 [Unit]
@@ -1631,7 +1640,7 @@ EnvironmentFile=-${APP_DIR}/.env
 Environment="LOGS_DIR=${LOGS_DIR}"
 Environment="LOG_FILE=${log_file}"
 Environment="STATE_LOCK=${state_lock}"
-ExecStart=/usr/bin/flock -n ${state_lock} ${py_bin} -u ${APP_DIR}/mb_prefetch.py
+ExecStart=${py_bin} -u ${APP_DIR}/mb_prefetch.py
 EOF
 
   cat > /etc/systemd/system/discovery-mb-prefetch.timer <<EOF
@@ -1650,7 +1659,7 @@ EOF
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
   systemctl restart discovery-web.service
 
-  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${sleep_max})) && cd ${APP_DIR} && /usr/bin/flock -n ${state_lock} ${py_bin} ${APP_DIR}/daily_discovery.py >> ${log_file} 2>&1"
+  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${sleep_max})) && cd ${APP_DIR} && ${py_bin} ${APP_DIR}/daily_discovery.py >/dev/null 2>> ${log_file}"
   local tmp_cron old_cron
   tmp_cron="$(mktemp)"
   if old_cron="$(crontab -u "$SVC_USER" -l 2>/dev/null)"; then

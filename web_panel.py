@@ -43,32 +43,33 @@ def load_env(env_path: Path = SCRIPT_DIR / ".env") -> None:
 
 load_env()
 
-WEB_USER = os.getenv("WEB_USER", "admin")
-WEB_PASS = os.getenv("WEB_PASS", "changeme")
-YADAL_BIN = os.getenv("YADAL_BIN", "/usr/local/bin/yadal")
+WEB_USER = os.getenv("WEB_USER") or "admin"
+WEB_PASS = os.getenv("WEB_PASS") or "changeme"
+YADAL_BIN = os.getenv("YADAL_BIN") or "/usr/local/bin/yadal"
 DISCOVERY_SCRIPT = SCRIPT_DIR / "daily_discovery.py"
 INDEX_HTML_PATH = SCRIPT_DIR / "index.html"
 
-MUSIC_ROOT = Path(os.getenv("MUSIC_ROOT", "/path/to/music"))
-VARIOUS_DIR = Path(os.getenv("VARIOUS_DIR", str(MUSIC_ROOT / "Various")))
-VARIOUS_ALBUMS_DIR = Path(os.getenv("VARIOUS_ALBUMS_DIR", str(MUSIC_ROOT / "Various Albums")))
-DAILY_DISCOVERY_DIR = Path(os.getenv("DISCOVERY_DIR", str(MUSIC_ROOT / "DailyDiscovery")))
+STATE_DIR = Path(os.getenv("STATE_DIR") or str(SCRIPT_DIR / "state"))
+MUSIC_ROOT = Path(os.getenv("MUSIC_ROOT") or "/path/to/music")
+VARIOUS_DIR = Path(os.getenv("VARIOUS_DIR") or str(MUSIC_ROOT / "Various"))
+VARIOUS_ALBUMS_DIR = Path(os.getenv("VARIOUS_ALBUMS_DIR") or str(MUSIC_ROOT / "Various Albums"))
+DAILY_DISCOVERY_DIR = Path(os.getenv("DISCOVERY_DIR") or str(MUSIC_ROOT / "DailyDiscovery"))
 
-YADAL_CONFIG_DIR = Path(os.getenv("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal")))
-YADAL_SINGLE_CONFIG_HOME = Path(os.getenv("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single")))
-YADAL_ALBUM_CONFIG_HOME = Path(os.getenv("YADAL_ALBUM_CONFIG_HOME", str(SCRIPT_DIR / "config_album")))
+YADAL_CONFIG_DIR = Path(os.getenv("YADAL_CONFIG_DIR") or str(SCRIPT_DIR / "config" / "yadal"))
+YADAL_SINGLE_CONFIG_HOME = Path(os.getenv("YADAL_SINGLE_CONFIG_HOME") or str(SCRIPT_DIR / "config_single"))
+YADAL_ALBUM_CONFIG_HOME = Path(os.getenv("YADAL_ALBUM_CONFIG_HOME") or str(SCRIPT_DIR / "config_album"))
 
 TIDAL_SESSION_FILES = [p.strip() for p in os.getenv("TIDAL_SESSION_FILES", "").split(",") if p.strip()]
 FALLBACK_SESSION_FILE = YADAL_CONFIG_DIR / "session.json"
-SESSION_INDEX_FILE = SCRIPT_DIR / "web_session_index.json"
+SESSION_INDEX_FILE = STATE_DIR / "web_session_index.json"
 
 NEXTCLOUD_ENABLED = os.getenv("NEXTCLOUD_ENABLED", "1") == "1"
 NEXTCLOUD_OCC_CMD = os.getenv("NEXTCLOUD_OCC_CMD", "").strip() if NEXTCLOUD_ENABLED else ""
-NEXTCLOUD_USER = os.getenv("NEXTCLOUD_USER", "your_user")
+NEXTCLOUD_USER = os.getenv("NEXTCLOUD_USER") or "your_user"
 
-LOGS_DIR = Path(os.getenv("LOGS_DIR", str(SCRIPT_DIR / "logs")))
-LOG_FILE = Path(os.getenv("LOG_FILE", str(LOGS_DIR / "daily_discovery.log")))
-LOCK_FILE = Path(os.getenv("STATE_LOCK", "/tmp/daily_discovery.lock"))
+LOGS_DIR = Path(os.getenv("LOGS_DIR") or str(SCRIPT_DIR / "logs"))
+LOG_FILE = Path(os.getenv("LOG_FILE") or str(LOGS_DIR / "daily_discovery.log"))
+LOCK_FILE = Path(os.getenv("STATE_LOCK") or "/tmp/daily_discovery.lock")
 DISCOVERY_LOCK = LOCK_FILE
 YADAL_LOCK = Path("/tmp/daily_discovery_yadal.lock")
 SCAN_LOCK = Path("/tmp/nextcloud_scan.lock")
@@ -100,7 +101,7 @@ def check_auth(credentials: HTTPBasicCredentials = Depends(security)) -> str:
 
 
 def append_log(msg: str) -> None:
-    ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
     line = f"[{ts}] {msg.rstrip()}"
     with contextlib.suppress(OSError):
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -222,6 +223,7 @@ def pick_tidal_session_file() -> Path | None:
                 idx = 0
         chosen = existing[idx % len(existing)]
         with contextlib.suppress(OSError):
+            SESSION_INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
             SESSION_INDEX_FILE.write_text(json.dumps({"index": (idx + 1) % len(existing)}), encoding="utf-8")
         return chosen
     return FALLBACK_SESSION_FILE if FALLBACK_SESSION_FILE.exists() else None
@@ -294,12 +296,9 @@ def run_discovery_job(is_init: bool) -> None:
     cmd = [py_bin, str(DISCOVERY_SCRIPT)] + (["--init"] if is_init else [])
     env = build_yadal_env(target="single")
     append_log(tr("web_dd_start", label=label, cfg=env["XDG_CONFIG_HOME"]))
-    with try_flock(DISCOVERY_LOCK) as acquired:
-        if not acquired:
-            append_log(tr("web_lock_busy"))
-            return
-        with LOG_FILE.open("a", encoding="utf-8") as logf:
-            subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=env, stdout=logf, stderr=subprocess.STDOUT)
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_FILE.open("a", encoding="utf-8") as logf:
+        subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=env, stdout=subprocess.DEVNULL, stderr=logf)
     append_log(tr("web_dd_done", label=label))
 
 
@@ -322,6 +321,7 @@ def run_tidal_job(job_id: str, url: str, target: str) -> None:
         env, session_file = build_yadal_env(url=url, target=target), pick_tidal_session_file()
         cmd = [YADAL_BIN, "download"] + (["--session-file", str(session_file)] if session_file else []) + ["--output", str(outdir), url]
         append_log(tr("web_yadal_start", job=job_id, url=url, outdir=outdir, cfg=env["XDG_CONFIG_HOME"], sess=session_file.name if session_file else "none"))
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with LOG_FILE.open("a", encoding="utf-8") as logf:
             proc = subprocess.run(cmd, cwd=str(outdir), env=env, stdout=logf, stderr=subprocess.STDOUT, timeout=900)
         if proc.returncode != 0:
