@@ -367,13 +367,20 @@ check_api_credentials() {
 
 acquire_yadal_binary() {
   detect_repo_url
-  local arch pkg_arch url tmp_bin
+  local arch pkg_arch
   arch="$(uname -m)"
   case "$arch" in
     x86_64)  pkg_arch="amd64" ;;
     aarch64) pkg_arch="arm64" ;;
     *)       pkg_arch="$arch" ;;
   esac
+
+  echo
+  if [[ "$UI_LANG" == "ru" ]]; then
+    warn "ДИСКЛЕЙМЕР: yadal скачивает музыку с TIDAL. Использование может нарушать условия сервиса (ToS) или местные законы; вся ответственность лежит исключительно на вас."
+  else
+    warn "DISCLAIMER: yadal downloads from TIDAL. Usage may violate ToS or local laws; you are solely responsible."
+  fi
 
   if command -v yadal >/dev/null 2>&1; then
     if ask_yn "Use existing yadal at $(command -v yadal)? / Использовать найденный yadal?" "y"; then
@@ -383,44 +390,65 @@ acquire_yadal_binary() {
   fi
 
   while true; do
-	local archive_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz"
-	local raw_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
-	local tmp_dir tmp_bin
-	tmp_dir="$(mktemp -d)"
-	tmp_bin=""
+    echo
+    if [[ "$UI_LANG" == "ru" ]]; then
+      echo "Как установить yadal?"
+      echo "  1) Скачать готовый бинарник из репозитория (${REPO_URL}, ${pkg_arch})"
+      echo "  2) Указать свой URL репозитория с релизом"
+      echo "  3) Указать путь к локальному бинарнику вручную"
+      echo "  4) Собрать из исходников (Rust / cargo)"
+      echo "  5) Пропустить"
+    else
+      echo "How do you want to install yadal?"
+      echo "  1) Download prebuilt binary from repository (${REPO_URL}, ${pkg_arch})"
+      echo "  2) Enter custom repository URL"
+      echo "  3) Specify local binary path"
+      echo "  4) Build from source (Rust / cargo)"
+      echo "  5) Skip"
+    fi
 
-	if curl -fsSL "$archive_url" -o "$tmp_dir/yadal.tar.gz" && tar -xzf "$tmp_dir/yadal.tar.gz" -C "$tmp_dir"; then
-	  tmp_bin="$(find "$tmp_dir" -type f -name 'yadal' | head -n1 || true)"
-	elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
-	  tmp_bin="$tmp_dir/yadal"
-	fi
-
-	if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
-	  install -m 0755 "$tmp_bin" /usr/local/bin/yadal
-	  rm -rf "$tmp_dir"
-	  YADAL_BIN_SELECTED="/usr/local/bin/yadal"
-	  ok "Installed yadal ($pkg_arch)"
-	  return 0
-	fi
-	rm -rf "$tmp_dir"
-    warn "Failed to download yadal from $url"
-    echo "1) Custom repo URL  2) Local binary path  3) Build from source  4) Skip"
     local choice
-    choice="$(ask "Option [1-4]" "3")"
+    choice="$(ask "Option [1-5]" "1")"
     case "$choice" in
       1)
-        REPO_URL="$(ask "Repository URL" "$REPO_URL")"
+        local archive_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz"
+        local raw_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
+        local tmp_dir tmp_bin
+        tmp_dir="$(mktemp -d)"
+        tmp_bin=""
+
+        if curl -fsSL "$archive_url" -o "$tmp_dir/yadal.tar.gz" && tar -xzf "$tmp_dir/yadal.tar.gz" -C "$tmp_dir"; then
+          tmp_bin="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
+        elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
+          tmp_bin="$tmp_dir/yadal"
+        fi
+
+        if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
+          install -m 0755 "$tmp_bin" /usr/local/bin/yadal
+          rm -rf "$tmp_dir"
+          YADAL_BIN_SELECTED="/usr/local/bin/yadal"
+          ok "Installed yadal ($pkg_arch)"
+          return 0
+        fi
+        rm -rf "$tmp_dir"
+        warn "Failed to download yadal from ${archive_url} (or ${raw_url})"
         ;;
       2)
+        REPO_URL="$(ask "Repository URL" "$REPO_URL")"
+        ;;
+      3)
         local p
         p="$(ask "Path to yadal binary" "")"
         if [[ -x "$p" ]]; then
           install -m 0755 "$p" /usr/local/bin/yadal
           YADAL_BIN_SELECTED="/usr/local/bin/yadal"
+          ok "Installed yadal from $p"
           return 0
+        else
+          warn "File not found or not executable: $p"
         fi
         ;;
-      3)
+      4)
         if [[ "$UI_LANG" == "ru" ]]; then
           warn "Сборка yadal из исходников: установит пакеты сборки, rustup (--profile minimal) и скомпилирует релизный бинарник."
         else
@@ -457,8 +485,11 @@ acquire_yadal_binary() {
         YADAL_BUILT_BY_SCRIPT=1
         return 0
         ;;
-      4)
+      5)
         return 0
+        ;;
+      *)
+        warn "Invalid choice: $choice"
         ;;
     esac
   done
