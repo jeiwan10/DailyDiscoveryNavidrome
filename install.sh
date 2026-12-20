@@ -17,6 +17,7 @@ UI_LANG="en"
 UI_LANG_ARG=""
 SYS_LOCALE="C.UTF-8"
 SCREEN_WRAP_DONE=0
+BOOTSTRAPPED_FROM_GIT=0
 REPO_URL="https://github.com/jeiwan10/DailyDiscoveryNavidrome"
 YADAL_BIN_SELECTED="/usr/local/bin/yadal"
 YADAL_BUILT_BY_SCRIPT=0
@@ -26,17 +27,19 @@ ORIG_ARGS=("$@")
 SITE_URL_INPUT="https://example.com"
 WEB_UI_URL=""
 INSTALL_LOG_ACTIVE=0
+TMP_FETCH_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --check)           MODE="check"; shift ;;
-    --dry-run)         MODE="dry_run"; shift ;;
-    --update)          MODE="update"; shift ;;
-    --reconfigure)     MODE="reconfigure"; shift ;;
-    --reniew-session)  MODE="renew_session"; shift ;;
-    --remove)          MODE="remove"; shift ;;
-    --lang)            MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
-    --screen-wrapped)  SCREEN_WRAP_DONE=1; shift ;;
+    --check)                MODE="check"; shift ;;
+    --dry-run)              MODE="dry_run"; shift ;;
+    --update)               MODE="update"; shift ;;
+    --reconfigure)          MODE="reconfigure"; shift ;;
+    --reniew-session)       MODE="renew_session"; shift ;;
+    --remove)               MODE="remove"; shift ;;
+    --lang)                 MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
+    --screen-wrapped)       SCREEN_WRAP_DONE=1; shift ;;
+    --bootstrapped-from-git) BOOTSTRAPPED_FROM_GIT=1; shift ;;
     *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --reniew-session | --remove | --lang <en|ru>]"; exit 1 ;;
   esac
 done
@@ -54,6 +57,13 @@ t() {
     printf "%s" "$en"
   fi
 }
+
+cleanup_tmp() {
+  if [[ -n "$TMP_FETCH_DIR" && -d "$TMP_FETCH_DIR" ]]; then
+    rm -rf "$TMP_FETCH_DIR" || true
+  fi
+}
+trap cleanup_tmp EXIT
 
 enable_install_log() {
   if [[ "$INSTALL_LOG_ACTIVE" -eq 1 ]]; then
@@ -279,6 +289,111 @@ for k, v in existing_vals.items():
 target.parent.mkdir(parents=True, exist_ok=True)
 target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 PY
+}
+
+sync_env_from_example() {
+  local target="$APP_DIR/.env"
+  local example_path=""
+  local p
+  for p in "$SRC_DIR/.env.example" "$APP_DIR/.env.example"; do
+    if [[ -f "$p" ]]; then
+      example_path="$p"
+      break
+    fi
+  done
+  [[ -n "$example_path" ]] || return 0
+
+  load_env_safe "$target"
+  write_env_file "$target"
+  chown "$SVC_USER:$SVC_GROUP" "$target"
+  chmod 0600 "$target"
+
+  local missing_json
+  missing_json="$(python3 - "$target" "$example_path" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+example = Path(sys.argv[2])
+
+existing = {}
+if target.exists():
+    for raw in target.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            v = v[1:-1]
+        existing[k] = v
+
+key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+ex_lines = example.read_text(encoding="utf-8", errors="replace").splitlines()
+existing_keys_before = set()
+new_items = []
+pending_comment = ""
+
+for raw in ex_lines:
+    s = raw.strip()
+    if s.startswith("#"):
+        pending_comment = s.lstrip("#").strip()
+        continue
+    m = key_re.match(s)
+    if not m:
+        pending_comment = ""
+        continue
+    k, d = m.group(1), m.group(2).strip()
+    if len(d) >= 2 and d[0] == d[-1] and d[0] in ('"', "'"):
+        d = d[1:-1]
+    if k not in existing or existing[k] == "":
+        if k in {"ND_PASS", "WEB_PASS", "LISTENBRAINZ_TOKEN", "LISTENBRAINZ_USER", "TIDAL_SESSION_FILES", "SITE_URL"}:
+            new_items.append({"key": k, "default": d, "desc": pending_comment})
+    pending_comment = ""
+
+print(json.dumps(new_items, ensure_ascii=False))
+PY
+)"
+  local count
+  count="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$missing_json")"
+  if [[ "$count" -eq 0 ]]; then
+    ok "$(t ".env synced with .env.example (no manual fields missing)" ".env синхронизирован с .env.example (новых ручных полей нет)")"
+    return 0
+  fi
+
+  log "$(t "New or empty .env keys from .env.example" "Новые или пустые ключи в .env из .env.example")"
+  if ! ask_yn "$(t "Fill $count new/empty .env keys now?" "Заполнить $count новых/пустых ключей в .env сейчас?")" "n"; then
+    return 0
+  fi
+
+  while IFS=$'\t' read -r k def_val desc; do
+    [[ -z "$k" ]] && continue
+    echo
+    echo "$(t "Key" "Ключ"): $k"
+    [[ -n "$desc" ]] && echo "$(t "Expected" "Ожидается"): $desc"
+    echo "$(t "Default" "По умолчанию"): ${def_val:-<empty>}"
+    if ! ask_yn "$(t "Set value for $k?" "Заполнить значение для $k?")" "n"; then
+      continue
+    fi
+    local val
+    case "$k" in
+      ND_PASS|WEB_PASS|LISTENBRAINZ_TOKEN)
+        val="$(ask_secret "$k" "${!k:-$def_val}")"
+        ;;
+      TIDAL_SESSION_FILES)
+        val="$(ask_file "$k" "${!k:-$def_val}")"
+        ;;
+      *)
+        val="$(ask "$k" "${!k:-$def_val}")"
+        ;;
+    esac
+    export "$k=$val"
+  done < <(python3 -c 'import json,sys; [print(f"{i[\"key\"]}\t{i[\"default\"]}\t{i[\"desc\"]}") for i in json.loads(sys.argv[1])]' "$missing_json")
+
+  write_env_file "$target"
+  chown "$SVC_USER:$SVC_GROUP" "$target"
+  chmod 0600 "$target"
 }
 
 load_env_safe() {
@@ -551,6 +666,7 @@ fetch_github_update_src() {
   local repo="https://github.com/jeiwan10/DailyDiscoveryNavidrome"
   local tmp_dir
   tmp_dir="$(mktemp -d)"
+  TMP_FETCH_DIR="$tmp_dir"
   log "$(t "Fetching updates from GitHub (${repo})" "Загрузка обновлений с GitHub (${repo})")"
   if command -v git >/dev/null 2>&1 && git clone --depth 1 "${repo}.git" "$tmp_dir/repo" >/dev/null 2>&1; then
     SRC_DIR="$tmp_dir/repo"
@@ -1145,7 +1261,8 @@ write_htpasswd_user() {
 
 configure_nginx_flow() {
   local port="$1"
-  local footer_url="$(normalize_dir_path "$SITE_URL_INPUT")/run/updatedailydiscovery/"
+  local footer_url
+  footer_url="$(normalize_dir_path "$SITE_URL_INPUT")/run/updatedailydiscovery/"
   local snippet
   snippet="$(cat <<EOF
 # --- Daily Discovery BEGIN ---
@@ -1625,12 +1742,19 @@ if [[ "$MODE" == "install" ]]; then
     echo "Repeat later: sudo -u $SVC_USER $APP_DIR/venv/bin/python $APP_DIR/daily_discovery.py --dry-run"
   fi
 elif [[ "$MODE" == "update" ]]; then
-  fetch_github_update_src
+  if [[ "$BOOTSTRAPPED_FROM_GIT" -eq 0 ]]; then
+    fetch_github_update_src
+    if [[ -f "$SRC_DIR/install.sh" ]]; then
+      chmod 0755 "$SRC_DIR/install.sh"
+      exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git
+    fi
+  fi
   detect_previous_service_user
   SVC_USER="${PREV_SVC_USER:-navidrome}"
   SVC_GROUP="$(id -gn "$SVC_USER")"
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
+  sync_env_from_example
   setup_venv
   install_units_and_cron
   print_final_summary
