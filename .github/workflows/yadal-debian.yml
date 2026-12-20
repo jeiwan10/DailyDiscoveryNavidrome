@@ -56,7 +56,7 @@ jobs:
           echo "RC4.2 direct tar packaging: $ARCH"
           mkdir -p /out/bundle
           install -m 0755 /out/install/bin/yadal /out/bundle/yadal
-          cp /project/licenses/yadal-MIT.txt /out/bundle/LICENSE
+          cp /project/licenses/yadal.txt /out/bundle/LICENSE
           cp /project/THIRD_PARTY_NOTICES.md /out/bundle/
           {
             printf '%s\n' "$REV" "$ARCH"
@@ -110,5 +110,5 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --latest=false --title "yadal Linux · ${REV:0:12} · r1" \
-            --notes "Unofficial Debian 12 builds from https://codeberg.org/tomkoid/yadal/commit/$REV. Copyright 2026 Tomkoid. MIT license and third-party notices inside each archive." \
+            --notes "Unofficial Debian 12 builds from https://codeberg.org/tomkoid/yadal/commit/$REV. Copyright 2026 Tomkoid. GNU v3 license and third-party notices inside each archive." \
             yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz
