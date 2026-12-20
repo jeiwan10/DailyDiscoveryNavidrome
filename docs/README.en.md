@@ -34,6 +34,47 @@ Automated music discovery and TIDAL download portal built around Navidrome (Subs
 - `MAX_DOWNLOADS_PER_RUN`, `YADAL_MAX_FAILURES`, `YADAL_DELAY_*`, `YADAL_BATCH_*`, `CRON_SLEEP_MAX_SEC` — anti-ban limits and pacing.
 - `RETENTION_DAYS`, `MB_RETRY_DELAY_MINUTES` — cleanup age for unliked discovery tracks and MusicBrainz 503 backoff.
 
+## File Layout
+
+- `/opt/daily_discovery/*.py`, `index.html`, `requirements.txt`, `venv/` — root-owned application & runtime.
+- `/opt/daily_discovery/.env`, `config/`, `config_single/`, `config_album/`, `logs/` — service-user-owned config, profiles, and logs (`daily_discovery.log`, `cron.log`, `weekly_*.log`).
+- `/etc/nginx/.htpasswd_discovery` — Basic Auth credentials.
+
+## Systemd Services & Timers
+
+- `discovery-web.service` — FastAPI web portal on `127.0.0.1:WEB_PORT`.
+- `discovery-mb-prefetch.service` / `discovery-mb-prefetch.timer` — MusicBrainz cache prefetcher.
+
+```bash
+sudo systemctl restart discovery-web.service
+sudo systemctl start discovery-mb-prefetch.service
+```
+
+## Diagnostics
+
+```bash
+sudo bash install.sh --check
+sudo -u navidrome /opt/daily_discovery/venv/bin/python /opt/daily_discovery/daily_discovery.py --dry-run
+journalctl -u discovery-mb-prefetch.service -n 100 --no-pager
+```
+
+## Nginx Example
+
+```nginx
+location ^~ /run/updatedailydiscovery/ {
+    auth_basic "Restricted";
+    auth_basic_user_file /etc/nginx/.htpasswd_discovery;
+    proxy_pass http://127.0.0.1:8765/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Prefix /run/updatedailydiscovery;
+    proxy_buffering off;
+}
+location = /run/updatedailydiscovery { return 301 /run/updatedailydiscovery/; }
+```
+
+## Credits & Disclaimers
+
 ## Resources & Credits
 - `yadal` by **tomkoid** (Codeberg): https://codeberg.org/tomkoid/yadal — huge thanks to the author for the CLI tool and documentation.
 - Navidrome: https://www.navidrome.org/

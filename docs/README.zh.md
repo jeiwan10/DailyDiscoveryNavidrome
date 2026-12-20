@@ -34,6 +34,30 @@
 - `MAX_DOWNLOADS_PER_RUN`、`YADAL_MAX_FAILURES`、`YADAL_DELAY_*`、`YADAL_BATCH_*`、`CRON_SLEEP_MAX_SEC` — 防封控参数。
 - `RETENTION_DAYS`、`MB_RETRY_DELAY_MINUTES` — 保留天数与 503 退避时间。
 
+## 服务、路径、诊断与 Nginx
+
+- 服务：`discovery-web.service`、`discovery-mb-prefetch.service`、`discovery-mb-prefetch.timer`。
+- 诊断：`sudo bash install.sh --check`、`sudo -u navidrome /opt/daily_discovery/venv/bin/python /opt/daily_discovery/daily_discovery.py --dry-run`。
+- 路径：`/opt/daily_discovery`（`root:root`）、`logs/` 与 `.env`（服务用户）、`/etc/nginx/.htpasswd_discovery`。
+
+```bash
+sudo systemctl restart discovery-web.service
+sudo systemctl start discovery-mb-prefetch.service
+```
+
+```nginx
+location ^~ /run/updatedailydiscovery/ {
+    auth_basic "Restricted";
+    auth_basic_user_file /etc/nginx/.htpasswd_discovery;
+    proxy_pass http://127.0.0.1:8765/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Prefix /run/updatedailydiscovery;
+    proxy_buffering off;
+}
+location = /run/updatedailydiscovery { return 301 /run/updatedailydiscovery/; }
+```
+
 ## 资源与致谢
 - `yadal` 作者 **tomkoid**（Codeberg）：https://codeberg.org/tomkoid/yadal — 感谢作者提供的工具与文档。
 - Navidrome：https://www.navidrome.org/ | ListenBrainz：https://listenbrainz.org/ | MusicBrainz：https://musicbrainz.org/ | Nextcloud：https://nextcloud.com/
