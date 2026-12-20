@@ -21,6 +21,8 @@ Automated music discovery and TIDAL download portal built around Navidrome (Subs
 - `sudo ./install.sh --update` — update scripts, UI, and units while preserving `.env`, sessions, state, and caches.
 - `sudo ./install.sh --reconfigure` — re-enter configuration variables, anti-ban/retention settings, templates, and proxy blocks.
 - `sudo ./install.sh --lang <en|de|es|ru|uk|zh|ja>` — switch global locale, ensure UTF-8 system locale, and restart the web service.
+- `sudo ./install.sh --remove` — uninstall this slop (only systemd units created by script, cron, directory, NOT REMOVING ANY MUSIC).
+
 
 ## `.env` Variables
 - `UI_LANG`, `LANG`, `LC_ALL` — application language (`en`, `de`, `es`, `ru`, `uk`, `zh`, `ja`) and UTF-8 system locale for logs and journals.
