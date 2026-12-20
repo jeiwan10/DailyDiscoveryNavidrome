@@ -35,9 +35,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-log()  { printf "\n\033[1;34m==>\033[0m %s\n" "$*"; }
-ok()   { printf "\033[1;32m[OK]\033[0m %s\n" "$*"; }
-warn() { printf "\033[1;33m[WARN]\033[0m %s\n" "$*"; }
+log()  { printf "\n\033[1;34m==>\033[0m %s\n" "$*" >&2; }
+ok()   { printf "\033[1;32m[OK]\033[0m %s\n" "$*" >&2; }
+warn() { printf "\033[1;33m[WARN]\033[0m %s\n" "$*" >&2; }
 err()  { printf "\033[1;31m[ERR]\033[0m %s\n" "$*" >&2; }
 
 t() {
@@ -113,7 +113,7 @@ keys = [
     "NAVIDROME_URL", "ND_USER", "ND_PASS",
     "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "MB_USER_AGENT",
     "WEB_USER", "WEB_PASS", "WEB_PORT",
-    "YADAL_BIN", "TIDAL_COUNTRY",
+    "YADAL_BIN", "YADAL_QUALITY", "TIDAL_COUNTRY",
     "NEXTCLOUD_ENABLED", "NEXTCLOUD_OCC_CMD", "NEXTCLOUD_USER",
     "NC_PATH_MUSIC", "NC_PATH_DISCOVERY", "NC_PATH_VARIOUS", "NC_PATH_VARIOUS_ALBUMS",
     "MUSIC_ROOT", "DISCOVERY_DIR", "VARIOUS_DIR", "VARIOUS_ALBUMS_DIR",
@@ -410,22 +410,56 @@ run_remove() {
 }
 
 check_api_credentials() {
-  local nd_url="$1" nd_user="$2" nd_pass="$3" lb_token="$4" code
-  code="$(curl -s -G -o /dev/null -w '%{http_code}' \
+  local nd_url="$1" nd_user="$2" nd_pass="$3" lb_token="$4"
+  local tmp_json http_code status
+  tmp_json="$(mktemp)"
+  http_code="$(curl -s -G -o "$tmp_json" -w '%{http_code}' \
     --data-urlencode "u=${nd_user}" \
     --data-urlencode "p=${nd_pass}" \
     --data-urlencode "v=1.16.1" \
     --data-urlencode "c=DailyDiscovery" \
     --data-urlencode "f=json" \
     "${nd_url%/}/rest/ping.view" || echo 000)"
-  if [[ "$code" == "403" || "$code" == "401" ]]; then
-    warn "Navidrome API returned HTTP $code"
+
+  if [[ "$http_code" == "401" || "$http_code" == "403" || "$http_code" == "000" ]]; then
+    rm -f "$tmp_json"
+    warn "$(t "Navidrome API unreachable or unauthorized (HTTP $http_code)" "Navidrome API недоступен или неверные данные (HTTP $http_code)")"
     return 1
   fi
+
+  status="$(python3 - "$tmp_json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    resp = data.get("subsonic-response", {})
+    st = resp.get("status", "")
+    err = resp.get("error", {})
+    print(f"{st}|{err.get('code','')}|{err.get('message','')}")
+except Exception:
+    print("unknown||")
+PY
+)"
+  rm -f "$tmp_json"
+
+  case "$status" in
+    ok\|*)
+      ok "$(t "Navidrome credentials verified" "Учётные данные Navidrome подтверждены")"
+      ;;
+    failed\|*)
+      warn "$(t "Navidrome auth failed: $status" "Ошибка входа в Navidrome: $status")"
+      return 1
+      ;;
+    *)
+      warn "$(t "Could not parse Navidrome response (HTTP $http_code); verify manually" "Не удалось разобрать ответ Navidrome (HTTP $http_code)")"
+      ;;
+  esac
+
   if [[ -n "$lb_token" ]]; then
-    code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Token ${lb_token}" "https://api.listenbrainz.org/1/validate-token" || echo 000)"
-    if [[ "$code" == "403" || "$code" == "401" ]]; then
-      warn "ListenBrainz API returned HTTP $code"
+    http_code="$(curl -s -o /dev/null -w '%{http_code}' \
+      -H "Authorization: Token ${lb_token}" \
+      "https://api.listenbrainz.org/1/validate-token" || echo 000)"
+    if [[ "$http_code" == "401" || "$http_code" == "403" ]]; then
+      warn "$(t "ListenBrainz token rejected (HTTP $http_code)" "Токен ListenBrainz отклонён (HTTP $http_code)")"
       return 1
     fi
   fi
@@ -563,40 +597,96 @@ cleanup_yadal_build_env() {
   fi
 }
 
-choose_yadal_template() {
-  local label="$1" path="$2" default_tpl="$3" example="$4"
-  local current_tpl=""
-  if [[ -f "$path" ]]; then
-    current_tpl="$(python3 - "$path" <<'PY'
+choose_yadal_quality() {
+  local current="${1:-hi-res}"
+  printf "\n\033[1;36m%s\033[0m\n" "$(t "Audio quality (yadal)" "Качество аудио (yadal)")" >&2
+  printf "  \033[1;32m1)\033[0m hi-res   \033[0;90m(%s)\033[0m\n" "$(t "lossless / hi-res FLAC if available" "максимальное / Hi-Res FLAC при наличии")" >&2
+  printf "  \033[1;32m2)\033[0m lossless \033[0;90m(%s)\033[0m\n" "$(t "CD-quality FLAC (16-bit/44.1kHz)" "FLAC CD-качества")" >&2
+  printf "  \033[1;32m3)\033[0m high     \033[0;90m(%s)\033[0m\n" "$(t "320 kbps AAC/lossy" "320 kbps AAC/сжатый")" >&2
+  printf "  \033[1;32m4)\033[0m low      \033[0;90m(%s)\033[0m\n" "$(t "compact / mobile" "компактный")" >&2
+
+  local default_opt="1"
+  case "$current" in
+    lossless) default_opt="2" ;;
+    high)     default_opt="3" ;;
+    low)      default_opt="4" ;;
+  esac
+
+  local ch
+  ch="$(ask "$(t "Quality [1-4]" "Качество [1-4]")" "$default_opt")"
+  case "$ch" in
+    2|lossless) printf "lossless\n" ;;
+    3|high)     printf "high\n" ;;
+    4|low)      printf "low\n" ;;
+    *)          printf "hi-res\n" ;;
+  esac
+}
+
+read_yadal_template_from_toml() {
+  local path="$1"
+  [[ -f "$path" ]] || return 0
+  python3 - "$path" <<'PY' 2>/dev/null || true
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text(encoding="utf-8", errors="replace")
 m = re.search(r"(?m)^output_template\s*=\s*(?:'((?:''|[^'])*)'|\"((?:\\\"|[^\"])*)\")", txt)
 if m:
-    print((m.group(1) or "").replace("''", "'") if m.group(1) is not None else (m.group(2) or ""))
+    if m.group(1) is not None:
+        print(m.group(1).replace("''", "'"))
+    else:
+        print(m.group(2).replace('\\"', '"').replace('\\\\', '\\'))
 PY
-)"
-  fi
-  echo
-  echo "$(t 'Profile' 'Профиль'): $label ($path)"
-  echo "  1) $(t 'Default' 'По умолчанию'): $example"
-  if [[ -n "$current_tpl" ]]; then
-    echo "  2) $(t 'Keep current template' 'Оставить текущий шаблон')"
-  fi
-  echo "  3) $(t 'Custom MiniJinja template' 'Свой шаблон MiniJinja')"
-  local def_opt="1"
-  if [[ -n "$current_tpl" ]]; then
-    def_opt="2"
-  fi
-  local ch
-  ch="$(ask "$(t 'Choice' 'Выбор')" "$def_opt")"
-  if [[ "$ch" == "2" && -n "$current_tpl" ]]; then
-    printf "%s\n" "$current_tpl"
-  elif [[ "$ch" == "3" ]]; then
-    ask "$(t 'Template' 'Шаблон')" "${current_tpl:-$default_tpl}"
+}
+
+choose_template() {
+  local title="$1" old="$2" standard="$3" example="$4" alt="$5" sample="$6"
+  [[ -n "$old" ]] || old="$standard"
+  local current_label
+  if [[ "$old" == "$standard" ]]; then
+    current_label="$example"
+  elif [[ "$old" == "$alt" ]]; then
+    current_label="$sample"
   else
-    printf "%s\n" "$default_tpl"
+    current_label="MiniJinja"
   fi
+
+  printf "\n\033[1;35m%s\033[0m\n" "$title" >&2
+  printf "  \033[1;32m1)\033[0m %s \033[0;36m-> %s\033[0m\n" "$(t "Keep current" "Оставить текущий")" "$current_label" >&2
+  printf "  \033[1;32m2)\033[0m %s\n" "$example" >&2
+  printf "  \033[1;32m3)\033[0m %s\n" "$sample" >&2
+  printf "  \033[1;32m4)\033[0m %s\n" "$(t "Edit MiniJinja" "Редактировать MiniJinja")" >&2
+
+  while true; do
+    local choice custom
+    choice="$(ask "$(t "Preset [1-4]" "Шаблон [1-4]")" "1")"
+    case "$choice" in
+      1) printf "%s\n" "$old"; return 0 ;;
+      2) printf "%s\n" "$standard"; return 0 ;;
+      3) printf "%s\n" "$alt"; return 0 ;;
+      4)
+        if [[ -r /dev/tty ]]; then
+          IFS= read -e -r -i "$old" -p "MiniJinja > " custom < /dev/tty || true
+        else
+          custom="$(ask "MiniJinja" "$old")"
+        fi
+        case "/$custom/" in
+          *'/../'*|//*|*\\*)
+            warn "$(t "Unsafe path pattern rejected" "Небезопасный шаблон пути отклонён")"
+            continue
+            ;;
+        esac
+        if [[ "$custom" != *'{{ track.extension }}'* ]]; then
+          warn "$(t "Template must contain {{ track.extension }}" "Шаблон должен содержать {{ track.extension }}")"
+          continue
+        fi
+        printf "%s\n" "$custom"
+        return 0
+        ;;
+      *)
+        warn "$(t "Invalid option" "Неверный выбор")"
+        ;;
+    esac
+  done
 }
 
 write_yadal_toml_if_safe() {
@@ -631,6 +721,57 @@ max_parallel = 5
 [tags]
 enable = true
 EOF
+}
+
+naming_menu() {
+  local audio_quality="$1"
+  local single="$APP_DIR/config_single/yadal/config.toml"
+  local album="$APP_DIR/config_album/yadal/config.toml"
+  local music="$APP_DIR/config/yadal/config.toml"
+
+  local tpl_single_def='{{ album.artists[0] }} - {{ album.title }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local tpl_album_def='{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local tpl_music_def='{{ album.artists[0] }}/{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+
+  local old_s old_a old_m
+  old_s="$(read_yadal_template_from_toml "$single")"
+  old_a="$(read_yadal_template_from_toml "$album")"
+  old_m="$(read_yadal_template_from_toml "$music")"
+
+  local tpl_single="$tpl_single_def"
+  local tpl_album="$tpl_album_def"
+  local tpl_music="$tpl_music_def"
+
+  local alt_single='{{ album.artists[0] }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local alt_music='{{ album.artists[0] }}/{{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+
+  if ask_yn "$(t "Choose file naming patterns?" "Настроить шаблоны имён файлов yadal?")" "n"; then
+    tpl_single="$(choose_template "$(t "Singles (DailyDiscovery / Various)" "Синглы (DailyDiscovery / Various)")" "${old_s:-$tpl_single_def}" "$tpl_single_def" "Muse - Origin - Bliss.flac" "$alt_single" "Muse - Bliss.flac")"
+    tpl_album="$(choose_template "$(t "Albums (Various Albums / ZIP)" "Альбомы (Various Albums / ZIP)")" "${old_a:-$tpl_album_def}" "$tpl_album_def" "Muse - Origin/02 Bliss.flac" "$tpl_music_def" "Muse/Muse - Origin/02 Bliss.flac")"
+    tpl_music="$(choose_template "$(t "Music library (music)" "Музыкальная библиотека (music)")" "${old_m:-$tpl_music_def}" "$tpl_music_def" "Muse/Muse - Origin/02 Bliss.flac" "$alt_music" "Muse/Origin/02 Bliss.flac")"
+  else
+    tpl_single="${old_s:-$tpl_single_def}"
+    tpl_album="${old_a:-$tpl_album_def}"
+    tpl_music="${old_m:-$tpl_music_def}"
+  fi
+
+  write_yadal_toml_if_safe "$single" "$tpl_single" "$audio_quality"
+  write_yadal_toml_if_safe "$album" "$tpl_album" "$audio_quality"
+  write_yadal_toml_if_safe "$music" "$tpl_music" "$audio_quality"
+}
+
+write_htpasswd_user() {
+  local file="$1" user="$2" pass="$3"
+  if ! command -v htpasswd >/dev/null 2>&1 || [[ -z "$user" || -z "$pass" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$file")"
+  if [[ -f "$file" ]]; then
+    htpasswd -bB "$file" "$user" "$pass" >/dev/null
+  else
+    htpasswd -cbB "$file" "$user" "$pass" >/dev/null
+  fi
+  chmod 0640 "$file"
 }
 
 configure_nginx_flow() {
@@ -803,31 +944,21 @@ collect_env() {
   fi
 
   local music_root="${MUSIC_ROOT:-/srv/music}"
-  music_root="$(ask "Music root" "$music_root")"
-  local discovery_dir="${DISCOVERY_DIR:-$music_root/DailyDiscovery}"
-  local various_dir="${VARIOUS_DIR:-$music_root/Various}"
-  local various_albums_dir="${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}"
+  music_root="$(ask "$(t "Music library directory" "Директория с музыкальной библиотекой")" "$music_root")"
+  local discovery_dir various_dir various_albums_dir
+  discovery_dir="$(ask "$(t "DailyDiscovery directory" "Директория DailyDiscovery")" "${DISCOVERY_DIR:-$music_root/DailyDiscovery}")"
+  various_dir="$(ask "$(t "Various directory" "Директория Various")" "${VARIOUS_DIR:-$music_root/Various}")"
+  various_albums_dir="$(ask "$(t "Various Albums directory" "Директория Various Albums")" "${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}")"
+
   local audio_quality
-  audio_quality="$(ask "yadal quality" "hi-res")"
-
-  local tpl_single_def='{{ album.artists[0] }} - {{ album.title }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  local tpl_album_def='{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  local tpl_music_def='{{ album.artists[0] }}/{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-
-  local tpl_single tpl_album tpl_music
-  tpl_single="$(choose_yadal_template "DailyDiscovery / Various" "$APP_DIR/config_single/yadal/config.toml" "$tpl_single_def" "Muse - Origin - Bliss.flac")"
-  tpl_album="$(choose_yadal_template "Various Albums / ZIP" "$APP_DIR/config_album/yadal/config.toml" "$tpl_album_def" "Muse - Origin/02 Bliss.flac")"
-  tpl_music="$(choose_yadal_template "music" "$APP_DIR/config/yadal/config.toml" "$tpl_music_def" "Muse/Muse - Origin/02 Bliss.flac")"
-
-  write_yadal_toml_if_safe "$APP_DIR/config_single/yadal/config.toml" "$tpl_single" "$audio_quality"
-  write_yadal_toml_if_safe "$APP_DIR/config_album/yadal/config.toml" "$tpl_album" "$audio_quality"
-  write_yadal_toml_if_safe "$APP_DIR/config/yadal/config.toml" "$tpl_music" "$audio_quality"
+  audio_quality="$(choose_yadal_quality "${YADAL_QUALITY:-hi-res}")"
+  naming_menu "$audio_quality"
 
   export SVC_USER UI_LANG LANG="$SYS_LOCALE" LC_ALL="$SYS_LOCALE"
   export NAVIDROME_URL="$nd_url" ND_USER="$nd_user" ND_PASS="$nd_pass"
   export LISTENBRAINZ_USER="$lb_user" LISTENBRAINZ_TOKEN="$lb_token" MB_USER_AGENT="$mb_ua"
   export WEB_USER="$web_user" WEB_PASS="$web_pass" WEB_PORT="$web_port"
-  export YADAL_BIN="$YADAL_BIN_SELECTED" TIDAL_COUNTRY="${TIDAL_COUNTRY:-US}"
+  export YADAL_BIN="$YADAL_BIN_SELECTED" YADAL_QUALITY="$audio_quality" TIDAL_COUNTRY="${TIDAL_COUNTRY:-US}"
   export NEXTCLOUD_ENABLED="$nc_enabled" NEXTCLOUD_OCC_CMD="$nc_occ" NEXTCLOUD_USER="$nc_user"
   export NC_PATH_MUSIC="$nc_music" NC_PATH_DISCOVERY="$nc_disc" NC_PATH_VARIOUS="$nc_var" NC_PATH_VARIOUS_ALBUMS="$nc_var_alb"
   export MUSIC_ROOT="$music_root" DISCOVERY_DIR="$discovery_dir"
@@ -838,14 +969,7 @@ collect_env() {
   chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
   chmod 0600 "$APP_DIR/.env"
 
-  if command -v htpasswd >/dev/null 2>&1 && [[ -n "$web_user" && -n "$web_pass" ]]; then
-    mkdir -p "$(dirname "$HTPASSWD_FILE")"
-    if [[ -f "$HTPASSWD_FILE" ]]; then
-      printf "%s\n" "$web_pass" | htpasswd -i -b "$HTPASSWD_FILE" "$web_user" >/dev/null
-    else
-      printf "%s\n" "$web_pass" | htpasswd -i -c -b "$HTPASSWD_FILE" "$web_user" >/dev/null
-    fi
-  fi
+  write_htpasswd_user "$HTPASSWD_FILE" "$web_user" "$web_pass"
 
   configure_nginx_flow "$web_port"
   echo "Summary: .env=$APP_DIR/.env (secrets: ND_PASS, WEB_PASS, LISTENBRAINZ_TOKEN)"
