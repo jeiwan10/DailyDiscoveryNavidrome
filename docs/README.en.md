@@ -64,16 +64,62 @@ journalctl -u discovery-mb-prefetch.service -n 100 --no-pager
 ## Nginx Example
 
 ```nginx
+# --- Daily Discovery BEGIN ---
+sub_filter_once on;
+sub_filter_types text/html;
+sub_filter '</body>' '<script>(function(){if(document.getElementById("dd-footer-link"))return;var a=document.createElement("a");a.id="dd-footer-link";a.href="https://m.jeiwan.eu.cc/run/updatedailydiscovery/";a.target="_blank";a.rel="noopener noreferrer";a.textContent="daily update";a.style.cssText="position:fixed;right:10px;bottom:6px;z-index:9999;font-size:11px;opacity:.65;color:inherit;text-decoration:underline;";document.body.appendChild(a);})();</script></body>';
+
+location = /run/updatedailydiscovery/api/auth/login {
+    limit_req zone=discovery_login burst=5 nodelay;
+    limit_conn discovery_conn 5;
+    limit_req_status 429;
+    add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Cache-Control "no-store" always;
+
+    proxy_pass http://127.0.0.1:8765/api/auth/login;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /run/updatedailydiscovery;
+}
+
 location ^~ /run/updatedailydiscovery/ {
-    auth_basic "Restricted";
-    auth_basic_user_file /etc/nginx/.htpasswd_discovery;
+    limit_req zone=discovery_auth burst=60 nodelay;
+    limit_conn discovery_conn 15;
+    limit_req_status 429;
+    add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Cache-Control "no-store" always;
+
     proxy_pass http://127.0.0.1:8765/;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Prefix /run/updatedailydiscovery;
+
+    proxy_read_timeout 1600s;
+    proxy_send_timeout 1600s;
     proxy_buffering off;
 }
 location = /run/updatedailydiscovery { return 301 /run/updatedailydiscovery/; }
+# --- Daily Discovery END ---
+```
+
+## Nginx conf.d/discovery-ratelimit.conf
+```discovery-ratelimit.conf
+# /etc/nginx/conf.d/discovery-ratelimit.conf
+limit_req_zone $binary_remote_addr zone=discovery_auth:10m rate=120r/m;
+limit_req_zone $binary_remote_addr zone=discovery_login:10m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=discovery_conn:10m;
 ```
 
 ## Credits & Disclaimers

@@ -35,6 +35,15 @@
   }
   #main-window { width: 580px; left: 116px; top: 18px; }
   #logs-window { width: 640px; left: 116px; top: 405px; z-index: 101; }
+  #login-overlay {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45);
+    z-index: 2000; align-items: center; justify-content: center; padding: 12px;
+  }
+  #login-window { position: static; width: 340px; max-width: 95vw; }
+  body:not(.authed) .desktop-icons,
+  body:not(.authed) #main-window,
+  body:not(.authed) #logs-window,
+  body:not(.authed) .taskbar { display: none !important; }
   .window-header {
     background: linear-gradient(to right, #0a246a 0%, #a6caf0 100%); color: #fff; font-weight: bold;
     padding: 3px 5px 3px 7px; display: flex; align-items: center; justify-content: space-between;
@@ -104,6 +113,7 @@
     padding: 2px 8px; font-size: 10px; height: 20px; display: flex; align-items: center;
   }
   #zipBox { margin-top: 8px; font-weight: bold; color: #003399; }
+  #login-err { color: #b00020; margin-top: 6px; font-weight: bold; min-height: 14px; }
   @media (max-width: 720px) {
     .desktop-icons { position: static; flex-direction: row; flex-wrap: wrap; justify-content: center; margin-bottom: 12px; }
     .window { position: static !important; width: 100% !important; margin: 0 auto 12px auto; }
@@ -116,6 +126,31 @@
 </style>
 </head>
 <body>
+  <div id="login-overlay">
+    <div class="window" id="login-window">
+      <div class="window-header" style="cursor:default;">
+        <div data-i18n="login_title">🔐 Navidrome Admin Login</div>
+      </div>
+      <div class="window-body">
+        <p style="margin-bottom:8px;color:#333;" data-i18n="login_hint">Sign in with a Navidrome administrator account.</p>
+        <form id="loginForm">
+          <div class="form-row">
+            <label for="nd-user" style="width:85px;" data-i18n="login_user">Username:</label>
+            <input type="text" id="nd-user" name="username" class="input-retro" required autocomplete="username">
+          </div>
+          <div class="form-row">
+            <label for="nd-pass" style="width:85px;" data-i18n="login_pass">Password:</label>
+            <input type="password" id="nd-pass" name="password" class="input-retro" required autocomplete="current-password">
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn-retro" data-i18n="login_btn">Sign in »</button>
+          </div>
+        </form>
+        <div id="login-err"></div>
+      </div>
+    </div>
+  </div>
+
   <div class="desktop-icons">
     <a class="desktop-icon nc-only" href="https://nextcloud.com/" target="_blank" rel="noopener noreferrer">
       <img src="https://nextcloud.com/favicon.ico" alt="Nextcloud" referrerpolicy="no-referrer"
@@ -210,7 +245,7 @@
     </div>
     <div class="window-statusbar">
       <span id="status-text" data-i18n="status_ready">Ready.</span>
-      <span>SSL • flock</span>
+      <span id="user-badge">SSL • flock</span>
     </div>
   </div>
 
@@ -262,7 +297,9 @@ const I18N = {
     log_select_hint: "Selection and copying enabled", log_copied: "Log copied to clipboard.", log_copy_err: "Failed to copy log automatically.",
     log_interval: "Refresh: 2 sec", log_empty: "(log is empty)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Log Viewer",
     zip_download: "Download ", zip_error: "Download/packaging failed — check logs.", zip_building: "Downloading and building ZIP (job ",
-    job_started: "Background job started (job ", err_start: "Failed to start"
+    zip_expired: "ZIP expired or already downloaded.", job_started: "Background job started (job ", err_start: "Failed to start",
+    login_title: "🔐 Navidrome Admin Login", login_hint: "Sign in with a Navidrome administrator account.",
+    login_user: "Username:", login_pass: "Password:", login_btn: "Sign in »", login_failed: "Authentication failed"
   },
   ru: {
     title: "Daily Discovery – Веб-портал", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Журнал выполнения (daily_discovery.log)",
@@ -277,11 +314,14 @@ const I18N = {
     log_select_hint: "Выделение и копирование включены", log_copied: "Лог скопирован в буфер.", log_copy_err: "Не удалось скопировать лог автоматически.",
     log_interval: "Обновление: 2 сек", log_empty: "(лог пуст)", tb_main: "📁 Daily Discovery", tb_logs: "📄 Журнал логов",
     zip_download: "Скачать ", zip_error: "Ошибка загрузки/упаковки — смотри окно логов.", zip_building: "Скачиваю и собираю ZIP (job ",
-    job_started: "Задача запущена в фоне (job ", err_start: "Ошибка запуска"
+    zip_expired: "ZIP истёк или уже скачан.", job_started: "Задача запущена в фоне (job ", err_start: "Ошибка запуска",
+    login_title: "🔐 Вход администратора Navidrome", login_hint: "Войдите под учётной записью администратора Navidrome.",
+    login_user: "Логин:", login_pass: "Пароль:", login_btn: "Войти »", login_failed: "Ошибка авторизации"
   }
 };
 
 let currentLang = "en";
+let hasExplicitLang = false;
 let nextcloudEnabled = true;
 let lastRunning = false;
 let lastTask = "idle";
@@ -293,7 +333,22 @@ let lastPollClientMs = Date.now();
 let activeZipJob = null;
 let zTop = 105;
 let lastLogText = null;
+let isAuthed = false;
 const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
+
+function getNdToken() {
+  try { return localStorage.getItem("token") || ""; } catch (e) { return ""; }
+}
+function apiFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  const tok = getNdToken();
+  if (tok) headers["X-ND-Token"] = tok;
+  return fetch(url, Object.assign({}, opts, { headers }));
+}
+function showLogin(show) {
+  document.body.classList.toggle("authed", !show);
+  document.getElementById("login-overlay").style.display = show ? "flex" : "none";
+}
 
 function t(key) {
   return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
@@ -306,7 +361,10 @@ function detectLanguage() {
   let saved = "";
   try { saved = (window.localStorage && localStorage.getItem("dd_lang")) || ""; } catch (e) {}
   if (!saved) saved = getCookie("dd_lang");
-  if (saved && SUPPORTED_LANGS.includes(saved)) return saved;
+  if (saved && SUPPORTED_LANGS.includes(saved)) {
+    hasExplicitLang = true;
+    return saved;
+  }
   const candidates = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || "en"];
   for (const raw of candidates) {
     const base = String(raw).toLowerCase().split("-")[0];
@@ -367,10 +425,13 @@ function applyTranslations() {
   updateLiveStatus();
   document.getElementById("log-status").textContent = t("log_select_hint") + " • " + browserTz;
 }
-function setLanguage(lang) {
+function setLanguage(lang, persist = true) {
   currentLang = SUPPORTED_LANGS.includes(lang) ? lang : "en";
-  try { localStorage.setItem("dd_lang", currentLang); } catch (e) {}
-  document.cookie = "dd_lang=" + encodeURIComponent(currentLang) + ";path=/;max-age=31536000;SameSite=Lax";
+  if (persist) {
+    hasExplicitLang = true;
+    try { localStorage.setItem("dd_lang", currentLang); } catch (e) {}
+    document.cookie = "dd_lang=" + encodeURIComponent(currentLang) + ";path=/;max-age=31536000;SameSite=Lax";
+  }
   document.getElementById("lang-select").value = currentLang;
   applyTranslations();
 }
@@ -381,14 +442,37 @@ function toggleWindow(id) {
   if (el.style.display === "none") { el.style.display = "block"; tb.classList.add("active"); focusWindow(id); }
   else minimizeWindow(id);
 }
+async function checkAuthAndBoot() {
+  try {
+    const res = await apiFetch("./api/auth/me");
+    if (res.status === 401 || res.status === 403) {
+      isAuthed = false;
+      showLogin(true);
+      return;
+    }
+    if (!res.ok) return;
+    const me = await res.json();
+    isAuthed = true;
+    showLogin(false);
+    if (me.username) {
+      document.getElementById("user-badge").textContent = me.username + " • flock";
+    }
+    await loadConfig();
+    await refreshLogs(true);
+  } catch (e) {}
+}
 async function loadConfig() {
   try {
-    const res = await fetch("./api/config");
+    const res = await apiFetch("./api/config");
     if (!res.ok) return;
     const cfg = await res.json();
     nextcloudEnabled = Boolean(cfg.nextcloud_enabled);
     document.querySelectorAll(".nc-only").forEach((el) => { el.style.display = nextcloudEnabled ? "" : "none"; });
-    applyTranslations();
+    if (!hasExplicitLang && cfg.default_lang && SUPPORTED_LANGS.includes(cfg.default_lang)) {
+      setLanguage(cfg.default_lang, false);
+    } else {
+      applyTranslations();
+    }
   } catch (e) {}
 }
 async function copyLogs() {
@@ -411,39 +495,52 @@ function downloadLogs() {
   a.href = url; a.download = "daily_discovery.log"; a.click(); URL.revokeObjectURL(url);
 }
 async function triggerRebuild(isInit) {
-  const res = await fetch("./api/rebuild?init=" + (isInit ? "1" : "0"), {
+  const res = await apiFetch("./api/rebuild?init=" + (isInit ? "1" : "0"), {
     method: "POST",
     headers: { "X-Discovery-Request": "1" }
   });
+  if (res.status === 401) { showLogin(true); return; }
   const data = await res.json().catch(() => ({}));
   alert(data.message || data.detail || t("err_start"));
   refreshLogs(true);
 }
 async function triggerScan(scope) {
-  const res = await fetch("./api/nextcloud/scan?scope=" + encodeURIComponent(scope), {
+  const res = await apiFetch("./api/nextcloud/scan?scope=" + encodeURIComponent(scope), {
     method: "POST",
     headers: { "X-Discovery-Request": "1" }
   });
+  if (res.status === 401) { showLogin(true); return; }
   const data = await res.json().catch(() => ({}));
   alert(data.message || data.detail || t("err_start"));
   refreshLogs(true);
 }
 async function pollZipJob() {
-  if (!activeZipJob) return;
-  const res = await fetch("./api/tidal/status/" + encodeURIComponent(activeZipJob));
+  if (!activeZipJob || !isAuthed) return;
+  const res = await apiFetch("./api/tidal/status/" + encodeURIComponent(activeZipJob));
+  const box = document.getElementById("zipBox");
+  if (res.status === 404) {
+    box.textContent = t("zip_expired");
+    activeZipJob = null;
+    return;
+  }
   if (!res.ok) return;
   const data = await res.json();
-  const box = document.getElementById("zipBox");
   if (data.status === "ready") {
     const name = data.zip_filename || "tidal_download.zip";
-    box.innerHTML = '<a class="btn-retro" href="./api/tidal/zip/' + encodeURIComponent(activeZipJob) + '">' + t("zip_download") + name + "</a>";
+    const tok = getNdToken();
+    const qs = tok ? ("?nd_token=" + encodeURIComponent(tok)) : "";
+    box.innerHTML = '<a class="btn-retro" href="./api/tidal/zip/' + encodeURIComponent(activeZipJob) + qs + '">' + t("zip_download") + name + "</a>";
     activeZipJob = null;
   } else if (data.status === "error") {
     box.textContent = t("zip_error");
     activeZipJob = null;
+  } else if (data.status === "expired" || data.status === "downloaded") {
+    box.textContent = t("zip_expired");
+    activeZipJob = null;
   }
 }
 async function refreshLogs(force = false) {
+  if (!isAuthed) return;
   const autoRefreshEl = document.getElementById("autoRefresh");
   if (!force && autoRefreshEl && !autoRefreshEl.checked) {
     await pollZipJob();
@@ -453,7 +550,8 @@ async function refreshLogs(force = false) {
     const sel = window.getSelection();
     const pre = document.getElementById("logs");
     const isSelectingInLogs = sel && sel.toString().length > 0 && pre.contains(sel.anchorNode);
-    const res = await fetch("./api/logs?lines=200");
+    const res = await apiFetch("./api/logs?lines=200");
+    if (res.status === 401) { isAuthed = false; showLogin(true); return; }
     if (!res.ok) return;
     const data = await res.json();
 
@@ -484,14 +582,33 @@ async function refreshLogs(force = false) {
     await pollZipJob();
   } catch (e) {}
 }
+document.getElementById("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("login-err");
+  errEl.textContent = "";
+  const fd = new FormData(e.target);
+  try {
+    const res = await fetch("./api/auth/login", { method: "POST", body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.token) {
+      errEl.textContent = data.detail || t("login_failed");
+      return;
+    }
+    try { localStorage.setItem("token", data.token); } catch (_) {}
+    await checkAuthAndBoot();
+  } catch (err) {
+    errEl.textContent = String(err);
+  }
+});
 document.getElementById("dlForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
-  const res = await fetch("./api/tidal/download", {
+  const res = await apiFetch("./api/tidal/download", {
     method: "POST",
     headers: { "X-Discovery-Request": "1" },
     body: fd
   });
+  if (res.status === 401) { showLogin(true); return; }
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) { alert(data.message || data.detail || t("err_start")); return; }
   const box = document.getElementById("zipBox");
@@ -504,6 +621,7 @@ document.querySelectorAll(".window-header").forEach((header) => {
   header.addEventListener("mousedown", (e) => {
     if (e.target.classList.contains("win-btn") || window.innerWidth <= 720) return;
     const winId = header.getAttribute("data-target"), win = document.getElementById(winId);
+    if (!win) return;
     focusWindow(winId);
     const rect = win.getBoundingClientRect();
     activeDrag = win; dragOffsetX = e.clientX - rect.left; dragOffsetY = e.clientY - rect.top;
@@ -522,8 +640,10 @@ function updateClock() {
   document.getElementById("tray-clock").textContent = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
   updateLiveStatus();
 }
-setLanguage(detectLanguage());
-setInterval(updateClock, 1000); updateClock(); loadConfig(); refreshLogs(true); setInterval(() => refreshLogs(false), 2000);
+setLanguage(detectLanguage(), false);
+setInterval(updateClock, 1000); updateClock();
+checkAuthAndBoot();
+setInterval(() => refreshLogs(false), 2000);
 </script>
 </body>
 </html>
