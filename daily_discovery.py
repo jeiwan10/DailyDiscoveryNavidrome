@@ -231,11 +231,18 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
                 lock_path.unlink()
 
 
-def atomic_write_json(target: Path, payload: object) -> None:
+def atomic_write_json(target: Path, payload: object, *, preserve_mode: bool = False) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
+    mode = None
+    if preserve_mode and target.exists():
+        with contextlib.suppress(OSError):
+            mode = target.stat().st_mode & 0o777
     tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
     try:
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, mode)
         os.replace(tmp_path, target)
     finally:
         if tmp_path.exists():
@@ -619,35 +626,193 @@ def get_recommendations_listenbrainz(username: str, limit: int = 150) -> list[di
         return []
 
 
-def _tidal_api_get(path: str, query_params: dict[str, object]) -> dict | None:
-    url = f"https://api.tidal.com/v1/{path.lstrip('/')}?{urlencode(query_params)}"
-    req = urllib.request.Request(url, headers={"x-tidal-token": CONFIG["tidal_token"], "User-Agent": "Mozilla/5.0"})
+def _resolve_session_file(session_file: str | None = None) -> Path | None:
+    if session_file:
+        p = Path(session_file)
+        if p.is_file():
+            return p
+    for cand in (
+        Path(CONFIG["yadal_single_config_home"]) / "yadal" / "session.json",
+        Path(CONFIG["yadal_config_dir"]) / "session.json",
+        SCRIPT_DIR / "config_album" / "yadal" / "session.json",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _refresh_tidal_session(path: Path, data: dict) -> str:
+    sess = data.get("session") if isinstance(data.get("session"), dict) else {}
+    auth = sess.get("auth") if isinstance(sess.get("auth"), dict) else {}
+    pkce = auth.get("pkce_config") if isinstance(auth.get("pkce_config"), dict) else {}
+
+    refresh_token = (auth.get("refresh_token") or "").strip()
+    client_id = (auth.get("client_id") or pkce.get("client_id") or "").strip()
+    client_secret = (auth.get("client_secret") or pkce.get("client_secret") or "").strip()
+    if not (refresh_token and client_id):
+        return ""
+
+    payload: dict[str, str] = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+    }
+    if client_secret:
+        payload["client_secret"] = client_secret
+
+    req = urllib.request.Request(
+        "https://auth.tidal.com/v1/oauth2/token",
+        data=urlencode(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "Mozilla/5.0",
+        },
+        method="POST",
+    )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        log_msg(f"[TIDAL] Token refresh failed ({path.name}, HTTP {exc.code}): {body[:200]}")
+        return ""
+    except Exception as exc:
+        log_msg(f"[TIDAL] Token refresh error ({path.name}): {exc}")
+        return ""
+
+    new_access = (res.get("access_token") or "").strip()
+    if not new_access:
+        return ""
+
+    auth["access_token"] = new_access
+    if res.get("refresh_token"):
+        auth["refresh_token"] = str(res["refresh_token"]).strip()
+    if res.get("expires_in"):
+        with contextlib.suppress(TypeError, ValueError):
+            auth["refresh_expiry"] = int(res["expires_in"])
+    auth["last_refresh_time"] = int(time.time())
+    sess["auth"] = auth
+    data["session"] = sess
+
+    with contextlib.suppress(OSError):
+        atomic_write_json(path, data, preserve_mode=True)
+    log_msg(f"[TIDAL] Access token refreshed ({path.name})")
+    return new_access
+
+
+def _load_tidal_session_auth(session_file: str | None = None, *, force_refresh: bool = False) -> tuple[str, str, Path | None]:
+    """Возвращает (access_token, country_code, session_path)."""
+    path = _resolve_session_file(session_file)
+    country = CONFIG["tidal_country"]
+    if not path:
+        return "", country, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except Exception:
+        return "", country, path
+
+    user_info = data.get("user_info") if isinstance(data.get("user_info"), dict) else {}
+    sess_cc = (user_info.get("countryCode") or user_info.get("country_code") or "").strip().upper()
+    if len(sess_cc) == 2:
+        country = sess_cc
+
+    sess = data.get("session") if isinstance(data.get("session"), dict) else {}
+    auth = sess.get("auth") if isinstance(sess.get("auth"), dict) else {}
+    token = (
+        auth.get("access_token")
+        or auth.get("accessToken")
+        or sess.get("access_token")
+        or data.get("access_token")
+        or ""
+    ).strip()
+
+    last_refresh = int(auth.get("last_refresh_time") or 0)
+    expiry = int(auth.get("refresh_expiry") or 14400)
+    is_expired = last_refresh > 0 and (time.time() - last_refresh) >= max(60, expiry - 300)
+
+    if force_refresh or not token or is_expired:
+        refreshed = _refresh_tidal_session(path, data)
+        if refreshed:
+            token = refreshed
+
+    return token, country, path
+
+
+def _tidal_api_get(path: str, query_params: dict[str, object], session_file: str | None = None) -> dict | None:
+    access_token, country, _ = _load_tidal_session_auth(session_file)
+    params = dict(query_params)
+    params.setdefault("countryCode", country)
+    url = f"https://api.tidal.com/v1/{path.lstrip('/')}?{urlencode(params)}"
+
+    for attempt in range(2):
+        headers = {"User-Agent": "Mozilla/5.0"}
+        if access_token:
+            headers["Authorization"] = f"Bearer {access_token}"
+        else:
+            headers["x-tidal-token"] = CONFIG["tidal_token"]
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                access_token, _, _ = _load_tidal_session_auth(session_file, force_refresh=True)
+                if access_token:
+                    continue
+            return None
+        except Exception:
+            return None
+    return None
+
+
+def _filter_streamable(items: list[dict]) -> list[dict]:
+    ready = [
+        it for it in items
+        if it.get("id") and it.get("allowStreaming") is True and it.get("streamReady") is True
+    ]
+    if ready:
+        return ready
+    return [it for it in items if it.get("id") and it.get("allowStreaming") is True]
+
+
+def find_tidal_url(
+    artist: str,
+    title: str,
+    isrcs: list[str] | None = None,
+    session_file: str | None = None,
+) -> str | None:
+    for isrc in (isrcs or []):
+        data = _tidal_api_get("tracks", {"isrc": isrc}, session_file=session_file)
+        valid = _filter_streamable((data or {}).get("items") or [])
+        if valid:
+            best = max(valid, key=lambda x: int(x.get("popularity") or 0))
+            return f"https://tidal.com/track/{best['id']}"
+
+    data = _tidal_api_get(
+        "search/tracks",
+        {"query": f"{artist} {title}", "limit": 10},
+        session_file=session_file,
+    )
+    valid = _filter_streamable((data or {}).get("items") or [])
+    if not valid:
         return None
 
-
-def find_tidal_url(artist: str, title: str, isrcs: list[str] | None = None) -> str | None:
-    country = CONFIG["tidal_country"]
-    for isrc in (isrcs or []):
-        data = _tidal_api_get("tracks", {"isrc": isrc, "countryCode": country})
-        for item in (data or {}).get("items") or []:
-            if item.get("id"):
-                return f"https://tidal.com/browse/track/{item['id']}"
-    data = _tidal_api_get("search/tracks", {"query": f"{artist} {title}", "limit": 10, "countryCode": country})
-    items = (data or {}).get("items") or []
     ta, tt = normalize(artist), normalize(title)
-    for item in items:
+    exact: list[dict] = []
+    partial: list[dict] = []
+    for item in valid:
         it = normalize(item.get("title") or "")
         ia = " ".join(normalize(a.get("name") or "") for a in (item.get("artists") or [])) or normalize((item.get("artist") or {}).get("name") or "")
-        if tt and tt == it and ta and ta in ia and item.get("id"):
-            return f"https://tidal.com/browse/track/{item['id']}"
-    for item in items:
-        if tt and tt in normalize(item.get("title") or "") and ta and ta in normalize((item.get("artist") or {}).get("name") or "") and item.get("id"):
-            return f"https://tidal.com/browse/track/{item['id']}"
-    return None
+        if tt and tt == it and ta and ta in ia:
+            exact.append(item)
+        elif tt and tt in it and ta and ta in ia:
+            partial.append(item)
+
+    pool = exact or partial
+    if not pool:
+        return None
+    best = max(pool, key=lambda x: int(x.get("popularity") or 0))
+    return f"https://tidal.com/track/{best['id']}"
 
 
 def build_yadal_cmd(tidal_url: str, outdir: Path, session_file: str | None) -> str:
@@ -657,11 +822,11 @@ def build_yadal_cmd(tidal_url: str, outdir: Path, session_file: str | None) -> s
 
 def download_with_yadal(artist: str, title: str, outdir: Path, rotator: SessionRotator, isrcs: list[str] | None = None) -> tuple[bool, bool]:
     outdir.mkdir(parents=True, exist_ok=True)
-    tidal_url = find_tidal_url(artist, title, isrcs=isrcs)
+    session_file = rotator.current()
+    tidal_url = find_tidal_url(artist, title, isrcs=isrcs, session_file=session_file)
     if not tidal_url:
         log_msg(tr("tidal_not_found", artist=artist, title=title))
         return False, False
-    session_file = rotator.current()
     cmd_str = build_yadal_cmd(tidal_url, outdir, session_file)
     if CONFIG["dry_run_download"]:
         log_msg(tr("dry_run", artist=artist, title=title, cmd=cmd_str, sess=f" [session={session_file}]" if session_file else ""))
