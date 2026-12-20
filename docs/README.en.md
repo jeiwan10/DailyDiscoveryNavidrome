@@ -22,6 +22,7 @@ Automated music discovery and TIDAL download portal built around Navidrome (Subs
 - `sudo ./install.sh --reconfigure` — re-enter configuration variables, anti-ban/retention settings, templates, and proxy blocks.
 - `sudo ./install.sh --lang <en|de|es|ru|uk|zh|ja>` — switch global locale, ensure UTF-8 system locale, and restart the web service.
 - `sudo ./install.sh --remove` — uninstall this slop (only systemd units created by script, cron, directory, NOT REMOVING ANY MUSIC).
+- `sudo ./install.sh --reniew-session` — you can manually obtain new auth file (session.json) for yadal. Or point to your existing session.json.
 
 
 ## `.env` Variables

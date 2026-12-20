@@ -18,6 +18,7 @@ sudo ./install.sh --update         # Update code & units, keep .env/sessions/cac
 sudo ./install.sh --reconfigure    # Re-enter all variables without reinstalling packages
 sudo ./install.sh --lang <code>    # Switch global locale (en|de|es|ru|uk|zh|ja)
 sudo ./install.sh --remove         # Uninstall this slop (only systemd units created by script, cron, directory, NOT REMOVING ANY MUSIC)
+sudo ./install.sh --reniew-session # Re-authentication for yadal 
 ```
 
 ## Full Documentation

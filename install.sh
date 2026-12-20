@@ -4,6 +4,7 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="/opt/daily_discovery"
 LOGS_DIR="$APP_DIR/logs"
+INSTALL_LOG_FILE="$LOGS_DIR/install.log"
 SVC_USER="navidrome"
 SVC_GROUP="navidrome"
 PREV_SVC_USER=""
@@ -23,6 +24,7 @@ INSTALLED_BUILD_PKGS=()
 ORIG_ARGS=("$@")
 SITE_URL_INPUT="https://example.com"
 WEB_UI_URL=""
+INSTALL_LOG_ACTIVE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,10 +32,11 @@ while [[ $# -gt 0 ]]; do
     --dry-run)         MODE="dry_run"; shift ;;
     --update)          MODE="update"; shift ;;
     --reconfigure)     MODE="reconfigure"; shift ;;
+    --reniew-session)  MODE="renew_session"; shift ;;
     --remove)          MODE="remove"; shift ;;
     --lang)            MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
     --screen-wrapped)  SCREEN_WRAP_DONE=1; shift ;;
-    *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --remove | --lang <en|ru>]"; exit 1 ;;
+    *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --reniew-session | --remove | --lang <en|ru>]"; exit 1 ;;
   esac
 done
 
@@ -49,6 +52,45 @@ t() {
   else
     printf "%s" "$en"
   fi
+}
+
+enable_install_log() {
+  if [[ "$INSTALL_LOG_ACTIVE" -eq 1 ]]; then
+    return 0
+  fi
+  mkdir -p "$LOGS_DIR"
+  touch "$INSTALL_LOG_FILE"
+  chmod 0640 "$INSTALL_LOG_FILE" || true
+  if [[ -n "${SVC_USER:-}" ]] && id "$SVC_USER" >/dev/null 2>&1; then
+    chown "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$INSTALL_LOG_FILE" 2>/dev/null || true
+  fi
+  exec > >(tee -a "$INSTALL_LOG_FILE") 2>&1
+  INSTALL_LOG_ACTIVE=1
+}
+
+trim_spaces() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf "%s" "$s"
+}
+
+normalize_file_path() {
+  local s
+  s="$(trim_spaces "$1")"
+  while [[ "$s" != "/" && "$s" == */ ]]; do
+    s="${s%/}"
+  done
+  printf "%s" "$s"
+}
+
+normalize_dir_path() {
+  local s
+  s="$(trim_spaces "$1")"
+  while [[ "$s" != "/" && "$s" == */ ]]; do
+    s="${s%/}"
+  done
+  printf "%s" "$s"
 }
 
 read_tty() {
@@ -82,7 +124,7 @@ ask() {
   fi
 }
 
-ask_path() {
+ask_file() {
   local prompt="$1" default="${2:-}" var=""
   if [[ -r /dev/tty ]]; then
     if [[ -n "$default" ]]; then
@@ -90,10 +132,32 @@ ask_path() {
     else
       IFS= read -e -r -p "$prompt (TAB): " var < /dev/tty || true
     fi
-    printf "%s\n" "${var:-$default}"
+    normalize_file_path "${var:-$default}"
+    printf "\n"
   else
-    ask "$prompt" "$default"
+    normalize_file_path "$(ask "$prompt" "$default")"
+    printf "\n"
   fi
+}
+
+ask_dir() {
+  local prompt="$1" default="${2:-}" var=""
+  if [[ -r /dev/tty ]]; then
+    if [[ -n "$default" ]]; then
+      IFS= read -e -r -i "$default" -p "$prompt (TAB): " var < /dev/tty || true
+    else
+      IFS= read -e -r -p "$prompt (TAB): " var < /dev/tty || true
+    fi
+    normalize_dir_path "${var:-$default}"
+    printf "\n"
+  else
+    normalize_dir_path "$(ask "$prompt" "$default")"
+    printf "\n"
+  fi
+}
+
+ask_path() {
+  ask_dir "$1" "$2"
 }
 
 ask_secret() {
@@ -197,7 +261,7 @@ detect_repo_url() {
   if git -C "$SRC_DIR" remote get-url origin >/dev/null 2>&1; then
     REPO_URL="$(git -C "$SRC_DIR" remote get-url origin | sed -E 's#\.git$##; s#^git@github\.com:#https://github.com/#')"
   fi
-  REPO_URL="${REPO_URL%/}"
+  REPO_URL="$(normalize_dir_path "$REPO_URL")"
 }
 
 map_sys_locale() {
@@ -221,6 +285,8 @@ ensure_system_locale() {
       grep -q "^ru_RU.UTF-8 UTF-8" /etc/locale.gen || echo "ru_RU.UTF-8 UTF-8" >> /etc/locale.gen
       locale-gen ru_RU.UTF-8 || locale-gen || true
     fi
+  elif [[ "$PKG_MGR" == "dnf" ]]; then
+    dnf install -y glibc-langpack-ru || true
   fi
 }
 
@@ -259,6 +325,17 @@ maybe_wrap_in_screen() {
     fi
     echo "Reconnect: screen -r daily_discovery_install"
     exec screen -S daily_discovery_install "$0" "${ORIG_ARGS[@]}" --screen-wrapped
+  fi
+}
+
+hold_screen_before_exit() {
+  if [[ "$SCREEN_WRAP_DONE" -eq 1 && -n "${STY:-}" && -r /dev/tty ]]; then
+    echo
+    while true; do
+      if ask_yn "$(t "Exit screen session now?" "Выйти из сессии screen сейчас?")" "n"; then
+        break
+      fi
+    done
   fi
 }
 
@@ -324,6 +401,7 @@ run_check() {
   systemctl show -p ActiveState,Result discovery-mb-prefetch.service 2>/dev/null || true
   systemctl list-timers --no-pager discovery-mb-prefetch.timer 2>/dev/null || true
   echo "Log path: $LOGS_DIR/daily_discovery.log"
+  echo "Install log: $INSTALL_LOG_FILE"
   if [[ -f "$APP_DIR/mb_cache.json" ]]; then
     echo "Cache: present ($(stat -c %y "$APP_DIR/mb_cache.json" 2>/dev/null || true))"
   else
@@ -514,43 +592,154 @@ sync_yadal_session_file() {
   done
 }
 
-run_yadal_pkce_auth() {
-  if [[ ! -x "$YADAL_BIN_SELECTED" ]]; then
-    warn "$(t "yadal binary not found; skipping PKCE login" "Бинарник yadal не найден; пропускаю PKCE-авторизацию")"
-    return 0
-  fi
-
-  local existing_session=""
-  local p
-  for p in \
-    "$APP_DIR/config/yadal/session.json" \
-    "$APP_DIR/config_single/yadal/session.json" \
+check_yadal_sessions() {
+  local targets=(
+    "$APP_DIR/config/yadal/session.json"
+    "$APP_DIR/config_single/yadal/session.json"
     "$APP_DIR/config_album/yadal/session.json"
-  do
-    if [[ -f "$p" ]]; then
-      existing_session="$p"
+  )
+  local found="" p
+  for p in "${targets[@]}"; do
+    if [[ -s "$p" ]]; then
+      found="$p"
       break
     fi
   done
+  if [[ -z "$found" ]]; then
+    return 1
+  fi
+  sync_yadal_session_file "$found"
+  ok "$(t "TIDAL session.json found ($found)" "Найден TIDAL session.json ($found)")"
+  return 0
+}
 
-  if [[ -n "$existing_session" ]]; then
-    sync_yadal_session_file "$existing_session"
-    if ! ask_yn "$(t "TIDAL session.json already exists ($existing_session). Re-run interactive PKCE login?" "Файл session.json уже найден ($existing_session). Повторить интерактивный PKCE-вход?")" "n"; then
-      ok "$(t "Using existing TIDAL session.json" "Используется существующий session.json")"
+print_session_instructions() {
+  echo
+  warn "$(t "Installation continues without TIDAL session.json." "Установка продолжается без TIDAL session.json.")"
+  echo "$(t "How to obtain session.json later:" "Как получить session.json позже:")"
+  echo "  1) $(t "Run interactive PKCE auth: sudo ${APP_DIR}/install.sh --reniew-session" "Запустите интерактивный PKCE-вход: sudo ${APP_DIR}/install.sh --reniew-session")"
+  echo "  2) $(t "Or copy an existing session.json to:" "Либо положите готовый session.json в:")"
+  echo "     - ${APP_DIR}/config/yadal/session.json"
+  echo "     - ${APP_DIR}/config_single/yadal/session.json"
+  echo "     - ${APP_DIR}/config_album/yadal/session.json"
+  echo "  3) $(t "Set ownership ${SVC_USER}:${SVC_GROUP} and chmod 0600." "Выдайте права ${SVC_USER}:${SVC_GROUP} и chmod 0600.")"
+}
+
+test_yadal_session_file() {
+  local session_path="$1"
+  local tmp_out tmp_log rc
+  tmp_out="$(mktemp -d)"
+  tmp_log="$(mktemp)"
+  chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
+
+  set +e
+  sudo -u "$SVC_USER" env \
+    HOME="$APP_DIR/config/yadal" \
+    XDG_CONFIG_HOME="$APP_DIR/config_single" \
+    XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
+    "$YADAL_BIN_SELECTED" download --session-file "$session_path" --output "$tmp_out" https://tidal.com/track/437468401 >"$tmp_log" 2>&1
+  rc=$?
+  set -e
+
+  cat "$tmp_log"
+  local refreshed=0
+  if grep -q "token refreshed successfully" "$tmp_log"; then
+    refreshed=1
+  fi
+  rm -rf "$tmp_out"
+  rm -f "$tmp_log"
+
+  if [[ "$refreshed" -eq 1 ]]; then
+    ok "$(t "Session check passed (token refreshed successfully)" "Проверка сессии пройдена (token refreshed successfully)")"
+    return 0
+  fi
+
+  warn "$(t "Check your account, active subscription, internet connection, and access to TIDAL (exit code: $rc)." "проверьте учетную запись, активность подписки, соединение с интернетом и доступ к самому tidal (код: $rc).")"
+  return 1
+}
+
+run_renew_session_menu() {
+  if [[ -z "$YADAL_BIN_SELECTED" || ! -x "$YADAL_BIN_SELECTED" ]]; then
+    if command -v yadal >/dev/null 2>&1; then
+      YADAL_BIN_SELECTED="$(command -v yadal)"
+    else
+      warn "$(t "yadal binary not found; cannot run session check" "Бинарник yadal не найден; проверка сессии невозможна")"
+      print_session_instructions
       return 0
     fi
   fi
 
-  if ! ask_yn "$(t "Run interactive TIDAL PKCE login now (yadal download https://tidal.com/track/437468401)?" "Выполнить интерактивную PKCE-авторизацию TIDAL сейчас (yadal download https://tidal.com/track/437468401)?")" "y"; then
-    warn "$(t "Skipped PKCE login. Create session.json later before running downloads." "PKCE-вход пропущен. Создайте session.json до запуска загрузок.")"
+  echo
+  echo "$(t "TIDAL session setup:" "Настройка сессии TIDAL:")"
+  echo "  1) $(t "Interactive TIDAL PKCE authorization" "Авторизоваться в TIDAL в интерактивном режиме (PKCE)")"
+  echo "  2) $(t "Specify existing session.json and test" "Указать существующий session.json и проверить")"
+  local ch
+  ch="$(ask "$(t "Choice [1-2]" "Выбор [1-2]")" "1")"
+
+  case "$ch" in
+    2)
+      local src_file
+      while true; do
+        src_file="$(ask_file "$(t "Path to existing session.json" "Путь к существующему session.json")" "$APP_DIR/config/yadal/session.json")"
+        if [[ -s "$src_file" ]]; then
+          break
+        fi
+        warn "$(t "File not found or empty: $src_file" "Файл не найден или пуст: $src_file")"
+        if ! ask_yn "$(t "Retry path?" "Повторить ввод пути?")" "y"; then
+          print_session_instructions
+          return 0
+        fi
+      done
+
+      if test_yadal_session_file "$src_file"; then
+        sync_yadal_session_file "$src_file"
+        ok "$(t "session.json synced to target directories" "session.json разложен по целевым папкам")"
+      else
+        print_session_instructions
+      fi
+      ;;
+    *)
+      local tmp_out
+      tmp_out="$(mktemp -d)"
+      chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
+      log "$(t "Interactive TIDAL PKCE Authorization" "Интерактивная PKCE-авторизация TIDAL")"
+      echo "$(t "Open the URL from yadal, log in to TIDAL, copy the redirect URL from the browser address bar, and paste it here." "Откройте ссылку от yadal, войдите в TIDAL, скопируйте адрес редиректа из адресной строки и вставьте сюда.")"
+      if [[ -r /dev/tty ]]; then
+        sudo -u "$SVC_USER" env \
+          HOME="$APP_DIR/config/yadal" \
+          XDG_CONFIG_HOME="$APP_DIR/config_single" \
+          XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
+          "$YADAL_BIN_SELECTED" download --output "$tmp_out" https://tidal.com/track/437468401 < /dev/tty || true
+      fi
+      rm -rf "$tmp_out"
+      if check_yadal_sessions; then
+        ok "$(t "TIDAL session.json created and synced" "TIDAL session.json создан и синхронизирован")"
+      else
+        warn "$(t "Check your account, active subscription, internet connection, and access to TIDAL." "проверьте учетную запись, активность подписки, соединение с интернетом и доступ к самому tidal.")"
+        print_session_instructions
+      fi
+      ;;
+  esac
+}
+
+run_yadal_pkce_auth() {
+  if [[ -z "$YADAL_BIN_SELECTED" || ! -x "$YADAL_BIN_SELECTED" ]]; then
+    warn "$(t "yadal binary not found; skipping PKCE login" "Бинарник yadal не найден; пропускаю PKCE-авторизацию")"
+    print_session_instructions
     return 0
   fi
 
-  log "$(t "Interactive TIDAL PKCE Authorization" "Интерактивная PKCE-авторизация TIDAL")"
-  echo "$(t "1. yadal will print a TIDAL authorization URL." "1. yadal выведет ссылку для авторизации в TIDAL.")"
-  echo "$(t "2. Open it in your browser, sign in, and copy the redirect URL from the address bar." "2. Откройте её в браузере, войдите в аккаунт и скопируйте адрес редиректа из адресной строки.")"
-  echo "$(t "3. Paste the redirect URL back into this terminal to generate session.json." "3. Вставьте этот адрес редиректа обратно в терминал — создастся session.json.")"
-  echo
+  if check_yadal_sessions; then
+    if ! ask_yn "$(t "Re-run interactive TIDAL PKCE login anyway?" "Всё равно повторить интерактивный PKCE-вход в TIDAL?")" "n"; then
+      return 0
+    fi
+  else
+    warn "$(t "No TIDAL session.json found in config/yadal, config_single/yadal, or config_album/yadal" "Файл session.json не найден в config/yadal, config_single/yadal и config_album/yadal")"
+    if ! ask_yn "$(t "Run interactive TIDAL PKCE login now (yadal download https://tidal.com/track/437468401)?" "Выполнить интерактивную PKCE-авторизацию TIDAL сейчас (yadal download https://tidal.com/track/437468401)?")" "y"; then
+      print_session_instructions
+      return 0
+    fi
+  fi
 
   local tmp_out
   tmp_out="$(mktemp -d)"
@@ -568,23 +757,11 @@ run_yadal_pkce_auth() {
 
   rm -rf "$tmp_out"
 
-  local found_session=""
-  for p in \
-    "$APP_DIR/config_single/yadal/session.json" \
-    "$APP_DIR/config/yadal/session.json" \
-    "$APP_DIR/config_album/yadal/session.json"
-  do
-    if [[ -f "$p" ]]; then
-      found_session="$p"
-      break
-    fi
-  done
-
-  if [[ -n "$found_session" ]]; then
-    sync_yadal_session_file "$found_session"
+  if check_yadal_sessions; then
     ok "$(t "TIDAL session.json created and synced" "TIDAL session.json создан и синхронизирован")"
   else
-    warn "$(t "session.json was not created yet; you can repeat PKCE login via --reconfigure" "session.json пока не создан; можно повторить через --reconfigure")"
+    warn "$(t "Check your account, active subscription, internet connection, and access to TIDAL." "проверьте учетную запись, активность подписки, соединение с интернетом и доступ к самому tidal.")"
+    print_session_instructions
   fi
 }
 
@@ -609,7 +786,7 @@ acquire_yadal_binary() {
   fi
 
   while true; do
-    REPO_URL="${REPO_URL%/}"
+    REPO_URL="$(normalize_dir_path "$REPO_URL")"
     echo
     echo "$(t 'How do you want to install yadal?' 'Как установить yadal?')"
     echo "  1) $(t "Download prebuilt binary from repository (${REPO_URL}, ${pkg_arch})" "Скачать готовый бинарник из репозитория (${REPO_URL}, ${pkg_arch})")"
@@ -645,12 +822,11 @@ acquire_yadal_binary() {
         warn "Failed to download yadal from ${archive_url} (or ${raw_url})"
         ;;
       2)
-        REPO_URL="$(ask "$(t 'Repository URL' 'URL репозитория')" "$REPO_URL")"
-        REPO_URL="${REPO_URL%/}"
+        REPO_URL="$(normalize_dir_path "$(ask "$(t 'Repository URL' 'URL репозитория')" "$REPO_URL")")"
         ;;
       3)
         local p
-        p="$(ask_path "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
+        p="$(ask_file "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
         if [[ -x "$p" ]]; then
           install -m 0755 "$p" /usr/local/bin/yadal
           YADAL_BIN_SELECTED="/usr/local/bin/yadal"
@@ -694,6 +870,9 @@ acquire_yadal_binary() {
         return 0
         ;;
       5)
+        if [[ ! -x "$YADAL_BIN_SELECTED" ]]; then
+          YADAL_BIN_SELECTED=""
+        fi
         return 0
         ;;
       *)
@@ -898,7 +1077,7 @@ write_htpasswd_user() {
 
 configure_nginx_flow() {
   local port="$1"
-  local footer_url="${SITE_URL_INPUT%/}/run/updatedailydiscovery/"
+  local footer_url="$(normalize_dir_path "$SITE_URL_INPUT")/run/updatedailydiscovery/"
   local snippet
   snippet="$(cat <<EOF
 # --- Daily Discovery BEGIN ---
@@ -942,7 +1121,7 @@ EOF
 
   local ng_file real_ng
   while true; do
-    ng_file="$(ask_path "$(t 'Nginx site config file' 'Файл конфигурации Nginx')" "/etc/nginx/sites-enabled/default")"
+    ng_file="$(ask_file "$(t 'Nginx site config file' 'Файл конфигурации Nginx')" "/etc/nginx/sites-enabled/default")"
     real_ng="$(readlink -f "$ng_file" 2>/dev/null || echo "$ng_file")"
     if [[ -f "$real_ng" ]]; then
       break
@@ -1063,6 +1242,7 @@ PY
 
 deploy_files_and_perms() {
   mkdir -p "$APP_DIR" "$LOGS_DIR" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
+  enable_install_log
   local f
   for f in i18n.py daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh; do
     if [[ -f "$SRC_DIR/$f" ]]; then
@@ -1075,6 +1255,8 @@ deploy_files_and_perms() {
   chown -R root:root "$APP_DIR"
   chmod 0755 "$APP_DIR"
   chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
+  chmod 0640 "$INSTALL_LOG_FILE" 2>/dev/null || true
+  check_yadal_sessions || true
   if [[ -f "$APP_DIR/.env" ]]; then
     chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
     chmod 0600 "$APP_DIR/.env"
@@ -1128,8 +1310,8 @@ collect_env() {
   local ua_url ua_email mb_ua
   ua_url="$(ask "$(t 'Site URL (recommended by MusicBrainz API User-Agent)' 'Адрес сайта (по рекомендациям MusicBrainz API User-Agent)')" "${SITE_URL:-https://example.com}")"
   ua_email="$(ask "$(t 'Contact email (recommended by MusicBrainz API User-Agent)' 'Контактный email (по рекомендациям MusicBrainz API User-Agent)')" "admin@example.com")"
-  SITE_URL_INPUT="${ua_url%/}"
-  mb_ua="DailyDiscoveryYadal/1.0 (${ua_url}; ${ua_email})"
+  SITE_URL_INPUT="$(normalize_dir_path "$ua_url")"
+  mb_ua="DailyDiscoveryYadal/1.0 (${SITE_URL_INPUT}; ${ua_email})"
 
   local nc_enabled="0" nc_occ="" nc_user="${NEXTCLOUD_USER:-}"
   local nc_disc="${NC_PATH_DISCOVERY:-}" nc_var="${NC_PATH_VARIOUS:-}"
@@ -1142,18 +1324,18 @@ collect_env() {
     nc_enabled="1"
     nc_occ="$(ask "occ command" "${NEXTCLOUD_OCC_CMD:-php /var/www/nextcloud/occ}")"
     nc_user="$(ask "Nextcloud user" "${NEXTCLOUD_USER:-admin}")"
-    nc_music="$(ask "Nextcloud path for music" "$nc_music")"
-    nc_disc="$(ask "Nextcloud path for DailyDiscovery" "$nc_disc")"
-    nc_var="$(ask "Nextcloud path for Various" "$nc_var")"
-    nc_var_alb="$(ask "Nextcloud path for Various Albums" "$nc_var_alb")"
+    nc_music="$(ask_dir "Nextcloud path for music" "$nc_music")"
+    nc_disc="$(ask_dir "Nextcloud path for DailyDiscovery" "$nc_disc")"
+    nc_var="$(ask_dir "Nextcloud path for Various" "$nc_var")"
+    nc_var_alb="$(ask_dir "Nextcloud path for Various Albums" "$nc_var_alb")"
   fi
 
   local music_root="${MUSIC_ROOT:-/srv/music}"
-  music_root="$(ask_path "$(t "Music library directory" "Директория с музыкальной библиотекой")" "$music_root")"
+  music_root="$(ask_dir "$(t "Music library directory" "Директория с музыкальной библиотекой")" "$music_root")"
   local discovery_dir various_dir various_albums_dir
-  discovery_dir="$(ask_path "$(t "DailyDiscovery directory" "Директория DailyDiscovery")" "${DISCOVERY_DIR:-$music_root/DailyDiscovery}")"
-  various_dir="$(ask_path "$(t "Various directory" "Директория Various")" "${VARIOUS_DIR:-$music_root/Various}")"
-  various_albums_dir="$(ask_path "$(t "Various Albums directory" "Директория Various Albums")" "${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}")"
+  discovery_dir="$(ask_dir "$(t "DailyDiscovery directory" "Директория DailyDiscovery")" "${DISCOVERY_DIR:-${music_root}/DailyDiscovery}")"
+  various_dir="$(ask_dir "$(t "Various directory" "Директория Various")" "${VARIOUS_DIR:-${music_root}/Various}")"
+  various_albums_dir="$(ask_dir "$(t "Various Albums directory" "Директория Various Albums")" "${VARIOUS_ALBUMS_DIR:-${music_root}/Various Albums}")"
 
   local audio_quality
   audio_quality="$(choose_yadal_quality "${YADAL_QUALITY:-hi-res}")"
@@ -1284,7 +1466,7 @@ EOF
 print_final_summary() {
   load_env_safe "$APP_DIR/.env"
   local base_url="${SITE_URL:-$SITE_URL_INPUT}"
-  base_url="${base_url%/}"
+  base_url="$(normalize_dir_path "$base_url")"
   WEB_UI_URL="${base_url}/run/updatedailydiscovery/"
 
   log "$(t 'Installation summary' 'Итоговая сводка установки')"
@@ -1299,8 +1481,11 @@ print_final_summary() {
   echo "   - sudo ${APP_DIR}/install.sh --dry-run"
   echo "   - sudo ${APP_DIR}/install.sh --update"
   echo "   - sudo ${APP_DIR}/install.sh --reconfigure"
+  echo "   - sudo ${APP_DIR}/install.sh --reniew-session"
   echo "   - sudo ${APP_DIR}/install.sh --lang en|ru"
   echo "   - sudo ${APP_DIR}/install.sh --remove"
+  echo "4. $(t 'Install log:' 'Лог установки:')"
+  echo "   - ${INSTALL_LOG_FILE}"
 }
 
 if [[ "$MODE" == "check" ]]; then
@@ -1318,6 +1503,18 @@ fi
 choose_language
 detect_distro
 maybe_wrap_in_screen
+
+if [[ "$MODE" == "renew_session" ]]; then
+  detect_previous_service_user
+  SVC_USER="${PREV_SVC_USER:-navidrome}"
+  SVC_GROUP="$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")"
+  load_env_safe "$APP_DIR/.env"
+  YADAL_BIN_SELECTED="${YADAL_BIN:-/usr/local/bin/yadal}"
+  enable_install_log
+  run_renew_session_menu
+  hold_screen_before_exit
+  exit 0
+fi
 
 if [[ "$MODE" == "lang" ]]; then
   case "$UI_LANG_ARG" in
@@ -1374,3 +1571,4 @@ elif [[ "$MODE" == "reconfigure" ]]; then
   print_final_summary
 fi
 ok "Done."
+hold_screen_before_exit
