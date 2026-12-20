@@ -81,7 +81,7 @@ AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
 app = FastAPI(title="Daily Discovery Control")
 router = APIRouter()
 security = HTTPBasic()
-task_state = {"running": False, "task": "idle"}
+task_state = {"running": False, "task": "idle", "started_at": None}
 state_lock = threading.Lock()
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
@@ -121,6 +121,25 @@ def read_log_tail(path: Path, n: int = 200) -> str:
 def _pid_alive(pid: int) -> bool:
     return pid > 0 and Path(f"/proc/{pid}").exists()
 
+def get_lock_info(lock_path: Path) -> dict:
+    if not lock_path.exists():
+        return {"held": False, "holder": "", "age_sec": 0}
+    try:
+        age_sec = max(0, int(time.time() - lock_path.stat().st_mtime))
+        content = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        pid = int(content.splitlines()[0].strip()) if content else 0
+        if not _pid_alive(pid):
+            return {"held": False, "holder": "", "age_sec": 0}
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
+        if "mb_prefetch.py" in cmdline:
+            holder = "mb_prefetch"
+        elif "daily_discovery.py" in cmdline:
+            holder = "daily_discovery"
+        else:
+            holder = f"pid {pid}"
+        return {"held": True, "holder": holder, "age_sec": age_sec}
+    except Exception:
+        return {"held": False, "holder": "", "age_sec": 0}
 
 def clear_stale_lock(lock_path: Path, max_age_sec: int = 3600) -> bool:
     if not lock_path.exists():
@@ -274,7 +293,9 @@ def start_bg_worker(task_name: str, fn) -> bool:
     with state_lock:
         if task_state["running"]:
             return False
-        task_state["running"], task_state["task"] = True, task_name
+        task_state["running"] = True
+        task_state["task"] = task_name
+        task_state["started_at"] = time.time()
 
     def wrapper() -> None:
         try:
@@ -283,7 +304,9 @@ def start_bg_worker(task_name: str, fn) -> bool:
             append_log(f"[ERROR] {task_name}: {exc}")
         finally:
             with state_lock:
-                task_state["running"], task_state["task"] = False, "idle"
+                task_state["running"] = False
+                task_state["task"] = "idle"
+                task_state["started_at"] = None
 
     threading.Thread(target=wrapper, daemon=True).start()
     return True
@@ -387,21 +410,25 @@ def get_config(_: str = Depends(check_auth)) -> JSONResponse:
 def get_logs(lines: int = 200, _: str = Depends(check_auth)) -> JSONResponse:
     n = max(1, min(lines, 1000))
     text = read_log_tail(LOG_FILE, n)
-    return JSONResponse({"running": task_state["running"], "task": task_state["task"], "logs": text})
+    lock_info = get_lock_info(DISCOVERY_LOCK)
+    return JSONResponse({
+        "running": task_state["running"],
+        "task": task_state["task"],
+        "started_at": task_state["started_at"],
+        "lock_held": lock_info["held"],
+        "lock_holder": lock_info["holder"],
+        "lock_age_sec": lock_info["age_sec"],
+        "logs": text,
+    })
 
 
 @router.post("/api/rebuild")
 def rebuild(init: int = 0, _: str = Depends(check_auth)) -> JSONResponse:
     is_init = init == 1
     clear_stale_lock(DISCOVERY_LOCK)
-    if DISCOVERY_LOCK.exists():
-        with try_flock(DISCOVERY_LOCK) as acquired:
-            if not acquired:
-                return JSONResponse({"ok": False, "message": tr("web_lock_busy")}, status_code=409)
     if not start_bg_worker("daily_discovery --init" if is_init else "daily_discovery", lambda: run_discovery_job(is_init)):
         return JSONResponse({"ok": False, "message": tr("web_task_busy", task=task_state["task"])}, status_code=409)
     return JSONResponse({"ok": True, "message": tr("web_started_bg")})
-
 
 @router.post("/api/nextcloud/scan")
 def nextcloud_scan(scope: str = "all", _: str = Depends(check_auth)) -> JSONResponse:

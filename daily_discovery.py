@@ -189,28 +189,54 @@ def _stale_lock_reason(lock_path: Path, stale_after_sec: int) -> str:
 
 
 @contextlib.contextmanager
-def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
+def managed_lock(lock_path: Path, stale_after_sec: int = 3600, wait_timeout_sec: int = 300, poll_interval: float = 2.0):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+", encoding="utf-8")
+    deadline = time.monotonic() + max(0, wait_timeout_sec)
+    waited_logged = False
+    fh = None
     acquired = False
+
     try:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except BlockingIOError:
-            reason = _stale_lock_reason(lock_path, stale_after_sec)
-            if reason:
-                with contextlib.suppress(OSError):
-                    lock_path.unlink()
-                fh.close()
-                fh = lock_path.open("a+", encoding="utf-8")
+        while True:
+            fh = lock_path.open("a+", encoding="utf-8")
+            try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                log_msg(tr("lock_released", path=str(lock_path), reason=reason))
-            else:
-                log_msg(tr("job_busy"))
-                yield False
-                return
+                # Проверяем, что файл не был удалён/пересоздан, пока мы брали lock
+                try:
+                    if os.fstat(fh.fileno()).st_ino == lock_path.stat().st_ino:
+                        acquired = True
+                        break
+                except OSError:
+                    pass
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                fh.close()
+                fh = None
+                continue
+            except BlockingIOError:
+                reason = _stale_lock_reason(lock_path, stale_after_sec)
+                if reason:
+                    with contextlib.suppress(OSError):
+                        lock_path.unlink()
+                    fh.close()
+                    fh = None
+                    log_msg(tr("lock_released", path=str(lock_path), reason=reason))
+                    continue
+
+                fh.close()
+                fh = None
+
+                remaining = int(deadline - time.monotonic())
+                if remaining <= 0:
+                    log_msg(tr("job_busy"))
+                    yield False
+                    return
+
+                if not waited_logged:
+                    log_msg(f"Lock busy; waiting up to {wait_timeout_sec}s for release...")
+                    waited_logged = True
+                time.sleep(min(poll_interval, max(0.5, deadline - time.monotonic())))
+
         fh.seek(0)
         fh.truncate()
         fh.write(f"{os.getpid()}\n")
@@ -221,11 +247,12 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
         log_msg(tr("lock_released", path=str(lock_path), reason=reason))
         raise
     finally:
-        if acquired:
+        if acquired and fh is not None:
             with contextlib.suppress(OSError):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            fh.close()
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
         if acquired:
             with contextlib.suppress(OSError):
                 lock_path.unlink()
