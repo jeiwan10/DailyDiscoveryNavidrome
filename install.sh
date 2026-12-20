@@ -1582,10 +1582,16 @@ install_units_and_cron() {
   local music_root="${MUSIC_ROOT:-/srv/music}"
   local web_port="${WEB_PORT:-8765}"
   local sleep_max="${CRON_SLEEP_MAX_SEC:-129600}"
+  local log_file="${LOG_FILE:-${LOGS_DIR}/daily_discovery.log}"
+  local state_lock="${STATE_LOCK:-/tmp/daily_discovery.lock}"
   local py_bin="${APP_DIR}/venv/bin/python"
   if [[ ! -x "$py_bin" ]]; then
     py_bin="/usr/bin/python3"
   fi
+
+  mkdir -p "$LOGS_DIR" "$STATE_DIR"
+  chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$STATE_DIR"
+  chmod 0750 "$STATE_DIR"
 
   cat > /etc/systemd/system/discovery-web.service <<EOF
 [Unit]
@@ -1598,6 +1604,9 @@ User=${SVC_USER}
 Group=${SVC_GROUP}
 WorkingDirectory=${APP_DIR}
 EnvironmentFile=-${APP_DIR}/.env
+Environment="LOGS_DIR=${LOGS_DIR}"
+Environment="LOG_FILE=${log_file}"
+Environment="STATE_LOCK=${state_lock}"
 ExecStart=${APP_DIR}/venv/bin/uvicorn web_panel:app --host 127.0.0.1 --port ${web_port}
 Restart=always
 RestartSec=5
@@ -1619,7 +1628,10 @@ User=${SVC_USER}
 Group=${SVC_GROUP}
 WorkingDirectory=${APP_DIR}
 EnvironmentFile=-${APP_DIR}/.env
-ExecStart=/usr/bin/flock -n /tmp/daily_discovery.lock ${py_bin} -u ${APP_DIR}/mb_prefetch.py
+Environment="LOGS_DIR=${LOGS_DIR}"
+Environment="LOG_FILE=${log_file}"
+Environment="STATE_LOCK=${state_lock}"
+ExecStart=/usr/bin/flock -n ${state_lock} ${py_bin} -u ${APP_DIR}/mb_prefetch.py
 EOF
 
   cat > /etc/systemd/system/discovery-mb-prefetch.timer <<EOF
@@ -1638,11 +1650,11 @@ EOF
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
   systemctl restart discovery-web.service
 
-  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${sleep_max})) && cd ${APP_DIR} && /usr/bin/flock -n /tmp/daily_discovery.lock ${py_bin} ${APP_DIR}/daily_discovery.py >> ${LOGS_DIR}/cron.log 2>&1"
+  local cron_line="0 4 * * 2 sleep \$((RANDOM * 4 % ${sleep_max})) && cd ${APP_DIR} && /usr/bin/flock -n ${state_lock} ${py_bin} ${APP_DIR}/daily_discovery.py >> ${log_file} 2>&1"
   local tmp_cron old_cron
   tmp_cron="$(mktemp)"
   if old_cron="$(crontab -u "$SVC_USER" -l 2>/dev/null)"; then
-    printf "%s\n" "$old_cron" | grep -vE '^\S+ \S+ \S+ \S+ \S+ .*daily_discovery\.py' > "$tmp_cron" || true
+    printf "%s\n" "$old_cron" | grep -vE 'daily_discovery\.py|cron\.log' > "$tmp_cron" || true
   fi
   echo "$cron_line" >> "$tmp_cron"
   crontab -u "$SVC_USER" "$tmp_cron"
@@ -1651,7 +1663,7 @@ EOF
   if [[ "$USER_CHANGED" -eq 1 && -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]]; then
     if old_cron="$(crontab -u "$PREV_SVC_USER" -l 2>/dev/null)"; then
       tmp_cron="$(mktemp)"
-      printf "%s\n" "$old_cron" | grep -vE '^\S+ \S+ \S+ \S+ \S+ .*daily_discovery\.py' > "$tmp_cron" || true
+      printf "%s\n" "$old_cron" | grep -vE 'daily_discovery\.py|cron\.log' > "$tmp_cron" || true
       if [[ -s "$tmp_cron" ]]; then
         crontab -u "$PREV_SVC_USER" "$tmp_cron"
       else

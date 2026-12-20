@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import random
+import socket
+import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -13,75 +18,23 @@ from i18n import tr
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 
-def _split_env_value_and_comment(raw: str) -> str:
-    in_single = False
-    in_double = False
-    escaped = False
-    out: list[str] = []
-    for ch in raw:
-        if escaped:
-            out.append(ch)
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            out.append(ch)
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            out.append(ch)
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            out.append(ch)
-            continue
-        if ch == "#" and not in_single and not in_double and (not out or out[-1].isspace()):
-            break
-        out.append(ch)
-    return "".join(out).strip()
-
-
-def _unquote_env_value(raw: str) -> str:
-    val = _split_env_value_and_comment(raw)
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-        quote = val[0]
-        inner = val[1:-1]
-        if quote == '"':
-            buf: list[str] = []
-            i = 0
-            mapping = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
-            while i < len(inner):
-                ch = inner[i]
-                if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in mapping:
-                    buf.append(mapping[inner[i + 1]])
-                    i += 2
-                    continue
-                buf.append(ch)
-                i += 1
-            return "".join(buf)
-        return inner
-    return val
-
-
-def load_env_file(env_path: Path = SCRIPT_DIR / ".env", *, override: bool = True) -> None:
+def load_env_file(env_path: Path = SCRIPT_DIR / ".env") -> None:
     if not env_path.exists():
         return
-    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
+    for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, val_raw = line.split("=", 1)
-        key = key.strip()
-        if not key:
-            continue
-        val = _unquote_env_value(val_raw)
-        if override or key not in os.environ:
-            os.environ[key] = val
+        k, v = line.split("=", 1)
+        os.environ[k.strip()] = v.strip().strip('"').strip("'")
 
 
 load_env_file()
 
 STATE_DIR = Path(os.getenv("STATE_DIR", str(SCRIPT_DIR / "state")))
+LOGS_DIR = Path(os.getenv("LOGS_DIR", str(SCRIPT_DIR / "logs")))
+LOG_FILE = Path(os.getenv("LOG_FILE", str(LOGS_DIR / "daily_discovery.log")))
+LOCK_FILE = Path(os.getenv("STATE_LOCK", "/tmp/daily_discovery.lock"))
 
 CONFIG = {
     "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", "").strip(),
@@ -96,6 +49,65 @@ CONFIG = {
 }
 
 
+def log_msg(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+            except OSError:
+                age = 0
+            if age > stale_after_sec:
+                with contextlib.suppress(OSError):
+                    lock_path.unlink()
+                fh.close()
+                fh = lock_path.open("a+", encoding="utf-8")
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                log_msg(tr("lock_released", path=str(lock_path), reason=f"stale>{stale_after_sec}s"))
+            else:
+                log_msg(tr("pf_locked"))
+                yield False
+                return
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        yield True
+    except Exception as exc:
+        log_msg(tr("lock_released", path=str(lock_path), reason=f"error:{exc}"))
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+        raise
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            fh.close()
+        if acquired:
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+
+
 def atomic_write_json(target: Path, payload: object) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
@@ -104,10 +116,8 @@ def atomic_write_json(target: Path, payload: object) -> None:
         os.replace(tmp_path, target)
     finally:
         if tmp_path.exists():
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink()
-            except OSError:
-                pass
 
 
 def load_cache(path: Path) -> dict[str, dict]:
@@ -150,12 +160,24 @@ def fetch_listenbrainz_mbids(username: str, token: str, limit: int, ua: str) -> 
         ctype = (resp.headers.get("Content-Type") or "").lower()
         raw = resp.read().decode("utf-8", errors="replace").strip()
     if status == 204 or not raw:
-        print(tr("pf_lb_empty", status=status, user=username), flush=True)
+        log_msg(tr("pf_lb_empty", status=status, user=username))
         return []
     if "json" not in ctype or raw.lstrip().startswith("<"):
-        print(tr("pf_lb_non_json", ctype=ctype or "unknown"), flush=True)
+        log_msg(tr("pf_lb_non_json", ctype=ctype or "unknown"))
         return []
     return [str(i["recording_mbid"]).strip() for i in json.loads(raw).get("payload", {}).get("mbids", []) if i.get("recording_mbid")]
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout, ssl.SSLError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout, ssl.SSLError)):
+            return True
+        if "timed out" in str(reason).lower() or "handshake" in str(reason).lower():
+            return True
+    return "timed out" in str(exc).lower()
 
 
 def resolve_recording(mbid: str, ua: str) -> dict | None:
@@ -181,10 +203,17 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
                 time.sleep(max(1.0, wait_sec) + random.uniform(0.2, 0.8))
                 continue
             return None
-        except Exception:
+        except Exception as exc:
+            if _is_timeout_error(exc):
+                log_msg(tr("pf_conn_timeout", mbid=mbid, err=exc))
+                if attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                return None
             if attempt < 2:
                 time.sleep(2.0 * (attempt + 1))
                 continue
+            log_msg(tr("mb_skip_exc", mbid=mbid, err=exc))
             return None
     else:
         return None
@@ -199,63 +228,81 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    cache_path, queue_path = CONFIG["mb_cache_file"], CONFIG["retry_queue_file"]
-    cache, queue, now = load_cache(cache_path), load_queue(queue_path), time.time()
-    if not args.force and now < queue["retry_after"] and queue["mbids"]:
-        print(tr("pf_paused", mins=int((queue["retry_after"] - now) / 60), count=len(queue["mbids"])), flush=True)
-        return
-    candidates, seen = [], set()
-    for m in queue["mbids"]:
-        if m not in seen:
-            seen.add(m); candidates.append(m)
-    try:
-        for m in fetch_listenbrainz_mbids(CONFIG["listenbrainz_user"], CONFIG["listenbrainz_token"], CONFIG["listenbrainz_limit"], CONFIG["user_agent"]):
+    with managed_lock(LOCK_FILE) as ok_lock:
+        if not ok_lock:
+            return
+        cache_path, queue_path = CONFIG["mb_cache_file"], CONFIG["retry_queue_file"]
+        cache, queue, now = load_cache(cache_path), load_queue(queue_path), time.time()
+        if not args.force and now < queue["retry_after"] and queue["mbids"]:
+            until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(queue["retry_after"]))
+            log_msg(tr("pf_paused", mins=int((queue["retry_after"] - now) / 60), count=len(queue["mbids"]), until=until))
+            return
+        candidates, seen = [], set()
+        for m in queue["mbids"]:
             if m not in seen:
-                seen.add(m); candidates.append(m)
-    except Exception as exc:
-        print(tr("pf_lb_err", err=exc), flush=True)
-    pending = [m for m in candidates if m not in cache]
-    if not pending:
-        print(tr("pf_actual", count=len(cache)), flush=True)
-        atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": []})
-        return
-    batch, rest = pending[:CONFIG["batch_size"]], pending[CONFIG["batch_size"]:]
-    added, cache_dirty, retry_gap, idx = 0, False, max(CONFIG["sleep_sec"], 1.6), 0
-    print(tr("pf_start", cached=len(cache), batch=len(batch), total=len(pending)), flush=True)
-    while idx < len(batch):
-        mbid, tries, entry, hit_backoff = batch[idx], 0, None, False
-        while True:
-            try:
-                entry = resolve_recording(mbid, CONFIG["user_agent"])
+                seen.add(m)
+                candidates.append(m)
+        try:
+            for m in fetch_listenbrainz_mbids(CONFIG["listenbrainz_user"], CONFIG["listenbrainz_token"], CONFIG["listenbrainz_limit"], CONFIG["user_agent"]):
+                if m not in seen:
+                    seen.add(m)
+                    candidates.append(m)
+        except Exception as exc:
+            if _is_timeout_error(exc):
+                log_msg(tr("pf_conn_timeout", mbid="listenbrainz", err=exc))
+            else:
+                log_msg(tr("pf_lb_err", err=exc))
+        pending = [m for m in candidates if m not in cache]
+        if not pending:
+            log_msg(tr("pf_actual", count=len(cache)))
+            atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": []})
+            return
+        batch, rest = pending[:CONFIG["batch_size"]], pending[CONFIG["batch_size"]:]
+        added, cache_dirty, retry_gap, idx = 0, False, max(CONFIG["sleep_sec"], 1.6), 0
+        log_msg(tr("pf_start", cached=len(cache), batch=len(batch), total=len(pending)))
+        while idx < len(batch):
+            mbid, tries, entry, hit_backoff = batch[idx], 0, None, False
+            while True:
+                try:
+                    entry = resolve_recording(mbid, CONFIG["user_agent"])
+                    break
+                except RuntimeError as exc:
+                    if not str(exc).startswith("GLOBAL_503:"):
+                        raise
+                    tries += 1
+                    if tries < 3:
+                        log_msg(tr("pf_503_retry", mbid=mbid, n=tries, gap=retry_gap))
+                        time.sleep(retry_gap)
+                        continue
+                    streak = 1 if added > 0 else int(queue.get("retry_streak", 0)) + 1
+                    delay_min = min(60, CONFIG["retry_delay_minutes"] * (2 ** (streak - 1)))
+                    remaining = batch[idx:] + rest
+                    atomic_write_json(queue_path, {"retry_after": time.time() + delay_min * 60, "retry_streak": streak, "mbids": remaining})
+                    log_msg(tr("pf_503_defer", streak=streak, count=len(remaining), mins=delay_min))
+                    hit_backoff = True
+                    break
+            if hit_backoff:
                 break
-            except RuntimeError as exc:
-                if not str(exc).startswith("GLOBAL_503:"):
-                    raise
-                tries += 1
-                if tries < 3:
-                    print(tr("pf_503_retry", mbid=mbid, n=tries, gap=retry_gap), flush=True)
-                    time.sleep(retry_gap)
-                    continue
-                streak = 1 if added > 0 else int(queue.get("retry_streak", 0)) + 1
-                delay_min = min(60, CONFIG["retry_delay_minutes"] * (2 ** (streak - 1)))
-                remaining = batch[idx:] + rest
-                atomic_write_json(queue_path, {"retry_after": time.time() + delay_min * 60, "retry_streak": streak, "mbids": remaining})
-                print(tr("pf_503_defer", streak=streak, count=len(remaining), mins=delay_min), flush=True)
-                hit_backoff = True
-                break
-        if hit_backoff:
-            break
-        if entry:
-            cache[mbid] = entry; cache_dirty = True; added += 1
-        idx += 1
-        if CONFIG["sleep_sec"] > 0:
-            time.sleep(CONFIG["sleep_sec"])
-    else:
-        atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": rest})
-    if cache_dirty:
-        atomic_write_json(cache_path, cache)
-    print(tr("pf_done", added=added, total=len(cache)), flush=True)
+            if entry:
+                cache[mbid] = entry
+                cache_dirty = True
+                added += 1
+            idx += 1
+            if CONFIG["sleep_sec"] > 0:
+                time.sleep(CONFIG["sleep_sec"])
+        else:
+            atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": rest})
+        if cache_dirty:
+            atomic_write_json(cache_path, cache)
+        log_msg(tr("pf_done", added=added, total=len(cache)))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        log_msg(tr("lock_released", path=str(LOCK_FILE), reason="interrupted"))
+        sys.exit(130)
+    except Exception as exc:
+        log_msg(tr("lock_released", path=str(LOCK_FILE), reason=f"fatal:{exc}"))
+        raise

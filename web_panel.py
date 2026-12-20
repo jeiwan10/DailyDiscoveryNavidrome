@@ -8,8 +8,10 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from collections import deque
@@ -31,7 +33,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 def load_env(env_path: Path = SCRIPT_DIR / ".env") -> None:
     if not env_path.exists():
         return
-    for line in env_path.read_text(encoding="utf-8").splitlines():
+    for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -64,8 +66,10 @@ NEXTCLOUD_ENABLED = os.getenv("NEXTCLOUD_ENABLED", "1") == "1"
 NEXTCLOUD_OCC_CMD = os.getenv("NEXTCLOUD_OCC_CMD", "").strip() if NEXTCLOUD_ENABLED else ""
 NEXTCLOUD_USER = os.getenv("NEXTCLOUD_USER", "your_user")
 
-LOG_FILE = Path(os.getenv("LOG_FILE", str(SCRIPT_DIR / "cron.log")))
-DISCOVERY_LOCK = Path(os.getenv("STATE_LOCK", "/tmp/daily_discovery.lock"))
+LOGS_DIR = Path(os.getenv("LOGS_DIR", str(SCRIPT_DIR / "logs")))
+LOG_FILE = Path(os.getenv("LOG_FILE", str(LOGS_DIR / "daily_discovery.log")))
+LOCK_FILE = Path(os.getenv("STATE_LOCK", "/tmp/daily_discovery.lock"))
+DISCOVERY_LOCK = LOCK_FILE
 YADAL_LOCK = Path("/tmp/daily_discovery_yadal.lock")
 SCAN_LOCK = Path("/tmp/nextcloud_scan.lock")
 
@@ -96,20 +100,62 @@ def check_auth(credentials: HTTPBasicCredentials = Depends(security)) -> str:
 
 
 def append_log(msg: str) -> None:
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(msg.rstrip() + "\n")
+    ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    line = f"[{ts}] {msg.rstrip()}"
+    with contextlib.suppress(OSError):
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
 
 def read_log_tail(path: Path, n: int = 200) -> str:
-    if not path.exists():
-        return ""
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        return "\n".join(line.rstrip("\r\n") for line in deque(f, maxlen=n))
+    candidates = [path, LOGS_DIR / "cron.log"]
+    for candidate in candidates:
+        if candidate.exists() and candidate.stat().st_size > 0:
+            with candidate.open("r", encoding="utf-8", errors="replace") as f:
+                return "\n".join(line.rstrip("\r\n") for line in deque(f, maxlen=n))
+    return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    return pid > 0 and Path(f"/proc/{pid}").exists()
+
+
+def clear_stale_lock(lock_path: Path, max_age_sec: int = 3600) -> bool:
+    if not lock_path.exists():
+        return False
+
+    stale_reason = ""
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+        if age > max_age_sec:
+            stale_reason = f"age={int(age)}s>{max_age_sec}s"
+    except OSError:
+        stale_reason = "stat_error"
+
+    if not stale_reason:
+        try:
+            content = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+            first_line = content.splitlines()[0].strip() if content else ""
+            if first_line:
+                pid = int(first_line)
+                if not _pid_alive(pid):
+                    stale_reason = f"dead_pid={pid}"
+        except Exception:
+            stale_reason = "invalid_pid"
+
+    if not stale_reason:
+        return False
+
+    with contextlib.suppress(OSError):
+        lock_path.unlink()
+    append_log(tr("lock_released", path=str(lock_path), reason=stale_reason))
+    return True
 
 
 @contextlib.contextmanager
-def try_flock(lock_path: Path) -> Iterator[bool]:
+def try_flock(lock_path: Path, max_age_sec: int = 3600) -> Iterator[bool]:
+    clear_stale_lock(lock_path, max_age_sec=max_age_sec)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     old_umask = os.umask(0)
     try:
@@ -123,12 +169,20 @@ def try_flock(lock_path: Path) -> Iterator[bool]:
             acquired = True
         except BlockingIOError:
             acquired = False
+        if acquired:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
         yield acquired
     finally:
         if acquired:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+        if acquired:
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
 
 
 def normalize_tidal_input(raw: str) -> str | None:
@@ -167,7 +221,8 @@ def pick_tidal_session_file() -> Path | None:
             except Exception:
                 idx = 0
         chosen = existing[idx % len(existing)]
-        SESSION_INDEX_FILE.write_text(json.dumps({"index": (idx + 1) % len(existing)}), encoding="utf-8")
+        with contextlib.suppress(OSError):
+            SESSION_INDEX_FILE.write_text(json.dumps({"index": (idx + 1) % len(existing)}), encoding="utf-8")
         return chosen
     return FALLBACK_SESSION_FILE if FALLBACK_SESSION_FILE.exists() else None
 
@@ -234,11 +289,17 @@ def start_bg_worker(task_name: str, fn) -> bool:
 
 def run_discovery_job(is_init: bool) -> None:
     label = "daily_discovery --init" if is_init else "daily_discovery"
-    cmd = ["/usr/bin/python3", str(DISCOVERY_SCRIPT)] + (["--init"] if is_init else [])
+    venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
+    py_bin = str(venv_py) if venv_py.exists() else sys.executable or "/usr/bin/python3"
+    cmd = [py_bin, str(DISCOVERY_SCRIPT)] + (["--init"] if is_init else [])
     env = build_yadal_env(target="single")
     append_log(tr("web_dd_start", label=label, cfg=env["XDG_CONFIG_HOME"]))
-    with LOG_FILE.open("a", encoding="utf-8") as logf:
-        subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=env, stdout=logf, stderr=subprocess.STDOUT)
+    with try_flock(DISCOVERY_LOCK) as acquired:
+        if not acquired:
+            append_log(tr("web_lock_busy"))
+            return
+        with LOG_FILE.open("a", encoding="utf-8") as logf:
+            subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=env, stdout=logf, stderr=subprocess.STDOUT)
     append_log(tr("web_dd_done", label=label))
 
 
@@ -332,9 +393,11 @@ def get_logs(lines: int = 200, _: str = Depends(check_auth)) -> JSONResponse:
 @router.post("/api/rebuild")
 def rebuild(init: int = 0, _: str = Depends(check_auth)) -> JSONResponse:
     is_init = init == 1
-    with try_flock(DISCOVERY_LOCK) as acquired:
-        if not acquired:
-            return JSONResponse({"ok": False, "message": tr("web_lock_busy")}, status_code=409)
+    clear_stale_lock(DISCOVERY_LOCK)
+    if DISCOVERY_LOCK.exists():
+        with try_flock(DISCOVERY_LOCK) as acquired:
+            if not acquired:
+                return JSONResponse({"ok": False, "message": tr("web_lock_busy")}, status_code=409)
     if not start_bg_worker("daily_discovery --init" if is_init else "daily_discovery", lambda: run_discovery_job(is_init)):
         return JSONResponse({"ok": False, "message": tr("web_task_busy", task=task_state["task"])}, status_code=409)
     return JSONResponse({"ok": True, "message": tr("web_started_bg")})
@@ -346,6 +409,7 @@ def nextcloud_scan(scope: str = "all", _: str = Depends(check_auth)) -> JSONResp
         raise HTTPException(status_code=400, detail="Nextcloud integration is disabled.")
     if scope not in ("all", "music", "various", "various_albums", "discovery"):
         raise HTTPException(status_code=400, detail="Unknown scope")
+    clear_stale_lock(SCAN_LOCK)
     if not start_bg_worker(f"occ files:scan ({scope})", lambda: run_scan_job(scope)):
         return JSONResponse({"ok": False, "message": tr("web_task_busy", task=task_state["task"])}, status_code=409)
     return JSONResponse({"ok": True, "message": tr("web_scan_bg", scope=scope)})
@@ -358,6 +422,7 @@ def tidal_download(url: str = Form(...), target: str = Form("various"), _: str =
         raise HTTPException(status_code=400, detail="Provide a https://tidal.com/... URL or numeric ID")
     if target not in ("music", "various", "various_albums", "zip"):
         raise HTTPException(status_code=400, detail="Unknown destination.")
+    clear_stale_lock(YADAL_LOCK)
     job_id = uuid.uuid4().hex[:8]
     with jobs_lock:
         jobs[job_id] = {"status": "running"}
