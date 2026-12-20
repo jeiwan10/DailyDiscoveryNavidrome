@@ -1,354 +1,408 @@
 #!/usr/bin/env python3
-from __future__ import annotations
-
-import asyncio
+import contextlib
 import fcntl
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import tempfile
-import time
+import threading
 import uuid
 import zipfile
+from collections import deque
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Iterator
+from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from starlette.background import BackgroundTask
 
-from i18n import SUPPORTED_LANGS, normalize_lang, tr
+from i18n import UI_LANG, tr
 
-APP_DIR = Path(__file__).resolve().parent
-LOGS_DIR = APP_DIR / "logs"
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
-LOCK_FILE = Path("/tmp/daily_discovery.lock")
-ZIP_WORK_ROOT = Path(tempfile.gettempdir()) / "dd_zip_jobs"
-ZIP_WORK_ROOT.mkdir(parents=True, exist_ok=True)
-
-def _split_env_value_and_comment(raw: str) -> str:
-    in_single = False
-    in_double = False
-    escaped = False
-    out: list[str] = []
-
-    for ch in raw:
-        if escaped:
-            out.append(ch)
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            out.append(ch)
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            out.append(ch)
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            out.append(ch)
-            continue
-        if ch == "#" and not in_single and not in_double:
-            # Комментарий вне кавычек (если перед ним пробел/таб или начало строки)
-            if not out or out[-1].isspace():
-                break
-        out.append(ch)
-
-    return "".join(out).strip()
+SCRIPT_DIR = Path(__file__).resolve().parent
 
 
-def _unquote_env_value(raw: str) -> str:
-    val = _split_env_value_and_comment(raw)
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-        quote = val[0]
-        inner = val[1:-1]
-        if quote == '"':
-            buf: list[str] = []
-            i = 0
-            while i < len(inner):
-                ch = inner[i]
-                if ch == "\\" and i + 1 < len(inner):
-                    nxt = inner[i + 1]
-                    mapping = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
-                    if nxt in mapping:
-                        buf.append(mapping[nxt])
-                        i += 2
-                        continue
-                buf.append(ch)
-                i += 1
-            return "".join(buf)
-        return inner
-    return val
-
-
-def load_env_file(path: Path, *, override: bool = True) -> None:
-    if not path.exists():
+def load_env(env_path: Path = SCRIPT_DIR / ".env") -> None:
+    if not env_path.exists():
         return
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, val_raw = line.split("=", 1)
-        key = key.strip()
-        if not key:
-            continue
-        val = _unquote_env_value(val_raw)
-        if override or key not in os.environ:
-            os.environ[key] = val
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
-load_env_file(APP_DIR / ".env")
 
-WEB_USER = os.environ.get("WEB_USER", "").strip()
-WEB_PASS = os.environ.get("WEB_PASS", "").strip()
-if not WEB_USER or not WEB_PASS or WEB_PASS.lower() in {"changeme", "password", "admin"}:
-    raise RuntimeError("Missing or insecure WEB_USER / WEB_PASS in .env; refusing to start")
+load_env()
 
-DEFAULT_LANG = normalize_lang(os.environ.get("UI_LANG", "en"))
-NEXTCLOUD_ENABLED = os.environ.get("NEXTCLOUD_ENABLED", "0") == "1"
-YADAL_BIN = os.environ.get("YADAL_BIN", "/usr/local/bin/yadal")
-TIDAL_COUNTRY = os.environ.get("TIDAL_COUNTRY", "US")
+WEB_USER = os.getenv("WEB_USER", "admin")
+WEB_PASS = os.getenv("WEB_PASS", "changeme")
+YADAL_BIN = os.getenv("YADAL_BIN", "/usr/local/bin/yadal")
+DISCOVERY_SCRIPT = SCRIPT_DIR / "daily_discovery.py"
+INDEX_HTML_PATH = SCRIPT_DIR / "index.html"
 
+MUSIC_ROOT = Path(os.getenv("MUSIC_ROOT", "/path/to/music"))
+VARIOUS_DIR = Path(os.getenv("VARIOUS_DIR", str(MUSIC_ROOT / "Various")))
+VARIOUS_ALBUMS_DIR = Path(os.getenv("VARIOUS_ALBUMS_DIR", str(MUSIC_ROOT / "Various Albums")))
+DAILY_DISCOVERY_DIR = Path(os.getenv("DISCOVERY_DIR", str(MUSIC_ROOT / "DailyDiscovery")))
+
+YADAL_CONFIG_DIR = Path(os.getenv("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal")))
+YADAL_SINGLE_CONFIG_HOME = Path(os.getenv("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single")))
+YADAL_ALBUM_CONFIG_HOME = Path(os.getenv("YADAL_ALBUM_CONFIG_HOME", str(SCRIPT_DIR / "config_album")))
+
+TIDAL_SESSION_FILES = [p.strip() for p in os.getenv("TIDAL_SESSION_FILES", "").split(",") if p.strip()]
+FALLBACK_SESSION_FILE = YADAL_CONFIG_DIR / "session.json"
+SESSION_INDEX_FILE = SCRIPT_DIR / "web_session_index.json"
+
+NEXTCLOUD_ENABLED = os.getenv("NEXTCLOUD_ENABLED", "1") == "1"
+NEXTCLOUD_OCC_CMD = os.getenv("NEXTCLOUD_OCC_CMD", "").strip() if NEXTCLOUD_ENABLED else ""
+NEXTCLOUD_USER = os.getenv("NEXTCLOUD_USER", "your_user")
+
+LOG_FILE = Path(os.getenv("LOG_FILE", str(SCRIPT_DIR / "cron.log")))
+DISCOVERY_LOCK = Path(os.getenv("STATE_LOCK", "/tmp/daily_discovery.lock"))
+YADAL_LOCK = Path("/tmp/daily_discovery_yadal.lock")
+SCAN_LOCK = Path("/tmp/nextcloud_scan.lock")
+
+ZIP_ROOT = Path(tempfile.gettempdir()) / "yadal_jobs"
+ZIP_ROOT.mkdir(parents=True, exist_ok=True)
+AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
+
+app = FastAPI(title="Daily Discovery Control")
+router = APIRouter()
 security = HTTPBasic()
-app = FastAPI(title="Daily Discovery Web Portal")
+task_state = {"running": False, "task": "idle"}
+state_lock = threading.Lock()
+jobs: dict[str, dict] = {}
+jobs_lock = threading.Lock()
 
-JOBS: dict[str, dict[str, Any]] = {}
-ACTIVE_PROC_TASK: str = "idle"
-ACTIVE_PROC_RUNNING: bool = False
 
-
-def verify_auth(credentials: HTTPBasicCredentials = Depends(security)) -> str:
-    ok_user = secrets.compare_digest(credentials.username, WEB_USER)
-    ok_pass = secrets.compare_digest(credentials.password, WEB_PASS)
-    if not (ok_user and ok_pass):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, headers={"WWW-Authenticate": "Basic"})
+def check_auth(credentials: HTTPBasicCredentials = Depends(security)) -> str:
+    if not (
+        secrets.compare_digest(credentials.username.encode("utf-8"), WEB_USER.encode("utf-8"))
+        and secrets.compare_digest(credentials.password.encode("utf-8"), WEB_PASS.encode("utf-8"))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Basic"},
+        )
     return credentials.username
 
 
-def require_same_origin(request: Request) -> None:
-    origin = request.headers.get("origin")
-    host = request.headers.get("host")
-    if origin and host and host not in origin:
-        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+def append_log(msg: str) -> None:
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(msg.rstrip() + "\n")
 
 
-def tail_log_lines(path: Path, max_lines: int = 100) -> list[str]:
+def read_log_tail(path: Path, n: int = 200) -> str:
     if not path.exists():
-        return []
-    chunk_size = 8192
-    data = bytearray()
-    with path.open("rb") as fh:
-        fh.seek(0, os.SEEK_END)
-        pos = fh.tell()
-        while pos > 0 and data.count(b"\n") <= max_lines:
-            read_size = min(chunk_size, pos)
-            pos -= read_size
-            fh.seek(pos)
-            data[:0] = fh.read(read_size)
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    return lines[-max_lines:]
+        return ""
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        return "\n".join(line.rstrip("\r\n") for line in deque(f, maxlen=n))
 
 
-def active_log_path() -> Path:
-    preferred = LOGS_DIR / "daily_discovery.log"
-    if preferred.exists():
-        return preferred
-    fallback = APP_DIR / "cron.log"
-    return fallback
-
-
-def is_locked() -> bool:
-    if not LOCK_FILE.exists():
-        return False
+@contextlib.contextmanager
+def try_flock(lock_path: Path) -> Iterator[bool]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    old_umask = os.umask(0)
     try:
-        with LOCK_FILE.open("a+") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            return False
-    except BlockingIOError:
-        return True
-
-
-def sanitize_tidal_input(raw: str) -> str:
-    s = raw.strip()
-    if re.fullmatch(r"\d+", s):
-        return f"https://tidal.com/track/{s}"
-    if re.match(r"^https?://(listen\.)?tidal\.com/(album|track|playlist|video)/[A-Za-z0-9-]+", s):
-        return s.split("?", 1)[0]
-    raise ValueError("Invalid TIDAL URL or numeric ID")
-
-
-def build_zip_from_dir(work_dir: Path, job_id: str) -> tuple[Path, str]:
-    entries = [p for p in work_dir.iterdir() if not p.is_symlink()]
-    top_dirs = [p for p in entries if p.is_dir()]
-    if len(top_dirs) == 1 and len(entries) == 1:
-        archive_name = f"{top_dirs[0].name}.zip"
-    else:
-        archive_name = f"tidal_{time.strftime('%Y%m%d_%H%M%S')}.zip"
-    zip_path = ZIP_WORK_ROOT / f"{job_id}.zip"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for root_s, dirs, files in os.walk(work_dir, followlinks=False):
-            root_p = Path(root_s)
-            dirs[:] = [d for d in dirs if not (root_p / d).is_symlink()]
-            for fname in files:
-                fp = root_p / fname
-                if fp.is_symlink():
-                    continue
-                arcname = fp.relative_to(work_dir)
-                zf.write(fp, arcname=str(arcname))
-    return zip_path, archive_name
-
-
-async def run_background_job(job_id: str, task_name: str, cmd: list[str], env_extra: dict[str, str], target: str, work_dir: Path | None) -> None:
-    global ACTIVE_PROC_RUNNING, ACTIVE_PROC_TASK
-    ACTIVE_PROC_RUNNING = True
-    ACTIVE_PROC_TASK = task_name
-    JOBS[job_id]["status"] = "running"
-    env = os.environ.copy()
-    env.update(env_extra)
-    try:
-        proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(APP_DIR), env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        out, _ = await proc.communicate()
-        log_file = active_log_path()
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        with log_file.open("a", encoding="utf-8") as fh:
-            fh.write(out.decode("utf-8", errors="replace"))
-        if proc.returncode != 0:
-            JOBS[job_id]["status"] = "error"
-            JOBS[job_id]["error"] = f"exit {proc.returncode}"
-            return
-        if target == "zip" and work_dir is not None:
-            zip_path, zip_name = build_zip_from_dir(work_dir, job_id)
-            JOBS[job_id]["zip_path"] = str(zip_path)
-            JOBS[job_id]["zip_filename"] = zip_name
-            JOBS[job_id]["status"] = "ready"
-        else:
-            JOBS[job_id]["status"] = "done"
-    except Exception as exc:
-        JOBS[job_id]["status"] = "error"
-        JOBS[job_id]["error"] = str(exc)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o660)
     finally:
-        if work_dir and work_dir.exists():
-            shutil.rmtree(work_dir, ignore_errors=True)
-        ACTIVE_PROC_RUNNING = False
-        ACTIVE_PROC_TASK = "idle"
-
-
-@app.get("/", response_class=HTMLResponse)
-def index(_: str = Depends(verify_auth)) -> HTMLResponse:
-    return HTMLResponse((APP_DIR / "index.html").read_text(encoding="utf-8"))
-
-
-@app.get("/api/config")
-def api_config(_: str = Depends(verify_auth)) -> dict[str, Any]:
-    return {
-        "default_lang": DEFAULT_LANG,
-        "supported_langs": list(SUPPORTED_LANGS),
-        "nextcloud_enabled": NEXTCLOUD_ENABLED,
-        "log_lines_limit": 100,
-    }
-
-
-@app.get("/api/diagnostics")
-def api_diagnostics(_: str = Depends(verify_auth)) -> dict[str, Any]:
-    cache_path = APP_DIR / "mb_cache.json"
-    cache_exists = cache_path.exists()
-    cache_mtime = cache_path.stat().st_mtime if cache_exists else None
-    log_file = active_log_path()
-    return {
-        "process_running": ACTIVE_PROC_RUNNING,
-        "process_task": ACTIVE_PROC_TASK,
-        "lock_busy": is_locked(),
-        "log_path": str(log_file),
-        "cache_exists": cache_exists,
-        "cache_mtime": cache_mtime,
-        "yadal_present": Path(YADAL_BIN).exists(),
-        "jobs_count": len(JOBS),
-    }
-
-
-@app.get("/api/logs")
-def api_logs(full: int = 0, _: str = Depends(verify_auth)) -> Any:
-    log_file = active_log_path()
-    if full == 1 and log_file.exists():
-        return FileResponse(path=str(log_file), filename="daily_discovery.log", media_type="text/plain; charset=utf-8")
-    lines = tail_log_lines(log_file, max_lines=100)
-    return {
-        "running": ACTIVE_PROC_RUNNING or is_locked(),
-        "task": ACTIVE_PROC_TASK,
-        "logs": "\n".join(lines),
-        "log_path": str(log_file),
-    }
-
-
-@app.post("/api/rebuild")
-async def api_rebuild(request: Request, init: int = 0, _: str = Depends(verify_auth)) -> JSONResponse:
-    require_same_origin(request)
-    if is_locked():
-        return JSONResponse(status_code=409, content={"ok": False, "message": tr("job_busy", DEFAULT_LANG)})
-    job_id = uuid.uuid4().hex[:8]
-    JOBS[job_id] = {"status": "queued", "target": "rebuild"}
-    cmd = ["flock", "-n", str(LOCK_FILE), "python3", "-u", str(APP_DIR / "daily_discovery.py")]
-    if init == 1:
-        cmd.append("--init")
-    asyncio.create_task(run_background_job(job_id, "rebuild", cmd, {}, "rebuild", None))
-    return JSONResponse({"ok": True, "job_id": job_id, "message": tr("job_done", DEFAULT_LANG, job_id=job_id, rc=0)})
-
-
-@app.post("/api/nextcloud/scan")
-async def api_nc_scan(request: Request, scope: str = "all", _: str = Depends(verify_auth)) -> JSONResponse:
-    require_same_origin(request)
-    if not NEXTCLOUD_ENABLED:
-        return JSONResponse(status_code=400, content={"ok": False, "message": "Nextcloud disabled"})
-    job_id = uuid.uuid4().hex[:8]
-    JOBS[job_id] = {"status": "queued", "target": f"nc:{scope}"}
-    cmd = ["python3", "-c", f"import sys; from daily_discovery import run_nextcloud_scan; ok, rc = run_nextcloud_scan({scope!r}); sys.exit(0 if ok else (rc or 1))"]
-    asyncio.create_task(run_background_job(job_id, f"nc:{scope}", cmd, {}, f"nc:{scope}", None))
-    return JSONResponse({"ok": True, "job_id": job_id})
-
-
-@app.post("/api/tidal/download")
-async def api_tidal_download(request: Request, url: str = Form(...), target: str = Form("various"), _: str = Depends(verify_auth)) -> JSONResponse:
-    require_same_origin(request)
+        os.umask(old_umask)
+    acquired = False
     try:
-        clean_url = sanitize_tidal_input(url)
-    except ValueError as exc:
-        return JSONResponse(status_code=400, content={"ok": False, "message": str(exc)})
-    job_id = uuid.uuid4().hex[:8]
-    profile_map = {
-        "various": (APP_DIR / "config_single", Path(os.environ.get("VARIOUS_DIR", str(APP_DIR / "config_single"))), None),
-        "various_albums": (APP_DIR / "config_album", Path(os.environ.get("VARIOUS_ALBUMS_DIR", str(APP_DIR / "config_album"))), None),
-        "music": (APP_DIR / "config", Path(os.environ.get("MUSIC_ROOT", str(APP_DIR / "config"))), None),
-        "zip": (APP_DIR / "config_album", ZIP_WORK_ROOT / job_id, ZIP_WORK_ROOT / job_id),
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def normalize_tidal_input(raw: str) -> str | None:
+    val = raw.strip()
+    if val.startswith(("https://tidal.com/", "https://listen.tidal.com/")):
+        return val
+    return f"https://tidal.com/album/{val}" if val.isdigit() else None
+
+
+def pick_yadal_config_home(url: str, target: str) -> Path:
+    if target == "music":
+        return YADAL_CONFIG_DIR.parent
+    if target == "various":
+        return YADAL_SINGLE_CONFIG_HOME
+    is_album_url = "/album/" in url.lower() and "/track/" not in url.lower()
+    return YADAL_ALBUM_CONFIG_HOME if (target in ("various_albums", "zip") or is_album_url) else YADAL_SINGLE_CONFIG_HOME
+
+
+def build_yadal_env(url: str | None = None, target: str = "various") -> dict[str, str]:
+    yadal_cache = YADAL_CONFIG_DIR / ".cache"
+    yadal_cache.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["HOME"] = str(YADAL_CONFIG_DIR)
+    env["XDG_CONFIG_HOME"] = str(pick_yadal_config_home(url, target) if url else YADAL_SINGLE_CONFIG_HOME)
+    env["XDG_CACHE_HOME"] = str(yadal_cache)
+    return env
+
+
+def pick_tidal_session_file() -> Path | None:
+    existing = [Path(p) for p in TIDAL_SESSION_FILES if Path(p).exists()]
+    if existing:
+        idx = 0
+        if SESSION_INDEX_FILE.exists():
+            try:
+                idx = int(json.loads(SESSION_INDEX_FILE.read_text(encoding="utf-8")).get("index", 0))
+            except Exception:
+                idx = 0
+        chosen = existing[idx % len(existing)]
+        SESSION_INDEX_FILE.write_text(json.dumps({"index": (idx + 1) % len(existing)}), encoding="utf-8")
+        return chosen
+    return FALLBACK_SESSION_FILE if FALLBACK_SESSION_FILE.exists() else None
+
+
+def sanitize_filename(name: str, fallback: str = "tidal_download") -> str:
+    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|]+', " ", name)).strip(" .")[:180] or fallback
+
+
+def build_zip_basename(dl_dir: Path, files: list[Path]) -> str:
+    candidates = [p for p in files if p.suffix.lower() in AUDIO_EXTS] or files
+    top_dirs, has_root = set(), False
+    for f in candidates:
+        parts = f.relative_to(dl_dir).parts
+        if len(parts) >= 2 and parts[0].strip():
+            top_dirs.add(parts[0].strip())
+        else:
+            has_root = True
+    if len(top_dirs) == 1 and not has_root:
+        return sanitize_filename(next(iter(top_dirs)))
+    return f"various_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
+
+
+def run_nextcloud_scan(rel_paths: list[str], tag: str = "NC") -> bool:
+    if not NEXTCLOUD_ENABLED or not NEXTCLOUD_OCC_CMD:
+        return False
+    with try_flock(SCAN_LOCK) as acquired:
+        if not acquired:
+            append_log(tr("web_nc_busy", tag=tag))
+            return False
+        base_cmd, ok_all = shlex.split(NEXTCLOUD_OCC_CMD), True
+        for rel in rel_paths:
+            append_log(tr("web_nc_start", tag=tag, rel=rel))
+            try:
+                proc = subprocess.run(base_cmd + ["files:scan", f"--path={rel}"], capture_output=True, text=True, timeout=600)
+                if proc.returncode != 0:
+                    append_log(tr("web_nc_err", tag=tag, rel=rel, err=(proc.stderr or proc.stdout).strip()))
+                    ok_all = False
+                else:
+                    append_log(tr("web_nc_ok", tag=tag, out=(proc.stdout or "").strip() or rel))
+            except Exception as exc:
+                append_log(tr("web_nc_exc", tag=tag, rel=rel, exc=exc))
+                ok_all = False
+        return ok_all
+
+
+def start_bg_worker(task_name: str, fn) -> bool:
+    with state_lock:
+        if task_state["running"]:
+            return False
+        task_state["running"], task_state["task"] = True, task_name
+
+    def wrapper() -> None:
+        try:
+            fn()
+        except Exception as exc:
+            append_log(f"[ERROR] {task_name}: {exc}")
+        finally:
+            with state_lock:
+                task_state["running"], task_state["task"] = False, "idle"
+
+    threading.Thread(target=wrapper, daemon=True).start()
+    return True
+
+
+def run_discovery_job(is_init: bool) -> None:
+    label = "daily_discovery --init" if is_init else "daily_discovery"
+    cmd = ["/usr/bin/python3", str(DISCOVERY_SCRIPT)] + (["--init"] if is_init else [])
+    env = build_yadal_env(target="single")
+    append_log(tr("web_dd_start", label=label, cfg=env["XDG_CONFIG_HOME"]))
+    with LOG_FILE.open("a", encoding="utf-8") as logf:
+        subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=env, stdout=logf, stderr=subprocess.STDOUT)
+    append_log(tr("web_dd_done", label=label))
+
+
+def run_tidal_job(job_id: str, url: str, target: str) -> None:
+    with try_flock(YADAL_LOCK) as acquired:
+        if not acquired:
+            append_log(tr("web_yadal_busy", job=job_id))
+            with jobs_lock:
+                jobs[job_id] = {"status": "error"}
+            return
+        job_dir, dl_dir = ZIP_ROOT / job_id, ZIP_ROOT / job_id / "files"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        target_map = {
+            "music": (MUSIC_ROOT, f"{NEXTCLOUD_USER}/files/music"),
+            "various": (VARIOUS_DIR, f"{NEXTCLOUD_USER}/files/music/Various"),
+            "various_albums": (VARIOUS_ALBUMS_DIR, f"{NEXTCLOUD_USER}/files/music/Various Albums"),
+        }
+        outdir, rel_path = target_map[target] if target in target_map else (dl_dir, "")
+        outdir.mkdir(parents=True, exist_ok=True)
+        env, session_file = build_yadal_env(url=url, target=target), pick_tidal_session_file()
+        cmd = [YADAL_BIN, "download"] + (["--session-file", str(session_file)] if session_file else []) + ["--output", str(outdir), url]
+        append_log(tr("web_yadal_start", job=job_id, url=url, outdir=outdir, cfg=env["XDG_CONFIG_HOME"], sess=session_file.name if session_file else "none"))
+        with LOG_FILE.open("a", encoding="utf-8") as logf:
+            proc = subprocess.run(cmd, cwd=str(outdir), env=env, stdout=logf, stderr=subprocess.STDOUT, timeout=900)
+        if proc.returncode != 0:
+            append_log(tr("web_yadal_err", job=job_id, code=proc.returncode))
+            with jobs_lock:
+                jobs[job_id] = {"status": "error"}
+            return
+        if target == "zip":
+            files = [p for p in dl_dir.rglob("*") if p.is_file()]
+            if not files:
+                append_log(tr("web_yadal_nofiles", job=job_id))
+                with jobs_lock:
+                    jobs[job_id] = {"status": "error"}
+                return
+            zip_filename = f"{build_zip_basename(dl_dir, files)}.zip"
+            zip_path = job_dir / zip_filename
+            append_log(tr("web_zip_pack", job=job_id, count=len(files), name=zip_filename))
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for f in files:
+                    zf.write(f, arcname=f.relative_to(dl_dir))
+            with jobs_lock:
+                jobs[job_id] = {"status": "ready", "zip_path": zip_path, "zip_filename": zip_filename, "job_dir": job_dir}
+            append_log(tr("web_zip_ready", job=job_id, name=zip_filename))
+        else:
+            if NEXTCLOUD_ENABLED and rel_path:
+                run_nextcloud_scan([rel_path], tag=f"YADAL {job_id}")
+            with jobs_lock:
+                jobs[job_id] = {"status": "done"}
+            append_log(tr("web_yadal_done", job=job_id))
+
+
+def run_scan_job(scope: str) -> None:
+    scope_map = {
+        "music": [f"{NEXTCLOUD_USER}/files/music"],
+        "various": [f"{NEXTCLOUD_USER}/files/music/Various"],
+        "various_albums": [f"{NEXTCLOUD_USER}/files/music/Various Albums"],
+        "discovery": [f"{NEXTCLOUD_USER}/files/music/DailyDiscovery"],
+        "all": [
+            f"{NEXTCLOUD_USER}/files/music",
+            f"{NEXTCLOUD_USER}/files/music/Various",
+            f"{NEXTCLOUD_USER}/files/music/Various Albums",
+            f"{NEXTCLOUD_USER}/files/music/DailyDiscovery",
+        ],
     }
-    if target not in profile_map:
-        return JSONResponse(status_code=400, content={"ok": False, "message": "Invalid target"})
-    cfg_dir, out_dir, work_dir = profile_map[target]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    JOBS[job_id] = {"status": "queued", "target": target}
-    cmd = [YADAL_BIN, "download", "--output", str(out_dir), clean_url]
-    env_extra = {"XDG_CONFIG_HOME": str(cfg_dir), "TIDAL_COUNTRY": TIDAL_COUNTRY}
-    asyncio.create_task(run_background_job(job_id, f"yadal:{target}", cmd, env_extra, target, work_dir))
+    append_log(tr("web_scan_start", scope=scope))
+    run_nextcloud_scan(scope_map[scope], tag="NC")
+    append_log(tr("web_scan_done"))
+
+
+@router.get("/", response_class=HTMLResponse)
+def index(_: str = Depends(check_auth)) -> str:
+    if not INDEX_HTML_PATH.exists():
+        raise HTTPException(status_code=500, detail=f"Missing UI file: {INDEX_HTML_PATH}")
+    return INDEX_HTML_PATH.read_text(encoding="utf-8")
+
+
+@router.get("/api/config")
+def get_config(_: str = Depends(check_auth)) -> JSONResponse:
+    return JSONResponse({"nextcloud_enabled": NEXTCLOUD_ENABLED, "default_lang": UI_LANG})
+
+
+@router.get("/api/logs")
+def get_logs(lines: int = 200, _: str = Depends(check_auth)) -> JSONResponse:
+    n = max(1, min(lines, 1000))
+    text = read_log_tail(LOG_FILE, n)
+    return JSONResponse({"running": task_state["running"], "task": task_state["task"], "logs": text})
+
+
+@router.post("/api/rebuild")
+def rebuild(init: int = 0, _: str = Depends(check_auth)) -> JSONResponse:
+    is_init = init == 1
+    with try_flock(DISCOVERY_LOCK) as acquired:
+        if not acquired:
+            return JSONResponse({"ok": False, "message": tr("web_lock_busy")}, status_code=409)
+    if not start_bg_worker("daily_discovery --init" if is_init else "daily_discovery", lambda: run_discovery_job(is_init)):
+        return JSONResponse({"ok": False, "message": tr("web_task_busy", task=task_state["task"])}, status_code=409)
+    return JSONResponse({"ok": True, "message": tr("web_started_bg")})
+
+
+@router.post("/api/nextcloud/scan")
+def nextcloud_scan(scope: str = "all", _: str = Depends(check_auth)) -> JSONResponse:
+    if not NEXTCLOUD_ENABLED:
+        raise HTTPException(status_code=400, detail="Nextcloud integration is disabled.")
+    if scope not in ("all", "music", "various", "various_albums", "discovery"):
+        raise HTTPException(status_code=400, detail="Unknown scope")
+    if not start_bg_worker(f"occ files:scan ({scope})", lambda: run_scan_job(scope)):
+        return JSONResponse({"ok": False, "message": tr("web_task_busy", task=task_state["task"])}, status_code=409)
+    return JSONResponse({"ok": True, "message": tr("web_scan_bg", scope=scope)})
+
+
+@router.post("/api/tidal/download")
+def tidal_download(url: str = Form(...), target: str = Form("various"), _: str = Depends(check_auth)) -> JSONResponse:
+    normalized_url = normalize_tidal_input(url)
+    if not normalized_url:
+        raise HTTPException(status_code=400, detail="Provide a https://tidal.com/... URL or numeric ID")
+    if target not in ("music", "various", "various_albums", "zip"):
+        raise HTTPException(status_code=400, detail="Unknown destination.")
+    job_id = uuid.uuid4().hex[:8]
+    with jobs_lock:
+        jobs[job_id] = {"status": "running"}
+    if not start_bg_worker(f"yadal ({target})", lambda: run_tidal_job(job_id, normalized_url, target)):
+        with jobs_lock:
+            jobs.pop(job_id, None)
+        return JSONResponse({"ok": False, "message": tr("web_task_busy", task=task_state["task"])}, status_code=409)
     return JSONResponse({"ok": True, "job_id": job_id, "target": target})
 
 
-@app.get("/api/tidal/status/{job_id}")
-def api_tidal_status(job_id: str, _: str = Depends(verify_auth)) -> JSONResponse:
-    job = JOBS.get(job_id)
+@router.get("/api/tidal/status/{job_id}")
+def tidal_status(job_id: str, _: str = Depends(check_auth)) -> JSONResponse:
+    with jobs_lock:
+        job = jobs.get(job_id)
     if not job:
-        return JSONResponse(status_code=404, content={"status": "not_found", "message": tr("job_missing", DEFAULT_LANG)})
-    return JSONResponse({"status": job["status"], "zip_filename": job.get("zip_filename"), "error": job.get("error")})
+        raise HTTPException(status_code=404, detail="Job not found")
+    return JSONResponse({"status": job["status"], "zip_filename": job.get("zip_filename")})
 
 
-@app.get("/api/tidal/zip/{job_id}")
-def api_tidal_zip(job_id: str, _: str = Depends(verify_auth)) -> FileResponse:
-    job = JOBS.get(job_id)
-    if not job or not job.get("zip_path"):
-        raise HTTPException(status_code=404, detail="ZIP not available")
-    zip_path = Path(job["zip_path"]).resolve()
-    if ZIP_WORK_ROOT.resolve() not in zip_path.parents or not zip_path.exists():
-        raise HTTPException(status_code=404, detail="ZIP missing")
-    return FileResponse(path=str(zip_path), filename=job.get("zip_filename", "tidal_download.zip"), media_type="application/zip")
+@router.get("/api/tidal/zip/{job_id}")
+def tidal_zip(job_id: str, _: str = Depends(check_auth)):
+    with jobs_lock:
+        job = jobs.get(job_id)
+    if not job or job.get("status") != "ready":
+        raise HTTPException(status_code=404, detail="ZIP is not ready")
+    zip_path, zip_filename, job_dir = job["zip_path"], job.get("zip_filename") or job["zip_path"].name, job["job_dir"]
+    ascii_fallback = re.sub(r"[^\x20-\x7E]+", "_", zip_filename)
+    return FileResponse(
+        path=str(zip_path),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(zip_filename)}'},
+        background=BackgroundTask(shutil.rmtree, job_dir, True),
+    )
+
+
+app.include_router(router)
+
+
+@app.middleware("http")
+async def prefix_middleware(request: Request, call_next):
+    prefix = request.headers.get("x-forwarded-prefix", "").rstrip("/")
+    if prefix:
+        request.scope["root_path"] = prefix
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response

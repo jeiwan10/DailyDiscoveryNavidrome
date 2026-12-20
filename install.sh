@@ -184,21 +184,13 @@ load_env_safe() {
 
 detect_distro() {
   PKG_MGR="unknown"
-  OS_ID="unknown"
-  OS_LIKE=""
   if [[ -f /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
-    OS_ID="${ID:-unknown}"
-    OS_LIKE="${ID_LIKE:-}"
   fi
-  if command -v apt-get >/dev/null 2>&1; then
-    PKG_MGR="apt"
-  elif command -v pacman >/dev/null 2>&1; then
-    PKG_MGR="pacman"
-  elif command -v dnf >/dev/null 2>&1; then
-    PKG_MGR="dnf"
-  fi
+  if command -v apt-get >/dev/null 2>&1; then PKG_MGR="apt"
+  elif command -v pacman >/dev/null 2>&1; then PKG_MGR="pacman"
+  elif command -v dnf >/dev/null 2>&1; then PKG_MGR="dnf"; fi
 }
 
 detect_repo_url() {
@@ -218,27 +210,18 @@ map_sys_locale() {
 ensure_system_locale() {
   local lang="$1"
   SYS_LOCALE="$(map_sys_locale "$lang")"
-  if [[ "$lang" == "en" ]]; then
-    return 0
-  fi
+  [[ "$lang" == "en" ]] && return 0
   if command -v locale >/dev/null 2>&1 && locale -a 2>/dev/null | grep -iqE "^ru_RU\.utf-?8$"; then
     return 0
   fi
-  case "$PKG_MGR" in
-    apt)
-      apt-get install -y locales >/dev/null 2>&1 || true
-      if [[ -f /etc/locale.gen ]]; then
-        sed -i "s/^# *\(ru_RU.UTF-8 UTF-8\)/\1/" /etc/locale.gen || true
-        if ! grep -q "^ru_RU.UTF-8 UTF-8" /etc/locale.gen; then
-          echo "ru_RU.UTF-8 UTF-8" >> /etc/locale.gen
-        fi
-        locale-gen ru_RU.UTF-8 || locale-gen || true
-      fi
-      ;;
-    dnf)
-      dnf install -y glibc-langpack-ru || true
-      ;;
-  esac
+  if [[ "$PKG_MGR" == "apt" ]]; then
+    apt-get install -y locales >/dev/null 2>&1 || true
+    if [[ -f /etc/locale.gen ]]; then
+      sed -i "s/^# *\(ru_RU.UTF-8 UTF-8\)/\1/" /etc/locale.gen || true
+      grep -q "^ru_RU.UTF-8 UTF-8" /etc/locale.gen || echo "ru_RU.UTF-8 UTF-8" >> /etc/locale.gen
+      locale-gen ru_RU.UTF-8 || locale-gen || true
+    fi
+  fi
 }
 
 choose_language() {
@@ -298,28 +281,19 @@ detect_previous_service_user() {
 choose_service_user() {
   detect_previous_service_user
   local default_user="${PREV_SVC_USER:-navidrome}"
-  if ! id "$default_user" >/dev/null 2>&1; then
-    if id "www-data" >/dev/null 2>&1; then
-      default_user="www-data"
-    else
-      default_user="root"
-    fi
-  fi
+  id "$default_user" >/dev/null 2>&1 || default_user="www-data"
+  id "$default_user" >/dev/null 2>&1 || default_user="root"
 
   local users
   users="$(awk -F: '$3>=100 && $3<65534 {printf "%s ", $1}' /etc/passwd || true)"
   log "$(t 'Service user selection' 'Выбор пользователя службы')"
-  if [[ -n "$users" ]]; then
-    echo "$(t 'Available users' 'Доступные пользователи'): $users"
-  fi
+  [[ -n "$users" ]] && echo "$(t 'Available users' 'Доступные пользователи'): $users"
 
   local chosen
   while true; do
     chosen="$(ask "$(t 'Service user' 'Пользователь службы')" "$default_user")"
     chosen="$(printf "%s" "$chosen" | tr -d '[:space:]')"
-    if [[ -z "$chosen" ]]; then
-      continue
-    fi
+    [[ -z "$chosen" ]] && continue
     if id "$chosen" >/dev/null 2>&1; then
       SVC_USER="$chosen"
       SVC_GROUP="$(id -gn "$SVC_USER")"
@@ -498,9 +472,7 @@ PY
 
 check_listenbrainz_token() {
   local lb_token="$1"
-  if [[ -z "$lb_token" ]]; then
-    return 0
-  fi
+  [[ -z "$lb_token" ]] && return 0
   local tmp_json http_code valid
   tmp_json="$(mktemp)"
   http_code="$(curl -s -o "$tmp_json" -w '%{http_code}' \
@@ -522,6 +494,98 @@ PY
   fi
   warn "$(t "ListenBrainz token check failed (HTTP $http_code)" "Проверка токена ListenBrainz не прошла (HTTP $http_code)")"
   return 1
+}
+
+sync_yadal_session_file() {
+  local src_session="$1"
+  local targets=(
+    "$APP_DIR/config/yadal/session.json"
+    "$APP_DIR/config_single/yadal/session.json"
+    "$APP_DIR/config_album/yadal/session.json"
+  )
+  local dst
+  for dst in "${targets[@]}"; do
+    mkdir -p "$(dirname "$dst")"
+    if [[ "$(readlink -f "$src_session")" != "$(readlink -f "$dst" 2>/dev/null || echo "$dst")" ]]; then
+      cp -f "$src_session" "$dst"
+    fi
+    chown "$SVC_USER:$SVC_GROUP" "$dst"
+    chmod 0600 "$dst"
+  done
+}
+
+run_yadal_pkce_auth() {
+  if [[ ! -x "$YADAL_BIN_SELECTED" ]]; then
+    warn "$(t "yadal binary not found; skipping PKCE login" "Бинарник yadal не найден; пропускаю PKCE-авторизацию")"
+    return 0
+  fi
+
+  local existing_session=""
+  local p
+  for p in \
+    "$APP_DIR/config/yadal/session.json" \
+    "$APP_DIR/config_single/yadal/session.json" \
+    "$APP_DIR/config_album/yadal/session.json"
+  do
+    if [[ -f "$p" ]]; then
+      existing_session="$p"
+      break
+    fi
+  done
+
+  if [[ -n "$existing_session" ]]; then
+    sync_yadal_session_file "$existing_session"
+    if ! ask_yn "$(t "TIDAL session.json already exists ($existing_session). Re-run interactive PKCE login?" "Файл session.json уже найден ($existing_session). Повторить интерактивный PKCE-вход?")" "n"; then
+      ok "$(t "Using existing TIDAL session.json" "Используется существующий session.json")"
+      return 0
+    fi
+  fi
+
+  if ! ask_yn "$(t "Run interactive TIDAL PKCE login now (yadal download https://tidal.com/track/437468401)?" "Выполнить интерактивную PKCE-авторизацию TIDAL сейчас (yadal download https://tidal.com/track/437468401)?")" "y"; then
+    warn "$(t "Skipped PKCE login. Create session.json later before running downloads." "PKCE-вход пропущен. Создайте session.json до запуска загрузок.")"
+    return 0
+  fi
+
+  log "$(t "Interactive TIDAL PKCE Authorization" "Интерактивная PKCE-авторизация TIDAL")"
+  echo "$(t "1. yadal will print a TIDAL authorization URL." "1. yadal выведет ссылку для авторизации в TIDAL.")"
+  echo "$(t "2. Open it in your browser, sign in, and copy the redirect URL from the address bar." "2. Откройте её в браузере, войдите в аккаунт и скопируйте адрес редиректа из адресной строки.")"
+  echo "$(t "3. Paste the redirect URL back into this terminal to generate session.json." "3. Вставьте этот адрес редиректа обратно в терминал — создастся session.json.")"
+  echo
+
+  local tmp_out
+  tmp_out="$(mktemp -d)"
+  chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
+
+  if [[ -r /dev/tty ]]; then
+    sudo -u "$SVC_USER" env \
+      HOME="$APP_DIR/config/yadal" \
+      XDG_CONFIG_HOME="$APP_DIR/config_single" \
+      XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
+      "$YADAL_BIN_SELECTED" download --output "$tmp_out" https://tidal.com/track/437468401 < /dev/tty || true
+  else
+    warn "$(t "No TTY available for interactive PKCE login" "Нет TTY для интерактивного PKCE-входа")"
+  fi
+
+  rm -rf "$tmp_out"
+
+  local found_session=""
+  for p in \
+    "$APP_DIR/config_single/yadal/session.json" \
+    "$APP_DIR/config/yadal/session.json" \
+    "$APP_DIR/config_album/yadal/session.json"
+  do
+    if [[ -f "$p" ]]; then
+      found_session="$p"
+      break
+    fi
+  done
+
+  if [[ -n "$found_session" ]]; then
+    sync_yadal_session_file "$found_session"
+    ok "$(t "TIDAL session.json created and synced" "TIDAL session.json создан и синхронизирован")"
+  else
+    warn "$(t "session.json was not created yet; you can repeat PKCE login via --reconfigure" "session.json пока не создан; можно повторить через --reconfigure")"
+  fi
 }
 
 acquire_yadal_binary() {
@@ -1282,6 +1346,7 @@ if [[ "$MODE" == "install" ]]; then
   setup_venv
   acquire_yadal_binary
   collect_env
+  run_yadal_pkce_auth
   install_units_and_cron
   cleanup_yadal_build_env
   print_final_summary
@@ -1303,6 +1368,7 @@ elif [[ "$MODE" == "reconfigure" ]]; then
   choose_service_user
   ensure_system_locale "$UI_LANG"
   collect_env
+  run_yadal_pkce_auth
   deploy_files_and_perms
   install_units_and_cron
   print_final_summary
