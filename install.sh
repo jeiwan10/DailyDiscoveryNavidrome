@@ -29,9 +29,10 @@ while [[ $# -gt 0 ]]; do
     --dry-run)         MODE="dry_run"; shift ;;
     --update)          MODE="update"; shift ;;
     --reconfigure)     MODE="reconfigure"; shift ;;
+    --remove)          MODE="remove"; shift ;;
     --lang)            MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
     --screen-wrapped)  SCREEN_WRAP_DONE=1; shift ;;
-    *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --lang <en|de|es|ru|uk|zh|ja>]"; exit 1 ;;
+    *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --remove | --lang <en|de|es|ru|uk|zh|ja>]"; exit 1 ;;
   esac
 done
 
@@ -163,6 +164,71 @@ run_check() {
   [[ -f "$APP_DIR/mb_cache.json" ]] && echo "Cache: present ($(stat -c %y "$APP_DIR/mb_cache.json" 2>/dev/null || true))" || echo "Cache: missing"
   command -v "${YADAL_BIN:-/usr/local/bin/yadal}" >/dev/null 2>&1 && echo "yadal: ok" || echo "yadal: missing"
   ss -tln 2>/dev/null | grep -q ":${port} " && echo "Port ${port}: listening" || echo "Port ${port}: closed"
+  exit 0
+}
+
+run_remove() {
+  if [[ "$EUID" -ne 0 ]]; then
+    err "Run as root: sudo $0 --remove"
+    exit 1
+  fi
+
+  detect_previous_service_user
+  local target_user="${PREV_SVC_USER:-navidrome}"
+
+  log "Удаление Daily Discovery / Remove Daily Discovery"
+  echo "Будет удалено / Will be removed:"
+  echo "  - systemd: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
+  echo "  - cron: задача daily_discovery.py у пользователя '${target_user}'"
+  echo "  - каталог приложения: ${APP_DIR} (включая .env, логи, кэш и venv)"
+  echo "  - музыка (${MUSIC_ROOT:-не указан}) и конфиги Nginx затронуты НЕ будут."
+  echo
+
+  if ! ask_yn "Точно удалить Daily Discovery? / Are you sure you want to remove Daily Discovery?" "n"; then
+    warn "Удаление отменено / Removal cancelled."
+    exit 0
+  fi
+
+  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
+  systemctl disable discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
+  rm -f /etc/systemd/system/discovery-web.service \
+        /etc/systemd/system/discovery-mb-prefetch.service \
+        /etc/systemd/system/discovery-mb-prefetch.timer
+  systemctl daemon-reload
+
+  if id "$target_user" >/dev/null 2>&1; then
+    local tmp_cron old_cron
+    if old_cron="$(crontab -u "$target_user" -l 2>/dev/null)"; then
+      tmp_cron="$(mktemp)"
+      printf "%s\n" "$old_cron" | grep -vE '^\S+ \S+ \S+ \S+ \S+ .*daily_discovery\.py' > "$tmp_cron" || true
+      if [[ -s "$tmp_cron" ]]; then
+        crontab -u "$target_user" "$tmp_cron"
+      else
+        crontab -u "$target_user" -r 2>/dev/null || true
+      fi
+      rm -f "$tmp_cron"
+      ok "Cron очищен для ${target_user}"
+    fi
+  fi
+
+  if [[ -d "$APP_DIR" ]]; then
+    rm -rf "$APP_DIR"
+    ok "Удалён каталог ${APP_DIR}"
+  fi
+  rm -f /tmp/daily_discovery.lock
+
+  if [[ -f "$HTPASSWD_FILE" ]] && ask_yn "Удалить файл паролей Nginx (${HTPASSWD_FILE})?" "n"; then
+    rm -f "$HTPASSWD_FILE"
+    ok "Удалён ${HTPASSWD_FILE}"
+  fi
+
+  if [[ -f /usr/local/bin/yadal ]] && ask_yn "Удалить бинарник /usr/local/bin/yadal?" "n"; then
+    rm -f /usr/local/bin/yadal
+    ok "Удалён /usr/local/bin/yadal"
+  fi
+
+  echo
+  ok "Готово. Если добавляли блок в Nginx, удалите участок '# --- Daily Discovery BEGIN ---' ... '# --- Daily Discovery END ---' и выполните 'sudo nginx -t && sudo systemctl reload nginx'."
   exit 0
 }
 
@@ -522,6 +588,7 @@ EOF
 }
 
 [[ "$MODE" == "check" ]] && run_check
+[[ "$MODE" == "remove" ]] && run_remove
 [[ "$MODE" == "dry_run" ]] && { [[ -f "$APP_DIR/.env" ]] && { set -a; . "$APP_DIR/.env"; set +a; }; python3 "$APP_DIR/daily_discovery.py" --dry-run; exit $?; }
 
 choose_language
