@@ -383,16 +383,26 @@ acquire_yadal_binary() {
   fi
 
   while true; do
-    url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
-    tmp_bin="$(mktemp)"
-    if curl -fsSL "$url" -o "$tmp_bin" && [[ -s "$tmp_bin" ]]; then
-      install -m 0755 "$tmp_bin" /usr/local/bin/yadal
-      rm -f "$tmp_bin"
-      YADAL_BIN_SELECTED="/usr/local/bin/yadal"
-      ok "Downloaded yadal ($pkg_arch)"
-      return 0
-    fi
-    rm -f "$tmp_bin"
+	local archive_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz"
+	local raw_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
+	local tmp_dir tmp_bin
+	tmp_dir="$(mktemp -d)"
+	tmp_bin=""
+
+	if curl -fsSL "$archive_url" -o "$tmp_dir/yadal.tar.gz" && tar -xzf "$tmp_dir/yadal.tar.gz" -C "$tmp_dir"; then
+	  tmp_bin="$(find "$tmp_dir" -type f -name 'yadal' | head -n1 || true)"
+	elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
+	  tmp_bin="$tmp_dir/yadal"
+	fi
+
+	if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
+	  install -m 0755 "$tmp_bin" /usr/local/bin/yadal
+	  rm -rf "$tmp_dir"
+	  YADAL_BIN_SELECTED="/usr/local/bin/yadal"
+	  ok "Installed yadal ($pkg_arch)"
+	  return 0
+	fi
+	rm -rf "$tmp_dir"
     warn "Failed to download yadal from $url"
     echo "1) Custom repo URL  2) Local binary path  3) Build from source  4) Skip"
     local choice
