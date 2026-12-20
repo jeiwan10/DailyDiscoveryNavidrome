@@ -21,6 +21,8 @@ YADAL_BUILT_BY_SCRIPT=0
 INSTALLED_RUSTUP=0
 INSTALLED_BUILD_PKGS=()
 ORIG_ARGS=("$@")
+SITE_URL_INPUT="https://example.com"
+WEB_UI_URL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -80,6 +82,20 @@ ask() {
   fi
 }
 
+ask_path() {
+  local prompt="$1" default="${2:-}" var=""
+  if [[ -r /dev/tty ]]; then
+    if [[ -n "$default" ]]; then
+      IFS= read -e -r -i "$default" -p "$prompt (TAB): " var < /dev/tty || true
+    else
+      IFS= read -e -r -p "$prompt (TAB): " var < /dev/tty || true
+    fi
+    printf "%s\n" "${var:-$default}"
+  else
+    ask "$prompt" "$default"
+  fi
+}
+
 ask_secret() {
   local prompt="$1" default="${2:-}" var
   if [[ -n "$default" ]]; then
@@ -111,7 +127,7 @@ target = Path(sys.argv[1])
 keys = [
     "SVC_USER", "UI_LANG", "LANG", "LC_ALL",
     "NAVIDROME_URL", "ND_USER", "ND_PASS",
-    "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "MB_USER_AGENT",
+    "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "MB_USER_AGENT", "SITE_URL",
     "WEB_USER", "WEB_PASS", "WEB_PORT",
     "YADAL_BIN", "YADAL_QUALITY", "TIDAL_COUNTRY",
     "NEXTCLOUD_ENABLED", "NEXTCLOUD_OCC_CMD", "NEXTCLOUD_USER",
@@ -368,8 +384,9 @@ run_remove() {
   log "Remove Daily Discovery / Удаление Daily Discovery"
   echo "Will be removed / Будет удалено:"
   echo "  - systemd: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
+  echo "  - logrotate: /etc/logrotate.d/daily-discovery"
   echo "  - cron: daily_discovery.py for '${target_user}'"
-  echo "  - directory: ${APP_DIR} (.env, logs, cache, venv)"
+  echo "  - directory: ${APP_DIR} (.env, logs, cache, venv, install.sh)"
   echo "  - untouched: music (${music_root_hint}), Nginx configs, ${HTPASSWD_FILE}"
   echo
 
@@ -382,7 +399,8 @@ run_remove() {
   systemctl disable discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
   rm -f /etc/systemd/system/discovery-web.service \
         /etc/systemd/system/discovery-mb-prefetch.service \
-        /etc/systemd/system/discovery-mb-prefetch.timer
+        /etc/systemd/system/discovery-mb-prefetch.timer \
+        /etc/logrotate.d/daily-discovery
   systemctl daemon-reload
 
   if id "$target_user" >/dev/null 2>&1; then
@@ -409,8 +427,29 @@ run_remove() {
   exit 0
 }
 
-check_api_credentials() {
-  local nd_url="$1" nd_user="$2" nd_pass="$3" lb_token="$4"
+fetch_github_update_src() {
+  local repo="https://github.com/jeiwan10/DailyDiscoveryNavidrome"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  log "$(t "Fetching updates from GitHub (${repo})" "Загрузка обновлений с GitHub (${repo})")"
+  if command -v git >/dev/null 2>&1 && git clone --depth 1 "${repo}.git" "$tmp_dir/repo" >/dev/null 2>&1; then
+    SRC_DIR="$tmp_dir/repo"
+    ok "$(t "Downloaded latest sources via git" "Исходники загружены через git")"
+    return 0
+  fi
+  if curl -fsSL "${repo}/archive/refs/heads/main.tar.gz" -o "$tmp_dir/main.tar.gz" \
+     && tar -xzf "$tmp_dir/main.tar.gz" -C "$tmp_dir" \
+     && [[ -d "$tmp_dir/DailyDiscoveryNavidrome-main" ]]; then
+    SRC_DIR="$tmp_dir/DailyDiscoveryNavidrome-main"
+    ok "$(t "Downloaded latest sources via archive" "Исходники загружены архивом")"
+    return 0
+  fi
+  err "$(t "Failed to fetch updates from GitHub" "Не удалось загрузить обновления с GitHub")"
+  return 1
+}
+
+check_navidrome_credentials() {
+  local nd_url="$1" nd_user="$2" nd_pass="$3"
   local tmp_json http_code status
   tmp_json="$(mktemp)"
   http_code="$(curl -s -G -o "$tmp_json" -w '%{http_code}' \
@@ -443,27 +482,46 @@ PY
 
   case "$status" in
     ok\|*)
-      ok "$(t "Navidrome credentials verified" "Учётные данные Navidrome подтверждены")"
+      ok "$(t "Navidrome connection verified" "Подключение к Navidrome подтверждено")"
+      return 0
       ;;
     failed\|*)
       warn "$(t "Navidrome auth failed: $status" "Ошибка входа в Navidrome: $status")"
       return 1
       ;;
     *)
-      warn "$(t "Could not parse Navidrome response (HTTP $http_code); verify manually" "Не удалось разобрать ответ Navidrome (HTTP $http_code)")"
+      warn "$(t "Could not parse Navidrome response (HTTP $http_code)" "Не удалось разобрать ответ Navidrome (HTTP $http_code)")"
+      return 1
       ;;
   esac
+}
 
-  if [[ -n "$lb_token" ]]; then
-    http_code="$(curl -s -o /dev/null -w '%{http_code}' \
-      -H "Authorization: Token ${lb_token}" \
-      "https://api.listenbrainz.org/1/validate-token" || echo 000)"
-    if [[ "$http_code" == "401" || "$http_code" == "403" ]]; then
-      warn "$(t "ListenBrainz token rejected (HTTP $http_code)" "Токен ListenBrainz отклонён (HTTP $http_code)")"
-      return 1
-    fi
+check_listenbrainz_token() {
+  local lb_token="$1"
+  if [[ -z "$lb_token" ]]; then
+    return 0
   fi
-  return 0
+  local tmp_json http_code valid
+  tmp_json="$(mktemp)"
+  http_code="$(curl -s -o "$tmp_json" -w '%{http_code}' \
+    -H "Authorization: Token ${lb_token}" \
+    "https://api.listenbrainz.org/1/validate-token" || echo 000)"
+  valid="$(python3 - "$tmp_json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    print("1" if data.get("valid") else "0")
+except Exception:
+    print("0")
+PY
+)"
+  rm -f "$tmp_json"
+  if [[ "$http_code" == "200" && "$valid" == "1" ]]; then
+    ok "$(t "ListenBrainz token verified" "Токен ListenBrainz подтверждён")"
+    return 0
+  fi
+  warn "$(t "ListenBrainz token check failed (HTTP $http_code)" "Проверка токена ListenBrainz не прошла (HTTP $http_code)")"
+  return 1
 }
 
 acquire_yadal_binary() {
@@ -528,7 +586,7 @@ acquire_yadal_binary() {
         ;;
       3)
         local p
-        p="$(ask "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
+        p="$(ask_path "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
         if [[ -x "$p" ]]; then
           install -m 0755 "$p" /usr/local/bin/yadal
           YADAL_BIN_SELECTED="/usr/local/bin/yadal"
@@ -776,12 +834,26 @@ write_htpasswd_user() {
 
 configure_nginx_flow() {
   local port="$1"
+  local footer_url="${SITE_URL_INPUT%/}/run/updatedailydiscovery/"
   local snippet
   snippet="$(cat <<EOF
 # --- Daily Discovery BEGIN ---
+sub_filter_once on;
+sub_filter_types text/html;
+sub_filter '</body>' '<script>(function(){if(document.getElementById("dd-footer-link"))return;var a=document.createElement("a");a.id="dd-footer-link";a.href="${footer_url}";a.target="_blank";a.rel="noopener noreferrer";a.textContent="daily update";a.style.cssText="position:fixed;right:10px;bottom:6px;z-index:9999;font-size:11px;opacity:.65;color:inherit;text-decoration:underline;";document.body.appendChild(a);})();</script></body>';
+
 location ^~ /run/updatedailydiscovery/ {
+    limit_req zone=discovery_auth burst=60 nodelay;
+    limit_conn discovery_conn 15;
+    limit_req_status 429;
     auth_basic "Restricted";
     auth_basic_user_file ${HTPASSWD_FILE};
+    add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Cache-Control "no-store" always;
+
     proxy_pass http://127.0.0.1:${port}/;
     proxy_http_version 1.1;
     proxy_set_header Host \$host;
@@ -789,6 +861,7 @@ location ^~ /run/updatedailydiscovery/ {
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
     proxy_set_header X-Forwarded-Prefix /run/updatedailydiscovery;
+
     proxy_read_timeout 1600s;
     proxy_send_timeout 1600s;
     proxy_buffering off;
@@ -799,30 +872,64 @@ EOF
 )"
   if ! ask_yn "$(t 'Configure Nginx location block automatically?' 'Настроить блок location в Nginx автоматически?')" "n"; then
     echo "$snippet"
+    warn "$(t 'No changes were made to the Nginx configuration.' 'Изменений в конфигурацию Nginx не было.')"
     return 0
   fi
+
   local ng_file real_ng
-  ng_file="$(ask "$(t 'Nginx site file' 'Файл сайта Nginx')" "/etc/nginx/sites-enabled/default")"
-  real_ng="$(readlink -f "$ng_file" 2>/dev/null || echo "$ng_file")"
-  if [[ ! -f "$real_ng" ]]; then
-    warn "Nginx file not found: $real_ng"
-    echo "$snippet"
-    return 0
-  fi
-  grep -n 'server_name' "$real_ng" || true
-  local backup_dir="/var/backups/daily_discovery"
-  mkdir -p "$backup_dir"
-  local backup="$backup_dir/$(basename "$real_ng").$(date +%Y%m%d_%H%M%S).bak"
-  cp -a "$real_ng" "$backup"
-  python3 - "$real_ng" "$snippet" <<'PY'
+  while true; do
+    ng_file="$(ask_path "$(t 'Nginx site config file' 'Файл конфигурации Nginx')" "/etc/nginx/sites-enabled/default")"
+    real_ng="$(readlink -f "$ng_file" 2>/dev/null || echo "$ng_file")"
+    if [[ -f "$real_ng" ]]; then
+      break
+    fi
+    warn "$(t "Nginx file not found: $real_ng" "Файл конфигурации Nginx не найден: $real_ng")"
+    if ! ask_yn "$(t 'Retry entering Nginx config path?' 'Повторить ввод пути к конфигу Nginx?')" "y"; then
+      echo "$snippet"
+      warn "$(t 'No changes were made to the Nginx configuration.' 'Изменений в конфигурацию Nginx не было.')"
+      return 0
+    fi
+  done
+
+  local server_count server_idx=1
+  server_count="$(python3 - "$real_ng" <<'PY'
 import pathlib, re, sys
-p, snippet = pathlib.Path(sys.argv[1]), sys.argv[2]
-txt = p.read_text(encoding="utf-8")
+txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+matches = list(re.finditer(r"\bserver\s*\{", txt))
+print(len(matches))
+for i, m in enumerate(matches, 1):
+    chunk = txt[m.start():m.start()+600]
+    sn = re.findall(r"server_name\s+([^;]+);", chunk)
+    lst = re.findall(r"listen\s+([^;]+);", chunk)
+    print(f"SERVER|{i}|listen={','.join(lst[:2])}|server_name={','.join(sn[:2])}")
+PY
+)"
+  local total_servers
+  total_servers="$(printf "%s\n" "$server_count" | head -n1)"
+  if [[ "${total_servers:-0}" -gt 1 ]]; then
+    echo
+    echo "$(t 'Found multiple server blocks:' 'Найдено несколько server-блоков:')"
+    printf "%s\n" "$server_count" | tail -n +2 | while IFS='|' read -r _ idx lst sn; do
+      echo "  $idx) $lst  [$sn]"
+    done
+    server_idx="$(ask "$(t 'Select server block number' 'Выберите номер server-блока')" "1")"
+  fi
+
+  local candidate
+  candidate="$(mktemp)"
+  python3 - "$real_ng" "$candidate" "$snippet" "$server_idx" <<'PY'
+import pathlib, re, sys
+src, dst, snippet = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+target_idx = int(sys.argv[4])
+txt = src.read_text(encoding="utf-8")
 txt = re.sub(r"# --- Daily Discovery BEGIN ---.*?# --- Daily Discovery END ---\n?", "", txt, flags=re.S)
 
-server_match = re.search(r"\bserver\s*\{", txt)
-if not server_match:
+matches = list(re.finditer(r"\bserver\s*\{", txt))
+if not matches:
     sys.exit(2)
+if target_idx < 1 or target_idx > len(matches):
+    target_idx = 1
+start = matches[target_idx - 1].start()
 
 depth = 0
 in_single = False
@@ -830,7 +937,7 @@ in_double = False
 escaped = False
 insert_idx = -1
 
-for i in range(server_match.start(), len(txt)):
+for i in range(start, len(txt)):
     ch = txt[i]
     if escaped:
         escaped = False
@@ -857,26 +964,50 @@ for i in range(server_match.start(), len(txt)):
 if insert_idx == -1:
     sys.exit(2)
 
-p.write_text(txt[:insert_idx] + "\n" + snippet + "\n" + txt[insert_idx:], encoding="utf-8")
+dst.write_text(txt[:insert_idx] + "\n" + snippet + "\n" + txt[insert_idx:], encoding="utf-8")
 PY
+
+  echo
+  echo "=== $(t 'Preview Nginx config' 'Предпросмотр конфигурации Nginx'): $real_ng ==="
+  cat "$candidate"
+  echo "=========================================="
+
+  if ! ask_yn "$(t 'Apply this Nginx configuration? (ok / not ok)' 'Применить эту конфигурацию Nginx? (ok / не ok)')" "y"; then
+    rm -f "$candidate"
+    echo "$snippet"
+    warn "$(t 'No changes were made to the Nginx configuration.' 'Изменений в конфигурацию Nginx не было.')"
+    return 0
+  fi
+
+  local backup_dir="/var/backups/daily_discovery"
+  mkdir -p "$backup_dir"
+  local backup="$backup_dir/$(basename "$real_ng").$(date +%Y%m%d_%H%M%S).bak"
+  cp -a "$real_ng" "$backup"
+  cp -f "$candidate" "$real_ng"
+  rm -f "$candidate"
+
   if nginx -t && systemctl reload nginx; then
     ok "Nginx reloaded (backup: $backup)"
   else
     cp -a "$backup" "$real_ng"
-    systemctl reload nginx || true
-    err "Nginx reload failed; rolled back from $backup"
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+    err "Nginx test/reload failed; rolled back from $backup"
     echo "$snippet"
+    warn "$(t 'No changes were made to the Nginx configuration.' 'Изменений в конфигурацию Nginx не было.')"
   fi
 }
 
 deploy_files_and_perms() {
   mkdir -p "$APP_DIR" "$LOGS_DIR" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
   local f
-  for f in i18n.py daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt; do
+  for f in i18n.py daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh; do
     if [[ -f "$SRC_DIR/$f" ]]; then
       cp -f "$SRC_DIR/$f" "$APP_DIR/$f"
     fi
   done
+  if [[ -f "$APP_DIR/install.sh" ]]; then
+    chmod 0755 "$APP_DIR/install.sh"
+  fi
   chown -R root:root "$APP_DIR"
   chmod 0755 "$APP_DIR"
   chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
@@ -903,16 +1034,25 @@ setup_venv() {
 collect_env() {
   load_env_safe "$APP_DIR/.env"
   local nd_url nd_user nd_pass lb_user lb_token web_user web_pass web_port
+  nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
   while true; do
-    nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
     nd_user="$(ask "Navidrome user" "${ND_USER:-admin}")"
     nd_pass="$(ask_secret "Navidrome password" "${ND_PASS:-}")"
-    lb_user="$(ask "ListenBrainz user" "${LISTENBRAINZ_USER:-}")"
-    lb_token="$(ask_secret "ListenBrainz token" "${LISTENBRAINZ_TOKEN:-}")"
-    if check_api_credentials "$nd_url" "$nd_user" "$nd_pass" "$lb_token"; then
+    if check_navidrome_credentials "$nd_url" "$nd_user" "$nd_pass"; then
       break
     fi
-    if ! ask_yn "$(t 'Retry credentials?' 'Повторить ввод данных?')" "y"; then
+    if ! ask_yn "$(t 'Retry Navidrome credentials?' 'Повторить ввод данных Navidrome?')" "y"; then
+      break
+    fi
+  done
+
+  lb_user="$(ask "ListenBrainz user" "${LISTENBRAINZ_USER:-}")"
+  while true; do
+    lb_token="$(ask_secret "ListenBrainz token" "${LISTENBRAINZ_TOKEN:-}")"
+    if check_listenbrainz_token "$lb_token"; then
+      break
+    fi
+    if ! ask_yn "$(t 'Retry ListenBrainz token?' 'Повторить ввод токена ListenBrainz?')" "y"; then
       break
     fi
   done
@@ -922,8 +1062,9 @@ collect_env() {
   web_port="$(ask "Web UI port" "${WEB_PORT:-8765}")"
 
   local ua_url ua_email mb_ua
-  ua_url="$(ask "Site URL (for MusicBrainz User-Agent)" "https://example.com")"
-  ua_email="$(ask "Contact email (for MusicBrainz User-Agent)" "admin@example.com")"
+  ua_url="$(ask "$(t 'Site URL (recommended by MusicBrainz API User-Agent)' 'Адрес сайта (по рекомендациям MusicBrainz API User-Agent)')" "${SITE_URL:-https://example.com}")"
+  ua_email="$(ask "$(t 'Contact email (recommended by MusicBrainz API User-Agent)' 'Контактный email (по рекомендациям MusicBrainz API User-Agent)')" "admin@example.com")"
+  SITE_URL_INPUT="${ua_url%/}"
   mb_ua="DailyDiscoveryYadal/1.0 (${ua_url}; ${ua_email})"
 
   local nc_enabled="0" nc_occ="" nc_user="${NEXTCLOUD_USER:-}"
@@ -944,11 +1085,11 @@ collect_env() {
   fi
 
   local music_root="${MUSIC_ROOT:-/srv/music}"
-  music_root="$(ask "$(t "Music library directory" "Директория с музыкальной библиотекой")" "$music_root")"
+  music_root="$(ask_path "$(t "Music library directory" "Директория с музыкальной библиотекой")" "$music_root")"
   local discovery_dir various_dir various_albums_dir
-  discovery_dir="$(ask "$(t "DailyDiscovery directory" "Директория DailyDiscovery")" "${DISCOVERY_DIR:-$music_root/DailyDiscovery}")"
-  various_dir="$(ask "$(t "Various directory" "Директория Various")" "${VARIOUS_DIR:-$music_root/Various}")"
-  various_albums_dir="$(ask "$(t "Various Albums directory" "Директория Various Albums")" "${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}")"
+  discovery_dir="$(ask_path "$(t "DailyDiscovery directory" "Директория DailyDiscovery")" "${DISCOVERY_DIR:-$music_root/DailyDiscovery}")"
+  various_dir="$(ask_path "$(t "Various directory" "Директория Various")" "${VARIOUS_DIR:-$music_root/Various}")"
+  various_albums_dir="$(ask_path "$(t "Various Albums directory" "Директория Various Albums")" "${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}")"
 
   local audio_quality
   audio_quality="$(choose_yadal_quality "${YADAL_QUALITY:-hi-res}")"
@@ -956,7 +1097,7 @@ collect_env() {
 
   export SVC_USER UI_LANG LANG="$SYS_LOCALE" LC_ALL="$SYS_LOCALE"
   export NAVIDROME_URL="$nd_url" ND_USER="$nd_user" ND_PASS="$nd_pass"
-  export LISTENBRAINZ_USER="$lb_user" LISTENBRAINZ_TOKEN="$lb_token" MB_USER_AGENT="$mb_ua"
+  export LISTENBRAINZ_USER="$lb_user" LISTENBRAINZ_TOKEN="$lb_token" MB_USER_AGENT="$mb_ua" SITE_URL="$SITE_URL_INPUT"
   export WEB_USER="$web_user" WEB_PASS="$web_pass" WEB_PORT="$web_port"
   export YADAL_BIN="$YADAL_BIN_SELECTED" YADAL_QUALITY="$audio_quality" TIDAL_COUNTRY="${TIDAL_COUNTRY:-US}"
   export NEXTCLOUD_ENABLED="$nc_enabled" NEXTCLOUD_OCC_CMD="$nc_occ" NEXTCLOUD_USER="$nc_user"
@@ -974,6 +1115,22 @@ collect_env() {
   configure_nginx_flow "$web_port"
   echo "Summary: .env=$APP_DIR/.env (secrets: ND_PASS, WEB_PASS, LISTENBRAINZ_TOKEN)"
   echo "Services: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
+}
+
+install_logrotate() {
+  cat > /etc/logrotate.d/daily-discovery <<EOF
+${LOGS_DIR}/*.log {
+    monthly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 ${SVC_USER} ${SVC_GROUP}
+}
+EOF
+  ok "$(t 'Configured logrotate (monthly, 12 archives)' 'Настроен logrotate (раз в месяц, 12 архивов)')"
 }
 
 install_units_and_cron() {
@@ -1031,6 +1188,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+  install_logrotate
   systemctl daemon-reload
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
   systemctl restart discovery-web.service
@@ -1057,6 +1215,28 @@ EOF
       rm -f "$tmp_cron"
     fi
   fi
+}
+
+print_final_summary() {
+  load_env_safe "$APP_DIR/.env"
+  local base_url="${SITE_URL:-$SITE_URL_INPUT}"
+  base_url="${base_url%/}"
+  WEB_UI_URL="${base_url}/run/updatedailydiscovery/"
+
+  log "$(t 'Installation summary' 'Итоговая сводка установки')"
+  echo "1. $(t 'Created systemd services:' 'Созданные службы systemd:')"
+  echo "   - discovery-web.service"
+  echo "   - discovery-mb-prefetch.service"
+  echo "   - discovery-mb-prefetch.timer"
+  echo "2. $(t 'Web UI URL:' 'Ссылка на веб-морду:')"
+  echo "   - ${WEB_UI_URL}"
+  echo "3. $(t 'Management commands:' 'Команды управления (install.sh):')"
+  echo "   - sudo ${APP_DIR}/install.sh --check"
+  echo "   - sudo ${APP_DIR}/install.sh --dry-run"
+  echo "   - sudo ${APP_DIR}/install.sh --update"
+  echo "   - sudo ${APP_DIR}/install.sh --reconfigure"
+  echo "   - sudo ${APP_DIR}/install.sh --lang en|ru"
+  echo "   - sudo ${APP_DIR}/install.sh --remove"
 }
 
 if [[ "$MODE" == "check" ]]; then
@@ -1104,11 +1284,13 @@ if [[ "$MODE" == "install" ]]; then
   collect_env
   install_units_and_cron
   cleanup_yadal_build_env
+  print_final_summary
   if ask_yn "$(t 'Run read-only --dry-run check now?' 'Запустить проверку --dry-run прямо сейчас?')" "y"; then
     sudo -u "$SVC_USER" "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run || true
     echo "Repeat later: sudo -u $SVC_USER $APP_DIR/venv/bin/python $APP_DIR/daily_discovery.py --dry-run"
   fi
 elif [[ "$MODE" == "update" ]]; then
+  fetch_github_update_src
   detect_previous_service_user
   SVC_USER="${PREV_SVC_USER:-navidrome}"
   SVC_GROUP="$(id -gn "$SVC_USER")"
@@ -1116,11 +1298,13 @@ elif [[ "$MODE" == "update" ]]; then
   deploy_files_and_perms
   setup_venv
   install_units_and_cron
+  print_final_summary
 elif [[ "$MODE" == "reconfigure" ]]; then
   choose_service_user
   ensure_system_locale "$UI_LANG"
   collect_env
   deploy_files_and_perms
   install_units_and_cron
+  print_final_summary
 fi
 ok "Done."
