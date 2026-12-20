@@ -331,7 +331,6 @@ if target.exists():
 
 key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 ex_lines = example.read_text(encoding="utf-8", errors="replace").splitlines()
-existing_keys_before = set()
 new_items = []
 pending_comment = ""
 
@@ -355,8 +354,13 @@ for raw in ex_lines:
 print(json.dumps(new_items, ensure_ascii=False))
 PY
 )"
+
   local count
-  count="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$missing_json")"
+  count="$(python3 - "$missing_json" <<'PY'
+import json, sys
+print(len(json.loads(sys.argv[1])))
+PY
+)"
   if [[ "$count" -eq 0 ]]; then
     ok "$(t ".env synced with .env.example (no manual fields missing)" ".env синхронизирован с .env.example (новых ручных полей нет)")"
     return 0
@@ -389,7 +393,12 @@ PY
         ;;
     esac
     export "$k=$val"
-  done < <(python3 -c 'import json,sys; [print(f"{i[\"key\"]}\t{i[\"default\"]}\t{i[\"desc\"]}") for i in json.loads(sys.argv[1])]' "$missing_json")
+  done < <(python3 - "$missing_json" <<'PY'
+import json, sys
+for i in json.loads(sys.argv[1]):
+    print(f"{i['key']}\t{i['default']}\t{i['desc']}")
+PY
+)
 
   write_env_file "$target"
   chown "$SVC_USER:$SVC_GROUP" "$target"
