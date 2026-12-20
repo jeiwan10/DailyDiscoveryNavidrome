@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
     --remove)          MODE="remove"; shift ;;
     --lang)            MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
     --screen-wrapped)  SCREEN_WRAP_DONE=1; shift ;;
-    *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --remove | --lang <en|de|es|ru|uk|zh|ja>]"; exit 1 ;;
+    *) echo "Usage: $0 [--check | --dry-run | --update | --reconfigure | --remove | --lang <en|ru>]"; exit 1 ;;
   esac
 done
 
@@ -41,30 +41,75 @@ ok()   { printf "\033[1;32m[OK]\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[WARN]\033[0m %s\n" "$*"; }
 err()  { printf "\033[1;31m[ERR]\033[0m %s\n" "$*" >&2; }
 
+read_tty() {
+  local prompt="$1" silent="${2:-0}" out=""
+  if [[ -r /dev/tty ]]; then
+    if [[ "$silent" -eq 1 ]]; then
+      read -r -s -p "$prompt" out < /dev/tty || true
+      echo >&2
+    else
+      read -r -p "$prompt" out < /dev/tty || true
+    fi
+  else
+    if [[ "$silent" -eq 1 ]]; then
+      read -r -s -p "$prompt" out || true
+      echo >&2
+    else
+      read -r -p "$prompt" out || true
+    fi
+  fi
+  printf "%s" "$out"
+}
+
 ask() {
   local prompt="$1" default="${2:-}" var
-  if [[ -n "$default" ]]; then read -r -p "$prompt [$default]: " var || true; echo "${var:-$default}"
-  else read -r -p "$prompt: " var || true; echo "$var"; fi
+  if [[ -n "$default" ]]; then
+    var="$(read_tty "$prompt [$default]: " 0)"
+    printf "%s\n" "${var:-$default}"
+  else
+    var="$(read_tty "$prompt: " 0)"
+    printf "%s\n" "$var"
+  fi
 }
+
 ask_secret() {
   local prompt="$1" default="${2:-}" var
-  if [[ -n "$default" ]]; then read -r -s -p "$prompt [Enter = keep]: " var || true; echo >&2; echo "${var:-$default}"
-  else read -r -s -p "$prompt: " var || true; echo >&2; echo "$var"; fi
+  if [[ -n "$default" ]]; then
+    var="$(read_tty "$prompt [Enter = keep]: " 1)"
+    printf "%s\n" "${var:-$default}"
+  else
+    var="$(read_tty "$prompt: " 1)"
+    printf "%s\n" "$var"
+  fi
 }
+
 ask_yn() {
   local prompt="$1" default="${2:-y}" ans hint="[Y/n]"
-  [[ "$default" == "n" ]] && hint="[y/N]"
-  read -r -p "$prompt $hint: " ans || true
+  if [[ "$default" == "n" ]]; then
+    hint="[y/N]"
+  fi
+  ans="$(read_tty "$prompt $hint: " 0)"
   ans="${ans:-$default}"
   [[ "$ans" =~ ^[YyДд]$ ]]
 }
 
 detect_distro() {
   PKG_MGR="unknown"
-  if [[ -f /etc/os-release ]]; then . /etc/os-release; OS_ID="${ID:-unknown}"; OS_LIKE="${ID_LIKE:-}"; else OS_ID="unknown"; OS_LIKE=""; fi
-  if command -v apt-get >/dev/null 2>&1; then PKG_MGR="apt"
-  elif command -v pacman >/dev/null 2>&1; then PKG_MGR="pacman"
-  elif command -v dnf >/dev/null 2>&1; then PKG_MGR="dnf"; fi
+  OS_ID="unknown"
+  OS_LIKE=""
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    OS_ID="${ID:-unknown}"
+    OS_LIKE="${ID_LIKE:-}"
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    PKG_MGR="apt"
+  elif command -v pacman >/dev/null 2>&1; then
+    PKG_MGR="pacman"
+  elif command -v dnf >/dev/null 2>&1; then
+    PKG_MGR="dnf"
+  fi
 }
 
 detect_repo_url() {
@@ -75,8 +120,7 @@ detect_repo_url() {
 
 map_sys_locale() {
   case "$1" in
-    de) echo "de_DE.UTF-8" ;; es) echo "es_ES.UTF-8" ;; ru) echo "ru_RU.UTF-8" ;;
-    uk) echo "uk_UA.UTF-8" ;; zh) echo "zh_CN.UTF-8" ;; ja) echo "ja_JP.UTF-8" ;;
+    ru) echo "ru_RU.UTF-8" ;;
     *)  echo "C.UTF-8" ;;
   esac
 }
@@ -84,41 +128,66 @@ map_sys_locale() {
 ensure_system_locale() {
   local lang="$1"
   SYS_LOCALE="$(map_sys_locale "$lang")"
-  [[ "$lang" == "en" ]] && return 0
-  command -v locale >/dev/null 2>&1 && locale -a 2>/dev/null | grep -iqE "^${SYS_LOCALE%.UTF-8}\.utf-?8$" && return 0
+  if [[ "$lang" == "en" ]]; then
+    return 0
+  fi
+  if command -v locale >/dev/null 2>&1 && locale -a 2>/dev/null | grep -iqE "^ru_RU\.utf-?8$"; then
+    return 0
+  fi
   case "$PKG_MGR" in
     apt)
       apt-get install -y locales >/dev/null 2>&1 || true
       if [[ -f /etc/locale.gen ]]; then
-        sed -i "s/^# *\(${SYS_LOCALE} UTF-8\)/\1/" /etc/locale.gen || true
-        grep -q "^${SYS_LOCALE} UTF-8" /etc/locale.gen || echo "${SYS_LOCALE} UTF-8" >> /etc/locale.gen
-        locale-gen "$SYS_LOCALE" || locale-gen || true
-      fi ;;
-    dnf) dnf install -y "glibc-langpack-${lang}" || true ;;
+        sed -i "s/^# *\(ru_RU.UTF-8 UTF-8\)/\1/" /etc/locale.gen || true
+        if ! grep -q "^ru_RU.UTF-8 UTF-8" /etc/locale.gen; then
+          echo "ru_RU.UTF-8 UTF-8" >> /etc/locale.gen
+        fi
+        locale-gen ru_RU.UTF-8 || locale-gen || true
+      fi
+      ;;
+    dnf)
+      dnf install -y glibc-langpack-ru || true
+      ;;
   esac
 }
 
 choose_language() {
   local current="en"
   if [[ -f "$APP_DIR/.env" ]]; then
-    current="$(grep -E '^UI_LANG=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- || echo en)"
+    local env_lang
+    env_lang="$(grep -E '^UI_LANG=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    if [[ "$env_lang" == "ru" || "$env_lang" == "en" ]]; then
+      current="$env_lang"
+    fi
   fi
-  echo "1) en  2) de  3) es  4) ru  5) uk  6) zh  7) ja"
+  echo "1) en — English"
+  echo "2) ru — Русский"
   local choice
   choice="$(ask "Language / Язык" "$current")"
   case "$choice" in
-    1|en) UI_LANG="en" ;; 2|de) UI_LANG="de" ;; 3|es) UI_LANG="es" ;;
-    4|ru) UI_LANG="ru" ;; 5|uk) UI_LANG="uk" ;; 6|zh) UI_LANG="zh" ;; 7|ja) UI_LANG="ja" ;;
-    *) UI_LANG="en" ;;
+    2|ru) UI_LANG="ru" ;;
+    *)    UI_LANG="en" ;;
   esac
   SYS_LOCALE="$(map_sys_locale "$UI_LANG")"
 }
 
 maybe_wrap_in_screen() {
-  [[ "$MODE" != "install" || "$SCREEN_WRAP_DONE" -eq 1 ]] && return 0
-  [[ -n "${STY:-}" || -n "${TMUX:-}" || ! -t 0 ]] && return 0
-  if ask_yn "Launch in screen to survive SSH disconnects? / Запустить в screen?" "y"; then
-    command -v screen >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y screen; }
+  if [[ "$MODE" != "install" || "$SCREEN_WRAP_DONE" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ -n "${STY:-}" || -n "${TMUX:-}" || ! -r /dev/tty ]]; then
+    return 0
+  fi
+  local q="Launch in screen to survive SSH disconnects? / Запустить в screen?"
+  if ask_yn "$q" "y"; then
+    if ! command -v screen >/dev/null 2>&1; then
+      case "$PKG_MGR" in
+        apt)    apt-get update -qq && apt-get install -y screen ;;
+        pacman) pacman -Sy --noconfirm --needed screen ;;
+        dnf)    dnf install -y screen ;;
+        *)      warn "screen unavailable; continuing directly"; return 0 ;;
+      esac
+    fi
     echo "Reconnect: screen -r daily_discovery_install"
     exec screen -S daily_discovery_install "$0" "${ORIG_ARGS[@]}" --screen-wrapped
   fi
@@ -128,42 +197,99 @@ detect_previous_service_user() {
   PREV_SVC_USER=""
   PREV_SVC_GROUP=""
   if [[ -f /etc/systemd/system/discovery-web.service ]]; then
-    PREV_SVC_USER="$(awk -F= '/^User=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]')"
-    PREV_SVC_GROUP="$(awk -F= '/^Group=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]')"
+    PREV_SVC_USER="$(awk -F= '/^User=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]' || true)"
+    PREV_SVC_GROUP="$(awk -F= '/^Group=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]' || true)"
   fi
   if [[ -z "$PREV_SVC_USER" && -f "$APP_DIR/.env" ]]; then
     PREV_SVC_USER="$(grep -E '^SVC_USER=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
   fi
-  [[ -n "$PREV_SVC_USER" && -z "$PREV_SVC_GROUP" ]] && PREV_SVC_GROUP="$(id -gn "$PREV_SVC_USER" 2>/dev/null || echo "$PREV_SVC_USER")"
+  if [[ -n "$PREV_SVC_USER" && -z "$PREV_SVC_GROUP" ]]; then
+    PREV_SVC_GROUP="$(id -gn "$PREV_SVC_USER" 2>/dev/null || echo "$PREV_SVC_USER")"
+  fi
 }
 
 choose_service_user() {
   detect_previous_service_user
   local default_user="${PREV_SVC_USER:-navidrome}"
-  id "$default_user" >/dev/null 2>&1 || default_user="www-data"
+  if ! id "$default_user" >/dev/null 2>&1; then
+    if id "www-data" >/dev/null 2>&1; then
+      default_user="www-data"
+    else
+      default_user="root"
+    fi
+  fi
+
   local users
-  users="$(awk -F: '$3>=100 && $3<65534 {printf "%s ", $1}' /etc/passwd)"
-  echo "Users: $users"
+  users="$(awk -F: '$3>=100 && $3<65534 {printf "%s ", $1}' /etc/passwd || true)"
+  if [[ "$UI_LANG" == "ru" ]]; then
+    log "Выбор пользователя службы"
+    [[ -n "$users" ]] && echo "Пользователи: $users"
+  else
+    log "Service user selection"
+    [[ -n "$users" ]] && echo "Users: $users"
+  fi
+
   local chosen
-  chosen="$(ask "Service user" "$default_user")"
-  id "$chosen" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$chosen"
-  SVC_USER="$chosen"
-  SVC_GROUP="$(id -gn "$SVC_USER")"
-  [[ -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]] && USER_CHANGED=1 || USER_CHANGED=0
+  while true; do
+    if [[ "$UI_LANG" == "ru" ]]; then
+      chosen="$(ask "Пользователь службы" "$default_user")"
+    else
+      chosen="$(ask "Service user" "$default_user")"
+    fi
+    chosen="$(printf "%s" "$chosen" | tr -d '[:space:]')"
+    [[ -z "$chosen" ]] && continue
+    if id "$chosen" >/dev/null 2>&1; then
+      SVC_USER="$chosen"
+      SVC_GROUP="$(id -gn "$SVC_USER")"
+      break
+    fi
+    local create_q="Create system user '$chosen'?"
+    [[ "$UI_LANG" == "ru" ]] && create_q="Создать системного пользователя '$chosen'?"
+    if ask_yn "$create_q" "n"; then
+      useradd --system --no-create-home --shell /usr/sbin/nologin "$chosen"
+      SVC_USER="$chosen"
+      SVC_GROUP="$(id -gn "$SVC_USER")"
+      break
+    fi
+  done
+
+  if [[ -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]]; then
+    USER_CHANGED=1
+  else
+    USER_CHANGED=0
+  fi
+  ok "User: ${SVC_USER}:${SVC_GROUP}"
 }
 
 run_check() {
   detect_previous_service_user
-  [[ -f "$APP_DIR/.env" ]] && { set -a; . "$APP_DIR/.env"; set +a; }
+  if [[ -f "$APP_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$APP_DIR/.env"
+    set +a
+  fi
   local port="${WEB_PORT:-8765}"
   echo "Service user: ${PREV_SVC_USER:-none}"
-  systemctl is-active discovery-web.service 2>/dev/null || true
+  echo "discovery-web.service: $(systemctl is-active discovery-web.service 2>/dev/null || echo unknown)"
   systemctl show -p ActiveState,Result discovery-mb-prefetch.service 2>/dev/null || true
   systemctl list-timers --no-pager discovery-mb-prefetch.timer 2>/dev/null || true
   echo "Log path: $LOGS_DIR/daily_discovery.log"
-  [[ -f "$APP_DIR/mb_cache.json" ]] && echo "Cache: present ($(stat -c %y "$APP_DIR/mb_cache.json" 2>/dev/null || true))" || echo "Cache: missing"
-  command -v "${YADAL_BIN:-/usr/local/bin/yadal}" >/dev/null 2>&1 && echo "yadal: ok" || echo "yadal: missing"
-  ss -tln 2>/dev/null | grep -q ":${port} " && echo "Port ${port}: listening" || echo "Port ${port}: closed"
+  if [[ -f "$APP_DIR/mb_cache.json" ]]; then
+    echo "Cache: present ($(stat -c %y "$APP_DIR/mb_cache.json" 2>/dev/null || true))"
+  else
+    echo "Cache: missing"
+  fi
+  if command -v "${YADAL_BIN:-/usr/local/bin/yadal}" >/dev/null 2>&1; then
+    echo "yadal: ok"
+  else
+    echo "yadal: missing"
+  fi
+  if ss -tln 2>/dev/null | grep -q ":${port} "; then
+    echo "Port ${port}: listening"
+  else
+    echo "Port ${port}: closed"
+  fi
   exit 0
 }
 
@@ -172,20 +298,23 @@ run_remove() {
     err "Run as root: sudo $0 --remove"
     exit 1
   fi
-
   detect_previous_service_user
   local target_user="${PREV_SVC_USER:-navidrome}"
+  local music_root_hint="not set"
+  if [[ -f "$APP_DIR/.env" ]]; then
+    music_root_hint="$(grep -E '^MUSIC_ROOT=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- || echo "not set")"
+  fi
 
-  log "Удаление Daily Discovery / Remove Daily Discovery"
-  echo "Будет удалено / Will be removed:"
+  log "Remove Daily Discovery / Удаление Daily Discovery"
+  echo "Will be removed / Будет удалено:"
   echo "  - systemd: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
-  echo "  - cron: задача daily_discovery.py у пользователя '${target_user}'"
-  echo "  - каталог приложения: ${APP_DIR} (включая .env, логи, кэш и venv)"
-  echo "  - музыка (${MUSIC_ROOT:-не указан}) и конфиги Nginx затронуты НЕ будут."
+  echo "  - cron: daily_discovery.py for '${target_user}'"
+  echo "  - directory: ${APP_DIR} (.env, logs, cache, venv)"
+  echo "  - untouched: music (${music_root_hint}), Nginx configs, ${HTPASSWD_FILE}"
   echo
 
-  if ! ask_yn "Точно удалить Daily Discovery? / Are you sure you want to remove Daily Discovery?" "n"; then
-    warn "Удаление отменено / Removal cancelled."
+  if ! ask_yn "Confirm removal? / Подтвердить удаление?" "n"; then
+    warn "Cancelled / Отменено."
     exit 0
   fi
 
@@ -197,7 +326,7 @@ run_remove() {
   systemctl daemon-reload
 
   if id "$target_user" >/dev/null 2>&1; then
-    local tmp_cron old_cron
+    local old_cron tmp_cron
     if old_cron="$(crontab -u "$target_user" -l 2>/dev/null)"; then
       tmp_cron="$(mktemp)"
       printf "%s\n" "$old_cron" | grep -vE '^\S+ \S+ \S+ \S+ \S+ .*daily_discovery\.py' > "$tmp_cron" || true
@@ -207,29 +336,20 @@ run_remove() {
         crontab -u "$target_user" -r 2>/dev/null || true
       fi
       rm -f "$tmp_cron"
-      ok "Cron очищен для ${target_user}"
     fi
   fi
 
-  if [[ -d "$APP_DIR" ]]; then
-    rm -rf "$APP_DIR"
-    ok "Удалён каталог ${APP_DIR}"
-  fi
-  rm -f /tmp/daily_discovery.lock
+  rm -rf "$APP_DIR" /tmp/daily_discovery.lock
 
-  if [[ -f /usr/local/bin/yadal ]] && ask_yn "Удалить бинарник /usr/local/bin/yadal?" "n"; then
+  if [[ -f /usr/local/bin/yadal ]] && ask_yn "Remove /usr/local/bin/yadal? / Удалить бинарник yadal?" "n"; then
     rm -f /usr/local/bin/yadal
-    ok "Удалён /usr/local/bin/yadal"
   fi
-
-  echo
-  ok "Готово. Если добавляли блок в Nginx, удалите участок '# --- Daily Discovery BEGIN ---' ... '# --- Daily Discovery END ---' и выполните 'sudo nginx -t && sudo systemctl reload nginx'."
+  ok "Removed."
   exit 0
 }
 
 check_api_credentials() {
-  local nd_url="$1" nd_user="$2" nd_pass="$3" lb_user="$4" lb_token="$5"
-  local code
+  local nd_url="$1" nd_user="$2" nd_pass="$3" lb_user="$4" lb_token="$5" code
   code="$(curl -s -o /dev/null -w '%{http_code}' "${nd_url%/}/rest/ping.view?u=${nd_user}&p=${nd_pass}&v=1.16.1&c=DailyDiscovery&f=json" || echo 000)"
   if [[ "$code" == "403" || "$code" == "401" ]]; then
     warn "Navidrome API returned HTTP $code"
@@ -254,10 +374,14 @@ acquire_yadal_binary() {
     aarch64) pkg_arch="arm64" ;;
     *)       pkg_arch="$arch" ;;
   esac
-  if command -v yadal >/dev/null 2>&1 && ask_yn "Use existing yadal at $(command -v yadal)?" "y"; then
-    YADAL_BIN_SELECTED="$(command -v yadal)"
-    return 0
+
+  if command -v yadal >/dev/null 2>&1; then
+    if ask_yn "Use existing yadal at $(command -v yadal)? / Использовать найденный yadal?" "y"; then
+      YADAL_BIN_SELECTED="$(command -v yadal)"
+      return 0
+    fi
   fi
+
   while true; do
     url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
     tmp_bin="$(mktemp)"
@@ -270,21 +394,48 @@ acquire_yadal_binary() {
     fi
     rm -f "$tmp_bin"
     warn "Failed to download yadal from $url"
-    echo "1) Enter custom repo URL  2) Specify local binary path  3) Build from source  4) Skip"
+    echo "1) Custom repo URL  2) Local binary path  3) Build from source  4) Skip"
     local choice
     choice="$(ask "Option [1-4]" "3")"
     case "$choice" in
-      1) REPO_URL="$(ask "Repository URL" "$REPO_URL")" ;;
+      1)
+        REPO_URL="$(ask "Repository URL" "$REPO_URL")"
+        ;;
       2)
         local p
         p="$(ask "Path to yadal binary" "")"
-        if [[ -x "$p" ]]; then install -m 0755 "$p" /usr/local/bin/yadal; YADAL_BIN_SELECTED="/usr/local/bin/yadal"; return 0; fi
+        if [[ -x "$p" ]]; then
+          install -m 0755 "$p" /usr/local/bin/yadal
+          YADAL_BIN_SELECTED="/usr/local/bin/yadal"
+          return 0
+        fi
         ;;
       3)
-        for pkg in build-essential pkg-config libssl-dev; do
-          dpkg -s "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
-        done
-        [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && apt-get install -y "${INSTALLED_BUILD_PKGS[@]}"
+        if [[ "$UI_LANG" == "ru" ]]; then
+          warn "Сборка yadal из исходников: установит пакеты сборки, rustup (--profile minimal) и скомпилирует релизный бинарник."
+        else
+          warn "Building yadal from source: installs build tools, rustup (--profile minimal), and compiles release binary."
+        fi
+        case "$PKG_MGR" in
+          apt)
+            local pkg
+            for pkg in build-essential pkg-config libssl-dev; do
+              dpkg -s "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
+            done
+            if [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]]; then
+              apt-get install -y "${INSTALLED_BUILD_PKGS[@]}"
+            fi
+            ;;
+          dnf)
+            local pkg
+            for pkg in gcc gcc-c++ make pkgconfig openssl-devel; do
+              rpm -q "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
+            done
+            if [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]]; then
+              dnf install -y "${INSTALLED_BUILD_PKGS[@]}"
+            fi
+            ;;
+        esac
         if ! command -v cargo >/dev/null 2>&1; then
           INSTALLED_RUSTUP=1
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
@@ -296,16 +447,26 @@ acquire_yadal_binary() {
         YADAL_BUILT_BY_SCRIPT=1
         return 0
         ;;
-      4) return 0 ;;
+      4)
+        return 0
+        ;;
     esac
   done
 }
 
 cleanup_yadal_build_env() {
-  [[ "$YADAL_BUILT_BY_SCRIPT" -eq 0 && "$INSTALLED_RUSTUP" -eq 0 && ${#INSTALLED_BUILD_PKGS[@]} -eq 0 ]] && return 0
+  if [[ "$YADAL_BUILT_BY_SCRIPT" -eq 0 && "$INSTALLED_RUSTUP" -eq 0 && ${#INSTALLED_BUILD_PKGS[@]} -eq 0 ]]; then
+    return 0
+  fi
   if ask_yn "Clean up yadal build environment? / Очистить окружение сборки yadal?" "y"; then
-    [[ "$INSTALLED_RUSTUP" -eq 1 ]] && { rustup self uninstall -y || true; rm -rf "$HOME/.rustup" "$HOME/.cargo"; }
-    [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && { apt-get purge -y "${INSTALLED_BUILD_PKGS[@]}" || true; apt-get autoremove -y || true; }
+    if [[ "$INSTALLED_RUSTUP" -eq 1 ]]; then
+      rustup self uninstall -y || true
+      rm -rf "$HOME/.rustup" "$HOME/.cargo"
+    fi
+    if [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 && "$PKG_MGR" == "apt" ]]; then
+      apt-get purge -y "${INSTALLED_BUILD_PKGS[@]}" || true
+      apt-get autoremove -y || true
+    fi
   fi
 }
 
@@ -366,13 +527,15 @@ EOF
     echo "$snippet"
     return 0
   fi
-  local ng_file
+  local ng_file real_ng
   ng_file="$(ask "Nginx site file" "/etc/nginx/sites-enabled/default")"
-  local real_ng
   real_ng="$(readlink -f "$ng_file" 2>/dev/null || echo "$ng_file")"
-  local matches
-  matches="$(grep -n 'server_name' "$real_ng" || true)"
-  echo "$matches"
+  if [[ ! -f "$real_ng" ]]; then
+    warn "Nginx file not found: $real_ng"
+    echo "$snippet"
+    return 0
+  fi
+  grep -n 'server_name' "$real_ng" || true
   local backup_dir="/var/backups/daily_discovery"
   mkdir -p "$backup_dir"
   local backup="$backup_dir/$(basename "$real_ng").$(date +%Y%m%d_%H%M%S).bak"
@@ -383,7 +546,8 @@ p, snippet = pathlib.Path(sys.argv[1]), sys.argv[2]
 txt = p.read_text(encoding="utf-8")
 txt = re.sub(r"# --- Daily Discovery BEGIN ---.*?# --- Daily Discovery END ---\n?", "", txt, flags=re.S)
 idx = txt.rfind("}")
-if idx == -1: sys.exit(2)
+if idx == -1:
+    sys.exit(2)
 p.write_text(txt[:idx] + "\n" + snippet + "\n" + txt[idx:], encoding="utf-8")
 PY
   if nginx -t && systemctl reload nginx; then
@@ -398,15 +562,24 @@ PY
 
 deploy_files_and_perms() {
   mkdir -p "$APP_DIR" "$LOGS_DIR" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
+  local f
   for f in i18n.py daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt; do
-    [[ -f "$SRC_DIR/$f" ]] && cp -f "$SRC_DIR/$f" "$APP_DIR/$f"
+    if [[ -f "$SRC_DIR/$f" ]]; then
+      cp -f "$SRC_DIR/$f" "$APP_DIR/$f"
+    fi
   done
   chown -R root:root "$APP_DIR"
   chmod 0755 "$APP_DIR"
   chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
-  [[ -f "$APP_DIR/.env" ]] && { chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"; }
+  if [[ -f "$APP_DIR/.env" ]]; then
+    chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
+    chmod 0600 "$APP_DIR/.env"
+  fi
   for f in "$APP_DIR/discovery_state.json" "$APP_DIR/discovery_blacklist.json" "$APP_DIR/mb_cache.json"; do
-    [[ -f "$f" ]] && { chown "$SVC_USER:$SVC_GROUP" "$f"; chmod 0660 "$f"; }
+    if [[ -f "$f" ]]; then
+      chown "$SVC_USER:$SVC_GROUP" "$f"
+      chmod 0660 "$f"
+    fi
   done
 }
 
@@ -487,14 +660,23 @@ EOF
     if old_cron="$(crontab -u "$PREV_SVC_USER" -l 2>/dev/null)"; then
       tmp_cron="$(mktemp)"
       printf "%s\n" "$old_cron" | grep -vE '^\S+ \S+ \S+ \S+ \S+ .*daily_discovery\.py' > "$tmp_cron" || true
-      if [[ -s "$tmp_cron" ]]; then crontab -u "$PREV_SVC_USER" "$tmp_cron"; else crontab -u "$PREV_SVC_USER" -r 2>/dev/null || true; fi
+      if [[ -s "$tmp_cron" ]]; then
+        crontab -u "$PREV_SVC_USER" "$tmp_cron"
+      else
+        crontab -u "$PREV_SVC_USER" -r 2>/dev/null || true
+      fi
       rm -f "$tmp_cron"
     fi
   fi
 }
 
 collect_env() {
-  [[ -f "$APP_DIR/.env" ]] && { set -a; . "$APP_DIR/.env"; set +a; }
+  if [[ -f "$APP_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$APP_DIR/.env"
+    set +a
+  fi
   local nd_url nd_user nd_pass lb_user lb_token web_user web_pass web_port
   while true; do
     nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
@@ -502,8 +684,12 @@ collect_env() {
     nd_pass="$(ask_secret "Navidrome password" "${ND_PASS:-}")"
     lb_user="$(ask "ListenBrainz user" "${LISTENBRAINZ_USER:-}")"
     lb_token="$(ask_secret "ListenBrainz token" "${LISTENBRAINZ_TOKEN:-}")"
-    check_api_credentials "$nd_url" "$nd_user" "$nd_pass" "$lb_user" "$lb_token" && break
-    ask_yn "Retry credentials?" "y" || break
+    if check_api_credentials "$nd_url" "$nd_user" "$nd_pass" "$lb_user" "$lb_token"; then
+      break
+    fi
+    if ! ask_yn "Retry credentials?" "y"; then
+      break
+    fi
   done
   web_user="$(ask "Web UI user" "${WEB_USER:-admin}")"
   web_pass="$(ask_secret "Web UI password" "${WEB_PASS:-}")"
@@ -512,8 +698,15 @@ collect_env() {
   ua_url="$(ask "Site URL" "https://example.com")"
   ua_email="$(ask "Contact email" "admin@example.com")"
   mb_ua="DailyDiscoveryYadal/1.0 (${ua_url}; ${ua_email})"
-  local nc_enabled="0" nc_occ="" nc_user="${NEXTCLOUD_USER:-}" nc_disc="${NC_PATH_DISCOVERY:-}" nc_var="${NC_PATH_VARIOUS:-}" nc_var_alb="${NC_PATH_VARIOUS_ALBUMS:-}" nc_music="${NC_PATH_MUSIC:-}"
-  if ask_yn "Enable Nextcloud scan?" "${NEXTCLOUD_ENABLED:+y}"; then
+
+  local nc_enabled="0" nc_occ="" nc_user="${NEXTCLOUD_USER:-}"
+  local nc_disc="${NC_PATH_DISCOVERY:-}" nc_var="${NC_PATH_VARIOUS:-}"
+  local nc_var_alb="${NC_PATH_VARIOUS_ALBUMS:-}" nc_music="${NC_PATH_MUSIC:-}"
+  local nc_default="n"
+  if [[ "${NEXTCLOUD_ENABLED:-0}" == "1" ]]; then
+    nc_default="y"
+  fi
+  if ask_yn "Enable Nextcloud scan?" "$nc_default"; then
     nc_enabled="1"
     nc_occ="$(ask "occ command" "${NEXTCLOUD_OCC_CMD:-php /var/www/nextcloud/occ}")"
     nc_user="$(ask "Nextcloud user" "${NEXTCLOUD_USER:-admin}")"
@@ -522,6 +715,7 @@ collect_env() {
     nc_var="$(ask "Nextcloud path for Various" "$nc_var")"
     nc_var_alb="$(ask "Nextcloud path for Various Albums" "$nc_var_alb")"
   fi
+
   local music_root="${MUSIC_ROOT:-/srv/music}"
   music_root="$(ask "Music root" "$music_root")"
   local discovery_dir="${DISCOVERY_DIR:-$music_root/DailyDiscovery}"
@@ -529,6 +723,7 @@ collect_env() {
   local various_albums_dir="${VARIOUS_ALBUMS_DIR:-$music_root/Various Albums}"
   local audio_quality
   audio_quality="$(ask "yadal quality" "hi-res")"
+
   local tpl_single='{{ album.artists[0] }} - {{ album.title }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
   local tpl_album='{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
   local tpl_music='{{ album.artists[0] }}/{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
@@ -567,7 +762,8 @@ RETENTION_DAYS=${RETENTION_DAYS:-30}
 MB_RETRY_DELAY_MINUTES=${MB_RETRY_DELAY_MINUTES:-15}
 CRON_SLEEP_MAX_SEC=${CRON_SLEEP_MAX_SEC:-129600}
 EOF
-  chmod 0600 "$APP_DIR/.env" && chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
+  chmod 0600 "$APP_DIR/.env"
+  chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
 
   if command -v htpasswd >/dev/null 2>&1 && [[ -n "$web_user" && -n "$web_pass" ]]; then
     mkdir -p "$(dirname "$HTPASSWD_FILE")"
@@ -582,26 +778,47 @@ EOF
   echo "Services: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
 }
 
-[[ "$MODE" == "check" ]] && run_check
-[[ "$MODE" == "remove" ]] && run_remove
-[[ "$MODE" == "dry_run" ]] && { [[ -f "$APP_DIR/.env" ]] && { set -a; . "$APP_DIR/.env"; set +a; }; python3 "$APP_DIR/daily_discovery.py" --dry-run; exit $?; }
+if [[ "$MODE" == "check" ]]; then
+  run_check
+fi
+if [[ "$MODE" == "remove" ]]; then
+  run_remove
+fi
+if [[ "$MODE" == "dry_run" ]]; then
+  if [[ -f "$APP_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$APP_DIR/.env"
+    set +a
+  fi
+  python3 "$APP_DIR/daily_discovery.py" --dry-run
+  exit $?
+fi
 
 choose_language
+detect_distro
 maybe_wrap_in_screen
 
 if [[ "$MODE" == "lang" ]]; then
-  detect_distro
+  case "$UI_LANG_ARG" in
+    en|ru) UI_LANG="$UI_LANG_ARG" ;;
+    *) err "Unsupported language: $UI_LANG_ARG (use en or ru)"; exit 1 ;;
+  esac
   ensure_system_locale "$UI_LANG"
   detect_previous_service_user
-  sed -i "s/^UI_LANG=.*/UI_LANG=${UI_LANG}/" "$APP_DIR/.env"
+  if [[ -f "$APP_DIR/.env" ]]; then
+    sed -i "s/^UI_LANG=.*/UI_LANG=${UI_LANG}/" "$APP_DIR/.env"
+  fi
   systemctl restart discovery-web.service || true
   exit 0
 fi
 
-detect_distro
 if [[ "$MODE" == "install" ]]; then
   choose_service_user
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip ffmpeg curl git util-linux apache2-utils ca-certificates locales
+  if [[ "$PKG_MGR" == "apt" ]]; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip ffmpeg curl git util-linux apache2-utils ca-certificates locales
+  fi
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
@@ -615,7 +832,8 @@ if [[ "$MODE" == "install" ]]; then
   fi
 elif [[ "$MODE" == "update" ]]; then
   detect_previous_service_user
-  SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="$(id -gn "$SVC_USER")"
+  SVC_USER="${PREV_SVC_USER:-navidrome}"
+  SVC_GROUP="$(id -gn "$SVC_USER")"
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
