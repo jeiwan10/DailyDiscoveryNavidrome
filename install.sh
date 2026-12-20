@@ -217,11 +217,6 @@ run_remove() {
   fi
   rm -f /tmp/daily_discovery.lock
 
-  if [[ -f "$HTPASSWD_FILE" ]] && ask_yn "Удалить файл паролей Nginx (${HTPASSWD_FILE})?" "n"; then
-    rm -f "$HTPASSWD_FILE"
-    ok "Удалён ${HTPASSWD_FILE}"
-  fi
-
   if [[ -f /usr/local/bin/yadal ]] && ask_yn "Удалить бинарник /usr/local/bin/yadal?" "n"; then
     rm -f /usr/local/bin/yadal
     ok "Удалён /usr/local/bin/yadal"
