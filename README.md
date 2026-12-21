@@ -1,43 +1,46 @@
-# Daily Discovery
+# Daily Discovery for Navidrome
 
-Automated music discovery and TIDAL download portal built around **Navidrome** (Subsonic API), **ListenBrainz** collaborative filtering, **yadal**, and optional **Nextcloud** `occ` scanning.
-
-## Quick Install
-
-```bash
-git clone https://github.com/jeiwan10/DailyDiscoveryNavidrome.git /tmp/dd_src && cd /tmp/dd_src && chmod +x install.sh && sudo ./install.sh
-```
-
-The installer deploys all application files, configs, and the Python virtual environment into `/opt/daily_discovery`, sets up `systemd` units and `cron`, and optionally configures Nginx + Basic Auth and `yadal` PKCE authentication. Once finished, `/tmp/dd_src` can be removed.
-
-### Other Installer Modes
-
-```bash
-sudo ./install.sh --check          # Dry-run diagnostics (no changes)
-sudo ./install.sh --update         # Update code & units, keep .env/sessions/caches
-sudo ./install.sh --reconfigure    # Re-enter all variables without reinstalling packages
-sudo ./install.sh --lang <code>    # Switch global locale (en|de|es|ru|uk|zh|ja)
-sudo ./install.sh --remove         # Uninstall this slop (only systemd units created by script, cron, directory, NOT REMOVING ANY MUSIC)
-sudo ./install.sh --reniew-session # Re-authentication for yadal 
-```
-
-## Full Documentation
-
-| Language | File |
-| --- | --- |
-| **English** | [README.en.md](docs/README.en.md) |
-| **Русский** | [README.ru.md](docs/README.ru.md) |
+A multi-user music discovery and lossless media management platform for **Navidrome**, powered by **ListenBrainz**, **MusicBrainz**, and modular lossless downloaders (**yadal**, **yamdl**, **gamdl**).
 
 ## Key Features
+- **Multi-User Navidrome SSO:** Any Navidrome user (once enabled by an admin) can sign in, configure their own ListenBrainz account, storage paths, quotas, and downloader credentials.
+- **Rotating Discovery Playlists:** Maintains `Daily Discovery 1..3` (50% local library + 50% ListenBrainz recommendations), plus optional `LB Weekly Exploration` and `LB Weekly Jams`.
+- **Feedback Loop:** Starred tracks in `DailyDiscovery` are safely moved to `Various`; unstarred tracks expire after `RETENTION_DAYS` or FIFO-evict when `quota_gb` is reached.
+- **Modular Lossless Downloaders (with Fallback):**
+  - **TIDAL** via [`yadal`](https://codeberg.org/tomkoid/yadal) (with interactive Web UI PKCE auth)
+  - **Yandex Music** via [`yamdl`](https://github.com/Stmol/yandex-music-downloader) & [`yandex-music-api`](https://github.com/MarshalX/yandex-music-api) (Web UI OAuth Device Flow)
+  - **Apple Music** via [`gamdl`](https://github.com/glomatico/gamdl) (Web UI interactive auth, Widevine/Kotone)
+- **Server-Wide Deduplication:** Indexes local libraries in SQLite; creates hardlinks (`os.link`, Nextcloud-compatible) on the same filesystem, or symlinks/copies across partitions.
+- **Two-Level Library Protection:** Sticky-bit `1775` permissions + SQLite `managed_files` registry guarantees main library files are never deleted.
+- **SQLite & Worker Queue:** Persistent WAL-mode SQLite database (`state/daily_discovery.db`) with automatic migration from legacy JSON files and a non-blocking background job queue.
+- **Retro Web Portal:** Multi-tab Windows XP-style control panel (`en`/`ru`), quota progress bar, token expiry alerts, log filtering, live Debug mode, and system diagnostics.
 
-- **50/50 Rotation:** Maintains three `Daily Discovery` playlists mixing local library tracks with new ListenBrainz / MusicBrainz / TIDAL recommendations.
-- **Feedback Loop:** Moves starred tracks from `DailyDiscovery` to `Various` and removes unliked tracks older than `RETENTION_DAYS`.
-- **Anti-Ban & Caching:** Random delays, batch pauses, download caps, circuit breaker, multi-account session rotation, and a background MusicBrainz cache prefetcher (`mb_prefetch.py`).
-- **Web Control Panel:** Retro desktop-style FastAPI interface with live logs (smart scroll + auto-refresh toggle), 3 `yadal` naming profiles, ZIP export, and 7-language UI + logs.
+## Recent Highlights
+- **Per-User Activation & Pause:** Users (including admins) can activate or stop personal recommendations at any time without deleting files or affecting server-wide tasks.
+- **Unified Media Layout (`yadal` / `yamdl` / `gamdl`):** Consistent `Artist - Title.ext` (flat), `Artist - Album/Track` (`Various Albums` / ZIP), `Artist/Artist - Album/Track` (`music`), plus optional custom folder name for playlists/compilations.
+- **Zero-Quota Mode (`quota_gb = 0`):** Unlimited discovery storage with live server free-space display.
+- **Admin Console Log (`[DL_RAW]`):** Admins see raw downloader stdout/stderr in the Web Log Viewer; regular users see clean status summaries.
 
-## Credits & Disclaimers
+## Quick Installation
+```bash
+git clone https://github.com/jeiwan10/DailyDiscoveryNavidrome.git
+cd DailyDiscoveryNavidrome
+sudo bash install.sh
+```
 
-- Powered by [`yadal`](https://codeberg.org/tomkoid/yadal) by **tomkoid** — huge thanks to the author for the CLI tool and documentation.
-- Also integrates with [Navidrome](https://www.navidrome.org/), [ListenBrainz](https://listenbrainz.org/), [MusicBrainz](https://musicbrainz.org/), and [Nextcloud](https://nextcloud.com/).
-- **Vibe-coded project:** This repository was largely built with AI assistance (it's a slop sorry I've tried). Please review scripts, permissions, and Nginx changes before deploying in production.
-- **Legal notice:** Downloading media from TIDAL may violate TIDAL's Terms of Service or local copyright laws. You are solely responsible for your use of this software.
+## Management Commands (`install.sh`)
+- `sudo /opt/daily_discovery/install.sh --check` — Check services, SQLite DB, cron, and binaries
+- `sudo /opt/daily_discovery/install.sh --dry-run` — Preview playlist rotation without downloading/deleting
+- `sudo /opt/daily_discovery/install.sh --update` — Pull latest from GitHub, create backup (keeps 3), and update
+- `sudo /opt/daily_discovery/install.sh --localupdate` — Update/migrate from current local directory without cloning GitHub (creates backup)
+- `sudo /opt/daily_discovery/install.sh --restore` — Restore from one of the 3 saved backup snapshots
+- `sudo /opt/daily_discovery/install.sh --reconfigure` — Re-run interactive configuration
+- `sudo /opt/daily_discovery/install.sh --reniew-session` — CLI TIDAL PKCE session setup
+- `sudo /opt/daily_discovery/install.sh --lang en|ru` — Switch default UI/service language
+- `sudo /opt/daily_discovery/install.sh --remove` — Uninstall service (never deletes music)
+
+## Documentation & Security
+- [English Documentation](docs/DOCUMENTATION_EN.md)
+- [Документация на русском](docs/DOCUMENTATION_RU.md)
+- [Security & Privacy Policy](SECURITY.md)
+- [License & Third-Party Credits](LICENSE)

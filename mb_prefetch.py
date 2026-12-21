@@ -13,52 +13,19 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from i18n import tr
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-
-
-def load_env_file(env_path: Path = SCRIPT_DIR / ".env") -> None:
-    if not env_path.exists():
-        return
-    for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        os.environ[k.strip()] = v.strip().strip('"').strip("'")
-
-
-load_env_file()
-
-STATE_DIR = Path(os.getenv("STATE_DIR") or str(SCRIPT_DIR / "state"))
-LOGS_DIR = Path(os.getenv("LOGS_DIR") or str(SCRIPT_DIR / "logs"))
-LOG_FILE = Path(os.getenv("LOG_FILE") or str(LOGS_DIR / "daily_discovery.log"))
-LOCK_FILE = Path(os.getenv("STATE_LOCK") or "/tmp/daily_discovery.lock")
-
-CONFIG = {
-    "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", "").strip(),
-    "listenbrainz_token": os.getenv("LISTENBRAINZ_TOKEN", "").strip(),
-    "listenbrainz_limit": int(os.getenv("LISTENBRAINZ_LIMIT") or "150"),
-    "mb_cache_file": Path(os.getenv("MB_CACHE_FILE") or str(STATE_DIR / "mb_cache.json")),
-    "retry_queue_file": Path(os.getenv("RETRY_QUEUE_FILE") or str(STATE_DIR / "mb_retry_queue.json")),
-    "batch_size": int(os.getenv("MB_PREFETCH_BATCH_SIZE") or "25"),
-    "sleep_sec": float(os.getenv("MB_PREFETCH_SLEEP_SEC") or "1.6"),
-    "retry_delay_minutes": int(os.getenv("MB_RETRY_DELAY_MINUTES") or "10"),
-    "user_agent": os.getenv("MB_USER_AGENT") or "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)",
-}
-
-
-def log_msg(msg: str) -> None:
-    ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-    line = f"[{ts}] {msg}"
-    print(line, flush=True)
-    try:
-        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with LOG_FILE.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-    except OSError:
-        pass
+from discovery_modules.config import LOCK_FILE, env_float, env_int, env_str
+from discovery_modules.db import (
+    count_mb_cache,
+    get_mb_cache_bulk,
+    get_mb_retry_queue,
+    list_users,
+    migrate_legacy_json_if_needed,
+    put_mb_cache_entries,
+    set_mb_retry_queue,
+)
+from discovery_modules.i18n import tr
+from discovery_modules.logger import log_debug, log_msg
+from discovery_modules.security import decrypt_secret
 
 
 def _pid_alive(pid: int) -> bool:
@@ -127,46 +94,6 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
                 lock_path.unlink()
 
 
-def atomic_write_json(target: Path, payload: object) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-    try:
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, target)
-    finally:
-        if tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-
-
-def load_cache(path: Path) -> dict[str, dict]:
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {str(k): v for k, v in data.items() if isinstance(v, dict)}
-    except Exception:
-        pass
-    return {}
-
-
-def load_queue(path: Path) -> dict:
-    if not path.exists():
-        return {"retry_after": 0.0, "retry_streak": 0, "mbids": []}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {
-                "retry_after": float(data.get("retry_after", 0.0)),
-                "retry_streak": int(data.get("retry_streak", 0)),
-                "mbids": [str(x).strip() for x in (data.get("mbids") or []) if str(x).strip()],
-            }
-    except Exception:
-        pass
-    return {"retry_after": 0.0, "retry_streak": 0, "mbids": []}
-
-
 def fetch_listenbrainz_mbids(username: str, token: str, limit: int, ua: str) -> list[str]:
     if not username:
         return []
@@ -224,15 +151,12 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
             return None
         except Exception as exc:
             if _is_timeout_error(exc):
-                log_msg(tr("pf_conn_timeout", mbid=mbid, err=exc))
-                if attempt < 2:
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-                return None
+                log_msg(tr("pf_conn_timeout", mbid=mbid, err=exc), level="WARN")
+            else:
+                log_msg(tr("mb_skip_exc", mbid=mbid, err=exc), level="WARN")
             if attempt < 2:
                 time.sleep(2.0 * (attempt + 1))
                 continue
-            log_msg(tr("mb_skip_exc", mbid=mbid, err=exc))
             return None
     else:
         return None
@@ -246,44 +170,71 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
+
+    migrate_legacy_json_if_needed()
+    ua = env_str("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)")
+    limit = env_int("LISTENBRAINZ_LIMIT", 150)
+    batch_size = env_int("MB_PREFETCH_BATCH_SIZE", 25)
+    sleep_sec = env_float("MB_PREFETCH_SLEEP_SEC", 1.6)
+    retry_delay_minutes = env_int("MB_RETRY_DELAY_MINUTES", 15)
+
     with managed_lock(LOCK_FILE) as ok_lock:
         if not ok_lock:
             return
-        cache_path, queue_path = CONFIG["mb_cache_file"], CONFIG["retry_queue_file"]
-        cache, queue, now = load_cache(cache_path), load_queue(queue_path), time.time()
+        queue = get_mb_retry_queue()
+        now = time.time()
         if not args.force and now < queue["retry_after"] and queue["mbids"]:
             until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(queue["retry_after"]))
             log_msg(tr("pf_paused", mins=int((queue["retry_after"] - now) / 60), count=len(queue["mbids"]), until=until))
             return
+
         candidates, seen = [], set()
         for m in queue["mbids"]:
             if m not in seen:
                 seen.add(m)
                 candidates.append(m)
-        try:
-            for m in fetch_listenbrainz_mbids(CONFIG["listenbrainz_user"], CONFIG["listenbrainz_token"], CONFIG["listenbrainz_limit"], CONFIG["user_agent"]):
-                if m not in seen:
-                    seen.add(m)
-                    candidates.append(m)
-        except Exception as exc:
-            if _is_timeout_error(exc):
-                log_msg(tr("pf_conn_timeout", mbid="listenbrainz", err=exc))
-            else:
-                log_msg(tr("pf_lb_err", err=exc))
-        pending = [m for m in candidates if m not in cache]
+
+        lb_pairs: list[tuple[str, str]] = []
+        for u in list_users():
+            if u.get("service_active") and u.get("lb_user"):
+                lb_pairs.append((u["lb_user"], decrypt_secret(u.get("lb_token_enc") or "")))
+        if not lb_pairs and env_str("LISTENBRAINZ_USER"):
+            lb_pairs.append((env_str("LISTENBRAINZ_USER"), env_str("LISTENBRAINZ_TOKEN")))
+
+        for lb_user, lb_tok in lb_pairs:
+            try:
+                mbids = fetch_listenbrainz_mbids(lb_user, lb_tok, limit, ua)
+                log_debug(f"Fetched {len(mbids)} MBIDs for LB user {lb_user}", cli_debug=args.debug)
+                for m in mbids:
+                    if m not in seen:
+                        seen.add(m)
+                        candidates.append(m)
+            except Exception as exc:
+                if _is_timeout_error(exc):
+                    log_msg(tr("pf_conn_timeout", mbid=f"listenbrainz:{lb_user}", err=exc), level="WARN")
+                else:
+                    log_msg(tr("pf_lb_err", err=exc), level="WARN")
+
+        cached_map = get_mb_cache_bulk(candidates)
+        pending = [m for m in candidates if m not in cached_map]
+        total_cached = count_mb_cache()
         if not pending:
-            log_msg(tr("pf_actual", count=len(cache)))
-            atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": []})
+            log_msg(tr("pf_actual", count=total_cached))
+            set_mb_retry_queue([], 0.0, 0)
             return
-        batch, rest = pending[:CONFIG["batch_size"]], pending[CONFIG["batch_size"]:]
-        added, cache_dirty, retry_gap, idx = 0, False, max(CONFIG["sleep_sec"], 1.6), 0
-        log_msg(tr("pf_start", cached=len(cache), batch=len(batch), total=len(pending)))
+
+        batch, rest = pending[:batch_size], pending[batch_size:]
+        new_entries: dict[str, dict] = {}
+        added, retry_gap, idx = 0, max(sleep_sec, 1.6), 0
+        log_msg(tr("pf_start", cached=total_cached, batch=len(batch), total=len(pending)))
+
         while idx < len(batch):
             mbid, tries, entry, hit_backoff = batch[idx], 0, None, False
             while True:
                 try:
-                    entry = resolve_recording(mbid, CONFIG["user_agent"])
+                    entry = resolve_recording(mbid, ua)
                     break
                 except RuntimeError as exc:
                     if not str(exc).startswith("GLOBAL_503:"):
@@ -294,26 +245,26 @@ def main() -> None:
                         time.sleep(retry_gap)
                         continue
                     streak = 1 if added > 0 else int(queue.get("retry_streak", 0)) + 1
-                    delay_min = min(60, CONFIG["retry_delay_minutes"] * (2 ** (streak - 1)))
+                    delay_min = min(60, retry_delay_minutes * (2 ** (streak - 1)))
                     remaining = batch[idx:] + rest
-                    atomic_write_json(queue_path, {"retry_after": time.time() + delay_min * 60, "retry_streak": streak, "mbids": remaining})
+                    set_mb_retry_queue(remaining, time.time() + delay_min * 60, streak)
                     log_msg(tr("pf_503_defer", streak=streak, count=len(remaining), mins=delay_min))
                     hit_backoff = True
                     break
             if hit_backoff:
                 break
             if entry:
-                cache[mbid] = entry
-                cache_dirty = True
+                new_entries[mbid] = entry
                 added += 1
             idx += 1
-            if CONFIG["sleep_sec"] > 0:
-                time.sleep(CONFIG["sleep_sec"])
+            if sleep_sec > 0:
+                time.sleep(sleep_sec)
         else:
-            atomic_write_json(queue_path, {"retry_after": 0.0, "retry_streak": 0, "mbids": rest})
-        if cache_dirty:
-            atomic_write_json(cache_path, cache)
-        log_msg(tr("pf_done", added=added, total=len(cache)))
+            set_mb_retry_queue(rest, 0.0, 0)
+
+        if new_entries:
+            put_mb_cache_entries(new_entries)
+        log_msg(tr("pf_done", added=added, total=count_mb_cache()))
 
 
 if __name__ == "__main__":

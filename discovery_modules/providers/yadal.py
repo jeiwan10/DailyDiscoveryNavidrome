@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+import contextlib
+import json
+import os
+import pty
+import re
+import select
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlencode
+
+from discovery_modules.config import SCRIPT_DIR, env_int, env_str
+from discovery_modules.db import get_setting, get_user, set_setting
+from discovery_modules.i18n import tr
+from discovery_modules.logger import log_debug, log_msg
+from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery
+from discovery_modules.security import get_user_state_dir
+
+_PTY_SESSIONS: dict[str, dict] = {}
+_PTY_LOCK = threading.Lock()
+
+
+def normalize(text: str) -> str:
+    text = text.casefold()
+    text = re.sub(r"\(.*?\)|\[.*?\]", "", text)
+    text = re.sub(r"\b(feat\.?|ft\.?|remaster(ed)?|mix|version|edit|live)\b.*", "", text)
+    cleaned = "".join(ch if ch.isalnum() else " " for ch in text)
+    return " ".join(cleaned.split())
+
+
+def _atomic_write_json(target: Path, payload: object) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+
+
+def get_user_session_files(username: str) -> list[str]:
+    udir = get_user_state_dir(username) / "yadal"
+    user_sess = udir / "session.json"
+    if user_sess.is_file():
+        return [str(user_sess)]
+    u = get_user(username)
+    if not (u and u.get("is_admin")):
+        return []
+    raw = env_str("TIDAL_SESSION_FILES", "")
+    if raw:
+        return [p.strip() for p in raw.split(",") if p.strip() and Path(p.strip()).is_file()]
+    for cand in (
+        Path(env_str("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))) / "yadal" / "session.json",
+        Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / "session.json",
+        Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / ".local" / "share" / "yadal" / "session.json",
+        SCRIPT_DIR / "config_album" / "yadal" / "session.json",
+    ):
+        if cand.is_file():
+            return [str(cand)]
+    return []
+
+
+def _refresh_tidal_session(path: Path, data: dict) -> str:
+    sess = data.get("session") if isinstance(data.get("session"), dict) else {}
+    auth = sess.get("auth") if isinstance(sess.get("auth"), dict) else {}
+    pkce = auth.get("pkce_config") if isinstance(auth.get("pkce_config"), dict) else {}
+    refresh_token = (auth.get("refresh_token") or "").strip()
+    client_id = (auth.get("client_id") or pkce.get("client_id") or "").strip()
+    client_secret = (auth.get("client_secret") or pkce.get("client_secret") or "").strip()
+    if not (refresh_token and client_id):
+        return ""
+    payload = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id}
+    if client_secret:
+        payload["client_secret"] = client_secret
+    req = urllib.request.Request(
+        "https://auth.tidal.com/v1/oauth2/token",
+        data=urlencode(payload).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        log_msg(f"[TIDAL] Token refresh error ({path.name}): {exc}", level="WARN")
+        return ""
+    new_access = (res.get("access_token") or "").strip()
+    if not new_access:
+        return ""
+    auth["access_token"] = new_access
+    if res.get("refresh_token"):
+        auth["refresh_token"] = str(res["refresh_token"]).strip()
+    if res.get("expires_in"):
+        with contextlib.suppress(TypeError, ValueError):
+            auth["refresh_expiry"] = int(res["expires_in"])
+    auth["last_refresh_time"] = int(time.time())
+    sess["auth"] = auth
+    data["session"] = sess
+    with contextlib.suppress(OSError):
+        _atomic_write_json(path, data)
+    return new_access
+
+
+def _load_tidal_session_auth(session_file: str | None, *, force_refresh: bool = False) -> tuple[str, str]:
+    country = env_str("TIDAL_COUNTRY", "US")
+    if not session_file or not Path(session_file).is_file():
+        return "", country
+    path = Path(session_file)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return "", country
+    user_info = data.get("user_info") if isinstance(data.get("user_info"), dict) else {}
+    sess_cc = (user_info.get("countryCode") or user_info.get("country_code") or "").strip().upper()
+    if len(sess_cc) == 2:
+        country = sess_cc
+    sess = data.get("session") if isinstance(data.get("session"), dict) else {}
+    auth = sess.get("auth") if isinstance(sess.get("auth"), dict) else {}
+    token = (auth.get("access_token") or auth.get("accessToken") or sess.get("access_token") or "").strip()
+    last_refresh = int(auth.get("last_refresh_time") or 0)
+    expiry = int(auth.get("refresh_expiry") or 14400)
+    if force_refresh or not token or (last_refresh > 0 and (time.time() - last_refresh) >= max(60, expiry - 300)):
+        refreshed = _refresh_tidal_session(path, data)
+        if refreshed:
+            token = refreshed
+    return token, country
+
+
+def _tidal_api_get(path: str, query_params: dict, session_file: str | None) -> tuple[dict | None, str]:
+    access_token, country = _load_tidal_session_auth(session_file)
+    params = dict(query_params)
+    params.setdefault("countryCode", country)
+    url = f"https://api.tidal.com/v1/{path.lstrip('/')}?{urlencode(params)}"
+    for attempt in range(2):
+        headers = {"User-Agent": "Mozilla/5.0"}
+        if access_token:
+            headers["Authorization"] = f"Bearer {access_token}"
+        else:
+            headers["x-tidal-token"] = env_str("TIDAL_TOKEN", "CzET4vdadNUFQ5JU")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=12) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace")), "ok"
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                access_token, _ = _load_tidal_session_auth(session_file, force_refresh=True)
+                if access_token:
+                    continue
+                return None, "auth_error"
+            if exc.code in (401, 403):
+                return None, "auth_error"
+            if exc.code == 404:
+                return {"items": []}, "ok"
+            return None, "error"
+        except Exception:
+            return None, "error"
+    return None, "error"
+
+
+def _filter_streamable(items: list[dict]) -> list[dict]:
+    ready = [it for it in items if it.get("id") and it.get("allowStreaming") is True and it.get("streamReady") is True]
+    return ready or [it for it in items if it.get("id") and it.get("allowStreaming") is True]
+
+
+def find_tidal_url(artist: str, title: str, isrcs: list[str] | None, session_file: str | None) -> tuple[str | None, str]:
+    had_err, had_auth = False, False
+    for isrc in (isrcs or []):
+        data, st = _tidal_api_get("tracks", {"isrc": isrc}, session_file)
+        if st == "auth_error":
+            had_auth = True
+            continue
+        if st != "ok":
+            had_err = True
+            continue
+        valid = _filter_streamable((data or {}).get("items") or [])
+        if valid:
+            best = max(valid, key=lambda x: int(x.get("popularity") or 0))
+            return f"https://tidal.com/track/{best['id']}", "ok"
+
+    data, st = _tidal_api_get("search/tracks", {"query": f"{artist} {title}", "limit": 10}, session_file)
+    if st == "auth_error":
+        return None, "auth_error"
+    if st != "ok":
+        return None, "error"
+    valid = _filter_streamable((data or {}).get("items") or [])
+    if not valid:
+        if had_auth:
+            return None, "auth_error"
+        if had_err:
+            return None, "error"
+        return None, "not_found"
+
+    ta, tt = normalize(artist), normalize(title)
+    exact, partial = [], []
+    for item in valid:
+        it = normalize(item.get("title") or "")
+        ia = " ".join(normalize(a.get("name") or "") for a in (item.get("artists") or [])) or normalize((item.get("artist") or {}).get("name") or "")
+        if tt and tt == it and ta and ta in ia:
+            exact.append(item)
+        elif tt and tt in it and ta and ta in ia:
+            partial.append(item)
+    pool = exact or partial
+    if not pool:
+        return None, "not_found"
+    best = max(pool, key=lambda x: int(x.get("popularity") or 0))
+    return f"https://tidal.com/track/{best['id']}", "ok"
+
+
+class YadalProvider(BaseProvider):
+    name = "yadal"
+    display_name = "TIDAL (yadal)"
+    repo_url = "https://codeberg.org/tomkoid/yadal"
+    auth_help = "PKCE OAuth via official TIDAL login page; session.json is stored isolated per user."
+
+    def is_available(self) -> bool:
+        bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+        return Path(bin_path).is_file() or shutil.which("yadal") is not None
+
+    def get_auth_status(self, username: str) -> dict:
+        sessions = get_user_session_files(username)
+        if not sessions:
+            return {"authenticated": False, "expired": False, "detail": "No session.json"}
+        user_sess = str(get_user_state_dir(username) / "yadal" / "session.json")
+        scope = "personal" if sessions[0] == user_sess else "system pre-configured"
+        tok, country = _load_tidal_session_auth(sessions[0])
+        return {
+            "authenticated": bool(tok),
+            "expired": not bool(tok),
+            "detail": f"{scope}, country={country}, sessions={len(sessions)}",
+        }
+
+    def _build_env(self, target_mode: str) -> dict[str, str]:
+        yadal_dir = Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal")))
+        yadal_cache = yadal_dir / ".cache"
+        yadal_cache.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["HOME"] = str(yadal_dir)
+        if target_mode == "music":
+            env["XDG_CONFIG_HOME"] = str(yadal_dir.parent)
+        elif target_mode in ("various_albums", "zip", "album"):
+            env["XDG_CONFIG_HOME"] = env_str("YADAL_ALBUM_CONFIG_HOME", str(SCRIPT_DIR / "config_album"))
+        else:
+            env["XDG_CONFIG_HOME"] = env_str("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))
+        env["XDG_CACHE_HOME"] = str(yadal_cache)
+        return env
+
+    def _pick_session(self, username: str) -> str | None:
+        files = get_user_session_files(username)
+        if not files:
+            return None
+        key = f"yadal_session_idx:{username}"
+        idx = int(get_setting(key, "0") or "0")
+        chosen = files[idx % len(files)]
+        set_setting(key, str((idx + 1) % len(files)))
+        return chosen
+
+    def download_track(self, query: TrackQuery, outdir: Path, username: str, *, dry_run: bool = False) -> DownloadResult:
+        outdir.mkdir(parents=True, exist_ok=True)
+        session_file = self._pick_session(username)
+        tidal_url, status = find_tidal_url(query.artist, query.title, query.isrcs, session_file)
+        if not tidal_url:
+            if status == "not_found":
+                return DownloadResult(ok=False, not_found=True, provider=self.name)
+            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"TIDAL API {status}")
+
+        bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+        cmd = [bin_path, "download"] + (["--session-file", session_file] if session_file else []) + ["--output", str(outdir), tidal_url]
+        if dry_run:
+            log_msg(tr("dry_run", artist=query.artist, title=query.title, cmd=" ".join(cmd), sess=""), user=username)
+            return DownloadResult(ok=False, failed=False, not_found=False, provider=self.name)
+
+        before = {p.resolve() for p in outdir.rglob("*") if p.is_file()}
+        log_msg(tr("yadal_dl", artist=query.artist, title=query.title, url=tidal_url, sess=f" session={Path(session_file).name}" if session_file else "", outdir=outdir), user=username)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(outdir),
+                env=self._build_env("single"),
+                capture_output=True,
+                text=True,
+                timeout=env_int("YADAL_TIMEOUT_SEC", 120),
+            )
+        except subprocess.TimeoutExpired:
+            return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
+
+        if proc.returncode != 0:
+            err = "\n".join(x.strip() for x in (proc.stdout, proc.stderr) if x and x.strip())
+            log_debug(f"yadal stderr/stdout: {err}", user=username)
+            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={proc.returncode}")
+
+        after = {p.resolve() for p in outdir.rglob("*") if p.is_file()}
+        new_files = sorted(after - before)
+        return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
+
+    def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
+        dest = (outdir / re.sub(r'[\\/:*?"<>|]+', " ", folder_name).strip(" .")) if folder_name.strip() else outdir
+        dest.mkdir(parents=True, exist_ok=True)
+        session_file = self._pick_session(username)
+        bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+        cmd = [bin_path, "download"] + (["--session-file", session_file] if session_file else []) + ["--output", str(dest), url]
+        proc = subprocess.run(cmd, cwd=str(dest), env=self._build_env(target_mode), capture_output=True, text=True, timeout=900)
+        for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
+            if line.strip():
+                log_msg(line.strip(), level="DL_RAW", user=username)
+        if proc.returncode != 0:
+            return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        return True, "ok"
+
+
+def start_pty_auth(username: str) -> dict:
+    user_yadal_dir = get_user_state_dir(username) / "yadal"
+    user_yadal_dir.mkdir(parents=True, exist_ok=True)
+    tmp_out = user_yadal_dir / "auth_probe"
+    tmp_out.mkdir(parents=True, exist_ok=True)
+    session_target = user_yadal_dir / "session.json"
+    bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+
+    env = os.environ.copy()
+    env["HOME"] = str(user_yadal_dir)
+    env["XDG_CONFIG_HOME"] = str(user_yadal_dir)
+    env["XDG_DATA_HOME"] = str(user_yadal_dir)
+    env["XDG_CACHE_HOME"] = str(user_yadal_dir / ".cache")
+
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [bin_path, "download", "--session-file", str(session_target), "--output", str(tmp_out), "https://tidal.com/track/437468401"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    state = {"proc": proc, "fd": master_fd, "output": "", "done": False, "ok": False, "url": ""}
+
+    def reader() -> None:
+        try:
+            while True:
+                r, _, _ = select.select([master_fd], [], [], 0.5)
+                if r:
+                    try:
+                        chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    state["output"] += chunk
+                    m = re.search(r"https://login\.tidal\.com/\S+", state["output"])
+                    if m:
+                        state["url"] = m.group(0)
+                if proc.poll() is not None:
+                    break
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(master_fd)
+            alt_sess = user_yadal_dir / "yadal" / "session.json"
+            if not session_target.is_file() and alt_sess.is_file():
+                shutil.copy2(alt_sess, session_target)
+            has_sess = session_target.is_file() and session_target.stat().st_size > 10
+            logged_in = ("logged in as:" in state["output"]) or ("using token from session file" in state["output"])
+            state["done"] = True
+            state["ok"] = has_sess or logged_in
+            shutil.rmtree(tmp_out, ignore_errors=True)
+
+    with _PTY_LOCK:
+        _PTY_SESSIONS[username] = state
+    threading.Thread(target=reader, daemon=True).start()
+    time.sleep(1.0)
+    return get_pty_status(username)
+
+
+def send_pty_input(username: str, text: str) -> dict:
+    with _PTY_LOCK:
+        st = _PTY_SESSIONS.get(username)
+    if not st or st["done"]:
+        return {"done": True, "ok": st["ok"] if st else False, "output": st["output"] if st else ""}
+    with contextlib.suppress(OSError):
+        os.write(st["fd"], (text.strip() + "\n").encode("utf-8"))
+    time.sleep(1.0)
+    return get_pty_status(username)
+
+
+def get_pty_status(username: str) -> dict:
+    with _PTY_LOCK:
+        st = _PTY_SESSIONS.get(username)
+    if not st:
+        return {"active": False, "done": True, "ok": False, "url": "", "output": ""}
+    return {
+        "active": not st["done"],
+        "done": st["done"],
+        "ok": st["ok"],
+        "url": st["url"],
+        "output": st["output"][-3000:],
+    }
