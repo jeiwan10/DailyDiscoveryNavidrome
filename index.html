@@ -180,12 +180,7 @@
           <h1 data-i18n="banner_title">Daily Discovery &amp; Lossless Manager</h1>
           <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal / yamdl / gamdl</p>
         </div>
-        <div class="lang-box">
-          <label for="lang-select" data-i18n="lang_label">Lang:</label>
-          <select id="lang-select" class="lang-select" onchange="setLanguage(this.value)">
-            <option value="en">English</option><option value="ru">Русский</option>
-          </select>
-        </div>
+
       </div>
 
       <div class="tabs">
@@ -411,7 +406,13 @@
   <div class="taskbar">
     <div class="taskbar-item active" id="tb-main-window" onclick="toggleWindow('main-window')" data-i18n="tb_main">📁 Daily Discovery</div>
     <div class="taskbar-item active" id="tb-logs-window" onclick="toggleWindow('logs-window')" data-i18n="tb_logs">📄 Log Viewer</div>
-    <div class="taskbar-tray" id="tray-clock">00:00</div>
+    <div class="lang-box" style="margin-left:auto; margin-right:6px;">
+      <label for="lang-select" data-i18n="lang_label" style="font-size:10px;">Page language:</label>
+      <select id="lang-select" class="lang-select" style="padding:1px 4px; font-size:10px;" onchange="setLanguage(this.value)">
+        <option value="en">English</option><option value="ru">Русский</option>
+      </select>
+    </div>
+    <div class="taskbar-tray" style="margin-left:0;" id="tray-clock">00:00</div>
   </div>
 
 <script>
@@ -420,7 +421,7 @@ const I18N = {
   en: {
     title: "Daily Discovery – Web Portal", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Execution Log (daily_discovery.log)",
     minimize: "Minimize", banner_title: "Daily Discovery & Lossless Manager", banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl",
-    lang_label: "Lang:", tab_control: "Control", tab_profile: "Profile & Activation", tab_providers: "Downloaders Auth", tab_admin: "Admin",
+    lang_label: "Page language:", tab_control: "Control", tab_profile: "Profile & Activation", tab_providers: "Downloaders Auth", tab_admin: "Admin",
     sec_status: "Discovery Status & Quota", sec_playlists: "Playlists", btn_rebuild: "Rebuild playlist", btn_init: "Initialize all 3 (--init)", btn_dryrun: "Preview (--dry-run)",
     sec_nc: "Nextcloud Scan (occ files:scan)", btn_scan_all: "Scan Nextcloud (all)", sec_dl: "Media Download (TIDAL / Yandex / Apple Music)",
     lbl_provider: "Provider:", lbl_folder: "Folder (optional):", ph_folder: "Folder name to save tracks from a playlist or compilation", opt_auto: "Auto (by URL)", lbl_url: "URL or ID:",
@@ -450,12 +451,12 @@ const I18N = {
     login_user: "Username:", login_pass: "Password:", login_btn: "Sign in »", login_failed: "Authentication failed",
     reauth_title: "⚠ Navidrome Subsonic API", reauth_hint: "Your Navidrome Subsonic token is missing or invalid. Enter your password to generate a new encrypted token+salt.",
     reauth_pass_ph: "Password", reauth_btn: "Update token",
-    auth_ok: "✔ LOGGED IN", auth_no: "✖ Not logged in"
+    auth_ok: "✔ LOGGED IN", auth_no: "✖ Not logged in", act_active: "✔ Recommendations active", act_stopped: "⏸ Recommendations stopped (files kept)", act_ready: "Ready! Click below to activate Daily Discovery.", act_need_setup: "To activate: 1) Save ListenBrainz user & token above, 2) Log in to at least one downloader."
   },
   ru: {
     title: "Daily Discovery – Веб-портал", win_main: "📁 Daily Discovery – Панель управления", win_logs: "📄 Журнал выполнения (daily_discovery.log)",
     minimize: "Свернуть", banner_title: "Daily Discovery & Lossless Manager", banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl",
-    lang_label: "Язык:", tab_control: "Управление", tab_profile: "Профиль и активация", tab_providers: "Загрузчики", tab_admin: "Админ",
+    lang_label: "Язык страницы:", tab_control: "Управление", tab_profile: "Профиль и активация", tab_providers: "Загрузчики", tab_admin: "Админ",
     sec_status: "Статус и квота", sec_playlists: "Плейлисты", btn_rebuild: "Пересобрать плейлист", btn_init: "Инициализировать все 3 (--init)", btn_dryrun: "Предпросмотр (--dry-run)",
     sec_nc: "Сканирование Nextcloud (occ files:scan)", btn_scan_all: "Сканировать Nextcloud (всё)", sec_dl: "Загрузка (TIDAL / Яндекс.Музыка / Apple Music)",
     lbl_provider: "Провайдер:", lbl_folder: "Папка (опционально):", ph_folder: "В какую папку добавить песни, если вы качаете их из плейлиста или сборника", opt_auto: "Авто (по ссылке)", lbl_url: "Ссылка или ID:",
@@ -485,7 +486,7 @@ const I18N = {
     login_user: "Логин:", login_pass: "Пароль:", login_btn: "Войти »", login_failed: "Ошибка авторизации",
     reauth_title: "⚠ Navidrome Subsonic API", reauth_hint: "Токен Navidrome отсутствует или устарел. Введите пароль для генерации нового зашифрованного токена+соли.",
     reauth_pass_ph: "Пароль", reauth_btn: "Обновить токен",
-    auth_ok: "✔ ВХОД ВЫПОЛНЕН", auth_no: "✖ Не авторизован"
+    auth_ok: "✔ ВХОД ВЫПОЛНЕН", auth_no: "✖ Не авторизован", act_active: "✔ Рекомендации активны", act_stopped: "⏸ Рекомендации остановлены (файлы сохранены)", act_ready: "Готово! Нажмите кнопку ниже для активации сервиса.", act_need_setup: "Для активации: 1) Сохраните логин и токен ListenBrainz выше, 2) Авторизуйтесь хотя бы в одном загрузчике."
   }
 };
 
@@ -668,12 +669,12 @@ async function loadConfig() {
       btnAct.disabled = !canAct;
       btnDeact.style.display = isRunningForUser ? "" : "none";
       document.getElementById("user-activate-hint").innerHTML = isRunningForUser
-        ? '<span class="badge-ok">✔ Service is active / Рекомендации активны</span>'
+        ? `<span class="badge-ok">${t("act_active")}</span>`
         : (!prof.service_active
-            ? '<span class="badge-err">⏸ Recommendations stopped / Рекомендации остановлены (файлы сохранены)</span>'
+            ? `<span class="badge-err">${t("act_stopped")}</span>`
             : (canAct
-                ? '<span style="color:#006600;">Ready! Click below to activate / Готово к активации!</span>'
-                : '<span style="color:#990000;">To activate: 1) Save ListenBrainz user &amp; token above, 2) Log in to at least one downloader.</span>'));
+                ? `<span style="color:#006600;">${t("act_ready")}</span>`
+                : `<span style="color:#990000;">${t("act_need_setup")}</span>`));
     }
 
     if (!hasExplicitLang && cfg.default_lang && SUPPORTED_LANGS.includes(cfg.default_lang)) {

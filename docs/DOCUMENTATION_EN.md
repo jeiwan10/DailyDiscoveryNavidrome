@@ -49,3 +49,5 @@ journalctl -u discovery-web -u discovery-mb-prefetch -n 100 --no-pager
 - **Quotas (`quota_gb = 0`):** Setting a user's quota to `0` disables eviction (unlimited) and displays available free disk space in `music`.
 - **Media Layout & Custom Folders:** Manual downloads support choosing a provider (`Auto`, `yadal`, `yamdl`, `gamdl`) and an optional custom folder name for playlists/compilations. `yamdl` uses `ffprobe` tags and cleans up `dl_logs.txt` automatically; `gamdl` falls back to iTunes Search when MusicBrainz lacks an ISRC.
 - **Admin Raw Downloader Logs:** Raw console output (`[DL_RAW]`) from `yadal`/`yamdl`/`gamdl` is visible to admins in the Web UI Log Viewer and hidden from regular users.
+
+> **Disclaimer:** This project's code was generated with AI assistance (vibe-coded), reviewed, and tested by a human in a live environment. Everything works as intended, though you should always back up your data and review configurations before deploying in production.
