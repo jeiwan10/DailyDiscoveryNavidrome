@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -45,8 +46,6 @@ def load_env(env_path: Path = SCRIPT_DIR / ".env") -> None:
 load_env()
 
 NAVIDROME_URL = (os.getenv("NAVIDROME_URL") or "http://127.0.0.1:4533").rstrip("/")
-WEB_USER = os.getenv("WEB_USER") or "admin"
-WEB_PASS = os.getenv("WEB_PASS") or "changeme"
 YADAL_BIN = os.getenv("YADAL_BIN") or "/usr/local/bin/yadal"
 DISCOVERY_SCRIPT = SCRIPT_DIR / "daily_discovery.py"
 INDEX_HTML_PATH = SCRIPT_DIR / "index.html"
@@ -122,23 +121,51 @@ def _verify_navidrome_admin_token(token: str) -> str | None:
     return None
 
 
-def _check_basic_header(auth_header: str) -> str | None:
-    if not auth_header.startswith("Basic "):
-        return None
+def _ping_subsonic(user: str, token: str, salt: str) -> bool:
+    if not (user and token and salt):
+        return False
+    params = f"u={quote(user)}&t={quote(token)}&s={quote(salt)}&v=1.16.1&c=DailyDiscovery&f=json"
     try:
-        decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8", errors="replace")
-        user, pwd = decoded.split(":", 1)
+        with urllib.request.urlopen(f"{NAVIDROME_URL}/rest/ping.view?{params}", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data.get("subsonic-response", {}).get("status") == "ok"
     except Exception:
-        return None
-    if secrets.compare_digest(user.encode("utf-8"), WEB_USER.encode("utf-8")) and secrets.compare_digest(
-        pwd.encode("utf-8"), WEB_PASS.encode("utf-8")
-    ):
-        return user
-    return None
+        return False
+
+
+def _update_env_navidrome_auth(user: str, token: str, salt: str) -> None:
+    env_path = SCRIPT_DIR / ".env"
+    lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.exists() else []
+    updates = {"ND_USER": user, "ND_TOKEN": token, "ND_SALT": salt}
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k == "ND_PASS":
+                continue
+            if k in updates:
+                out.append(f'{k}="{updates[k]}"')
+                seen.add(k)
+                continue
+        out.append(line)
+    for k, v in updates.items():
+        if k not in seen:
+            out.append(f'{k}="{v}"')
+    tmp = env_path.with_name(f".env.tmp.{os.getpid()}")
+    tmp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, env_path)
+    os.environ["ND_USER"] = user
+    os.environ["ND_TOKEN"] = token
+    os.environ["ND_SALT"] = salt
+    os.environ.pop("ND_PASS", None)
 
 
 def check_auth(request: Request) -> str:
-    nd_token = (request.headers.get("x-nd-token") or request.query_params.get("nd_token") or "").strip()
+    nd_token = (request.headers.get("x-nd-token") or "").strip()
     if nd_token:
         nd_user = _verify_navidrome_admin_token(nd_token)
         if nd_user:
@@ -150,13 +177,9 @@ def check_auth(request: Request) -> str:
         if nd_user:
             return nd_user
 
-    basic_user = _check_basic_header(auth_hdr)
-    if basic_user:
-        return basic_user
-
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Navidrome admin session or Basic Auth required",
+        detail="Navidrome admin session required",
     )
 
 
@@ -439,8 +462,16 @@ def run_tidal_job(job_id: str, url: str, target: str) -> None:
                 with contextlib.suppress(OSError):
                     shutil.rmtree(dl_dir, ignore_errors=True)
                 keep_dir = True
+                ticket = secrets.token_urlsafe(24)
                 with jobs_lock:
-                    jobs[job_id] = {"status": "ready", "zip_path": zip_path, "zip_filename": zip_filename, "job_dir": job_dir}
+                    jobs[job_id] = {
+                        "status": "ready",
+                        "zip_path": zip_path,
+                        "zip_filename": zip_filename,
+                        "job_dir": job_dir,
+                        "ticket": ticket,
+                        "ticket_exp": time.time() + 600,
+                    }
                 append_log(tr("web_zip_ready", job=job_id, name=zip_filename))
             else:
                 scan_ok = True
@@ -513,7 +544,33 @@ def auth_me(user: str = Depends(check_auth)) -> JSONResponse:
 
 @router.get("/api/config")
 def get_config(_: str = Depends(check_auth)) -> JSONResponse:
-    return JSONResponse({"nextcloud_enabled": NEXTCLOUD_ENABLED, "default_lang": UI_LANG})
+    subsonic_ok = _ping_subsonic(
+        os.getenv("ND_USER", ""),
+        os.getenv("ND_TOKEN", ""),
+        os.getenv("ND_SALT", ""),
+    )
+    return JSONResponse({
+        "nextcloud_enabled": NEXTCLOUD_ENABLED,
+        "default_lang": UI_LANG,
+        "subsonic_ok": subsonic_ok,
+        "nd_user": os.getenv("ND_USER", ""),
+    })
+
+
+@router.post("/api/navidrome/reauth")
+def navidrome_reauth(
+    username: str = Form(...),
+    password: str = Form(...),
+    _: str = Depends(check_auth),
+) -> JSONResponse:
+    user = username.strip()
+    salt = secrets.token_hex(6)
+    token = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
+    if not _ping_subsonic(user, token, salt):
+        raise HTTPException(status_code=401, detail="Invalid Navidrome credentials")
+    _update_env_navidrome_auth(user, token, salt)
+    append_log(f"[WEB] Navidrome Subsonic token updated for user '{user}'")
+    return JSONResponse({"ok": True})
 
 
 @router.get("/api/logs")
@@ -581,7 +638,11 @@ def tidal_status(job_id: str, _: str = Depends(check_auth)) -> JSONResponse:
             zp = job.get("zip_path")
             if not zp or not Path(zp).is_file():
                 job["status"] = "expired"
-        return JSONResponse({"status": job["status"], "zip_filename": job.get("zip_filename")})
+        return JSONResponse({
+            "status": job["status"],
+            "zip_filename": job.get("zip_filename"),
+            "download_ticket": job.get("ticket") if job.get("status") == "ready" else None,
+        })
 
 
 def _cleanup_zip_job(job_id: str, job_dir: Path) -> None:
@@ -592,11 +653,16 @@ def _cleanup_zip_job(job_id: str, job_dir: Path) -> None:
 
 
 @router.get("/api/tidal/zip/{job_id}")
-def tidal_zip(job_id: str, _: str = Depends(check_auth)):
+def tidal_zip(job_id: str, ticket: str = ""):
     with jobs_lock:
         job = jobs.get(job_id)
-    if not job or job.get("status") != "ready":
-        raise HTTPException(status_code=404, detail="ZIP is not ready")
+        if not job or job.get("status") != "ready":
+            raise HTTPException(status_code=404, detail="ZIP is not ready")
+        expected = job.get("ticket") or ""
+        exp = float(job.get("ticket_exp") or 0.0)
+        if not ticket or not expected or not secrets.compare_digest(ticket, expected) or time.time() > exp:
+            raise HTTPException(status_code=401, detail="Invalid or expired download ticket")
+        job["ticket"] = ""
     zip_path = Path(job["zip_path"])
     if not zip_path.is_file():
         with jobs_lock:

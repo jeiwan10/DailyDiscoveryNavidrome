@@ -202,6 +202,19 @@
           </select>
         </div>
       </div>
+
+      <fieldset id="reauth-banner" style="display:none; background:#fff8dc; border-color:#c9a227;">
+        <legend style="color:#8a6d00;" data-i18n="reauth_title">⚠ Navidrome Subsonic API</legend>
+        <p style="margin-bottom:6px; color:#5c4700;" data-i18n="reauth_hint">
+          Navidrome token is invalid or password changed. Update credentials below or run sudo /opt/daily_discovery/install.sh --update.
+        </p>
+        <form id="reauthForm" class="btn-row" style="align-items:center;">
+          <input type="text" id="reauth-user" name="username" class="input-retro" placeholder="ND_USER" required style="max-width:130px;">
+          <input type="password" id="reauth-pass" name="password" class="input-retro" data-i18n-placeholder="reauth_pass_ph" placeholder="Password" required style="max-width:150px;">
+          <button type="submit" class="btn-retro" data-i18n="reauth_btn">Update token</button>
+        </form>
+      </fieldset>
+
       <fieldset>
         <legend data-i18n="sec_playlists">Playlists</legend>
         <div class="btn-row">
@@ -299,7 +312,10 @@ const I18N = {
     zip_download: "Download ", zip_error: "Download/packaging failed — check logs.", zip_building: "Downloading and building ZIP (job ",
     zip_expired: "ZIP expired or already downloaded.", job_started: "Background job started (job ", err_start: "Failed to start",
     login_title: "🔐 Navidrome Admin Login", login_hint: "Sign in with a Navidrome administrator account.",
-    login_user: "Username:", login_pass: "Password:", login_btn: "Sign in »", login_failed: "Authentication failed"
+    login_user: "Username:", login_pass: "Password:", login_btn: "Sign in »", login_failed: "Authentication failed",
+    reauth_title: "⚠ Navidrome Subsonic API",
+    reauth_hint: "Navidrome token is invalid or password changed. Update credentials below or run sudo /opt/daily_discovery/install.sh --update.",
+    reauth_pass_ph: "Password", reauth_btn: "Update token"
   },
   ru: {
     title: "Daily Discovery – Веб-портал", win_main: "📁 Daily Discovery – Control Portal", win_logs: "📄 Журнал выполнения (daily_discovery.log)",
@@ -316,7 +332,10 @@ const I18N = {
     zip_download: "Скачать ", zip_error: "Ошибка загрузки/упаковки — смотри окно логов.", zip_building: "Скачиваю и собираю ZIP (job ",
     zip_expired: "ZIP истёк или уже скачан.", job_started: "Задача запущена в фоне (job ", err_start: "Ошибка запуска",
     login_title: "🔐 Вход администратора Navidrome", login_hint: "Войдите под учётной записью администратора Navidrome.",
-    login_user: "Логин:", login_pass: "Пароль:", login_btn: "Войти »", login_failed: "Ошибка авторизации"
+    login_user: "Логин:", login_pass: "Пароль:", login_btn: "Войти »", login_failed: "Ошибка авторизации",
+    reauth_title: "⚠ Navidrome Subsonic API",
+    reauth_hint: "Токен Navidrome недействителен или пароль был изменён. Обновите авторизацию ниже или запустите sudo /opt/daily_discovery/install.sh --update.",
+    reauth_pass_ph: "Пароль", reauth_btn: "Обновить токен"
   }
 };
 
@@ -468,6 +487,11 @@ async function loadConfig() {
     const cfg = await res.json();
     nextcloudEnabled = Boolean(cfg.nextcloud_enabled);
     document.querySelectorAll(".nc-only").forEach((el) => { el.style.display = nextcloudEnabled ? "" : "none"; });
+    const reauthBanner = document.getElementById("reauth-banner");
+    if (reauthBanner) {
+      reauthBanner.style.display = cfg.subsonic_ok === false ? "block" : "none";
+      if (cfg.nd_user) document.getElementById("reauth-user").value = cfg.nd_user;
+    }
     if (!hasExplicitLang && cfg.default_lang && SUPPORTED_LANGS.includes(cfg.default_lang)) {
       setLanguage(cfg.default_lang, false);
     } else {
@@ -527,8 +551,7 @@ async function pollZipJob() {
   const data = await res.json();
   if (data.status === "ready") {
     const name = data.zip_filename || "tidal_download.zip";
-    const tok = getNdToken();
-    const qs = tok ? ("?nd_token=" + encodeURIComponent(tok)) : "";
+    const qs = data.download_ticket ? ("?ticket=" + encodeURIComponent(data.download_ticket)) : "";
     box.innerHTML = '<a class="btn-retro" href="./api/tidal/zip/' + encodeURIComponent(activeZipJob) + qs + '">' + t("zip_download") + name + "</a>";
     activeZipJob = null;
   } else if (data.status === "error") {
@@ -599,6 +622,17 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
   } catch (err) {
     errEl.textContent = String(err);
   }
+});
+document.getElementById("reauthForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const res = await apiFetch("./api/navidrome/reauth", { method: "POST", body: fd });
+  if (res.status === 401) { showLogin(true); return; }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) { alert(data.detail || t("login_failed")); return; }
+  document.getElementById("reauth-pass").value = "";
+  document.getElementById("reauth-banner").style.display = "none";
+  refreshLogs(true);
 });
 document.getElementById("dlForm").addEventListener("submit", async (e) => {
   e.preventDefault();

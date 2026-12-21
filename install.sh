@@ -2,6 +2,8 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd /
+
 APP_DIR="/opt/daily_discovery"
 STATE_DIR="$APP_DIR/state"
 LOGS_DIR="$APP_DIR/logs"
@@ -12,7 +14,6 @@ SVC_GROUP="navidrome"
 PREV_SVC_USER=""
 PREV_SVC_GROUP=""
 USER_CHANGED=0
-HTPASSWD_FILE="/etc/nginx/.htpasswd_daily_discovery"
 RATELIMIT_CONF="/etc/nginx/conf.d/discovery-ratelimit.conf"
 MODE="install"
 UI_LANG="en"
@@ -67,6 +68,16 @@ cleanup_tmp() {
   fi
 }
 trap cleanup_tmp EXIT
+
+run_as_svc() {
+  if command -v sudo >/dev/null 2>&1; then
+    sudo -u "$SVC_USER" "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    runuser -u "$SVC_USER" -- "$@"
+  else
+    su -s /bin/sh "$SVC_USER" -c "$(printf '%q ' "$@")"
+  fi
+}
 
 enable_install_log() {
   if [[ "$INSTALL_LOG_ACTIVE" -eq 1 ]]; then
@@ -197,6 +208,7 @@ ask_yn() {
 
 write_env_file() {
   local target="$1"
+  local drop_nd_pass="${2:-1}"
   local example_path=""
   local p
   for p in "$SRC_DIR/.env.example" "$APP_DIR/.env.example"; do
@@ -206,22 +218,27 @@ write_env_file() {
     fi
   done
 
-  python3 - "$target" "$example_path" <<'PY'
+  python3 - "$target" "$example_path" "$drop_nd_pass" <<'PY'
 import os, re, sys
 from pathlib import Path
 
 target = Path(sys.argv[1])
 example = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+drop_nd_pass = (sys.argv[3] == "1") if len(sys.argv) > 3 else True
+
+obsolete_keys = {"WEB_USER", "WEB_PASS"}
+if drop_nd_pass:
+    obsolete_keys.add("ND_PASS")
 
 fallback_keys = [
     "SVC_USER", "UI_LANG", "LANG", "LC_ALL",
     "STATE_DIR", "STATE_FILE", "BLACKLIST_FILE", "MB_CACHE_FILE", "RETRY_QUEUE_FILE", "STATE_LOCK",
     "LOGS_DIR", "LOG_FILE",
-    "NAVIDROME_URL", "ND_USER", "ND_PASS", "NOW_PLAYING_MAX_MINUTES", "SCAN_WAIT_SEC",
+    "NAVIDROME_URL", "ND_USER", "ND_TOKEN", "ND_SALT", "NOW_PLAYING_MAX_MINUTES", "SCAN_WAIT_SEC",
     "LISTENBRAINZ_USER", "LISTENBRAINZ_TOKEN", "LISTENBRAINZ_LIMIT",
     "MB_USER_AGENT", "MB_CACHE_ONLY", "MB_PREFETCH_BATCH_SIZE", "MB_PREFETCH_SLEEP_SEC",
     "MB_RETRY_DELAY_MINUTES", "SITE_URL",
-    "WEB_USER", "WEB_PASS", "WEB_PORT", "YADAL_TMP_DIR",
+    "WEB_PORT", "YADAL_TMP_DIR",
     "YADAL_BIN", "YADAL_QUALITY", "TIDAL_COUNTRY", "TIDAL_TOKEN", "TIDAL_SESSION_FILES",
     "YADAL_CONFIG_DIR", "YADAL_SINGLE_CONFIG_HOME", "YADAL_ALBUM_CONFIG_HOME",
     "YADAL_CMD_TEMPLATE", "YADAL_SESSION_CMD_TEMPLATE",
@@ -245,7 +262,8 @@ if target.exists():
         v = v.strip()
         if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
             v = v[1:-1]
-        existing_vals[k] = v
+        if k not in obsolete_keys:
+            existing_vals[k] = v
 
 def esc_double(val: str) -> str:
     return (
@@ -274,6 +292,8 @@ if example and example.exists():
             lines.append(raw)
             continue
         k, default_raw = m.group(1), m.group(2).strip()
+        if k in obsolete_keys:
+            continue
         if len(default_raw) >= 2 and default_raw[0] == default_raw[-1] and default_raw[0] in ('"', "'"):
             default_raw = default_raw[1:-1]
         val = resolve_value(k, default_raw)
@@ -281,18 +301,96 @@ if example and example.exists():
         seen_keys.add(k)
 
 for k in fallback_keys:
-    if k not in seen_keys:
+    if k not in seen_keys and k not in obsolete_keys:
         val = resolve_value(k, "")
         lines.append(f'{k}="{esc_double(val)}"')
         seen_keys.add(k)
 
 for k, v in existing_vals.items():
-    if k not in seen_keys and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+    if k not in seen_keys and k not in obsolete_keys and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
         lines.append(f'{k}="{esc_double(v)}"')
 
 target.parent.mkdir(parents=True, exist_ok=True)
 target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 PY
+}
+
+check_navidrome_token() {
+  local nd_url="$1" nd_user="$2" nd_token="$3" nd_salt="$4"
+  [[ -n "$nd_url" && -n "$nd_user" && -n "$nd_token" && -n "$nd_salt" ]] || return 1
+  local tmp_json http_code status
+  tmp_json="$(mktemp)"
+  http_code="$(curl -s -G -o "$tmp_json" -w '%{http_code}' \
+    --data-urlencode "u=${nd_user}" \
+    --data-urlencode "t=${nd_token}" \
+    --data-urlencode "s=${nd_salt}" \
+    --data-urlencode "v=1.16.1" \
+    --data-urlencode "c=DailyDiscovery" \
+    --data-urlencode "f=json" \
+    "${nd_url%/}/rest/ping.view" || echo 000)"
+
+  if [[ "$http_code" == "401" || "$http_code" == "403" || "$http_code" == "000" ]]; then
+    rm -f "$tmp_json"
+    warn "$(t "Navidrome API unreachable or unauthorized (HTTP $http_code)" "Navidrome API недоступен или неверные данные (HTTP $http_code)")"
+    return 1
+  fi
+
+  status="$(python3 - "$tmp_json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    resp = data.get("subsonic-response", {})
+    st = resp.get("status", "")
+    err = resp.get("error", {})
+    print(f"{st}|{err.get('code','')}|{err.get('message','')}")
+except Exception:
+    print("unknown||")
+PY
+)"
+  rm -f "$tmp_json"
+
+  case "$status" in
+    ok\|*)
+      ok "$(t "Navidrome Subsonic token verified" "Токен Navidrome Subsonic API подтверждён")"
+      return 0
+      ;;
+    failed\|*)
+      warn "$(t "Navidrome auth failed: $status" "Ошибка входа в Navidrome: $status")"
+      return 1
+      ;;
+    *)
+      warn "$(t "Could not parse Navidrome response (HTTP $http_code)" "Не удалось разобрать ответ Navidrome (HTTP $http_code)")"
+      return 1
+      ;;
+  esac
+}
+
+prompt_navidrome_token_auth() {
+  local nd_url="$1" default_user="${2:-admin}"
+  local nd_user nd_pass nd_salt nd_token
+  while true; do
+    nd_user="$(ask "Navidrome user" "$default_user")"
+    nd_pass="$(ask_secret "Navidrome password (used only to generate Subsonic token, not stored)" "")"
+    if [[ -z "$nd_pass" ]]; then
+      warn "$(t "Password cannot be empty" "Пароль не может быть пустым")"
+      continue
+    fi
+    read -r nd_salt nd_token < <(python3 - "$nd_pass" <<'PY'
+import hashlib, secrets, sys
+salt = secrets.token_hex(6)
+tok = hashlib.md5((sys.argv[1] + salt).encode("utf-8")).hexdigest()
+print(salt, tok)
+PY
+)
+    if check_navidrome_token "$nd_url" "$nd_user" "$nd_token" "$nd_salt"; then
+      export ND_USER="$nd_user" ND_TOKEN="$nd_token" ND_SALT="$nd_salt"
+      unset ND_PASS || true
+      return 0
+    fi
+    if ! ask_yn "$(t 'Retry Navidrome credentials?' 'Повторить ввод данных Navidrome?')" "y"; then
+      return 1
+    fi
+  done
 }
 
 sync_env_from_example() {
@@ -318,7 +416,32 @@ sync_env_from_example() {
   if [[ -n "$DETECTED_TIDAL_COUNTRY" ]]; then
     export TIDAL_COUNTRY="$DETECTED_TIDAL_COUNTRY"
   fi
-  write_env_file "$target"
+
+  local drop_nd_pass="1"
+  local had_nd_pass="0"
+  if grep -qE '^ND_PASS=' "$target" 2>/dev/null; then
+    had_nd_pass="1"
+  fi
+
+  local nd_url="${NAVIDROME_URL:-http://127.0.0.1:4533}"
+  if ! check_navidrome_token "$nd_url" "${ND_USER:-}" "${ND_TOKEN:-}" "${ND_SALT:-}"; then
+    echo
+    warn "$(t "Navidrome Subsonic token (ND_TOKEN/ND_SALT) is missing or invalid." "Токен Navidrome Subsonic API (ND_TOKEN/ND_SALT) отсутствует или недействителен.")"
+    echo "$(t "Plaintext ND_PASS is deprecated. Please re-authenticate to generate a secure token." "Хранение открытого пароля ND_PASS устарело. Пройдите повторную авторизацию для генерации безопасного токена.")"
+    if prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}"; then
+      if [[ "$had_nd_pass" == "1" ]]; then
+        ok "$(t "New token verified; deprecated ND_PASS will be removed from .env" "Новый токен подтверждён; устаревший ND_PASS будет удалён из .env")"
+      fi
+      drop_nd_pass="1"
+    else
+      warn "$(t "Keeping existing .env Navidrome auth; you can re-authenticate later in the Web UI or via --update." "Оставлены текущие настройки Navidrome; переавторизоваться можно позже в веб-панели или через --update.")"
+      drop_nd_pass="0"
+    fi
+  elif [[ "$had_nd_pass" == "1" ]]; then
+    ok "$(t "Valid ND_TOKEN/ND_SALT found; removing deprecated ND_PASS from .env" "Найден валидный ND_TOKEN/ND_SALT; удаляем устаревший ND_PASS из .env")"
+  fi
+
+  write_env_file "$target" "$drop_nd_pass"
   chown "$SVC_USER:$SVC_GROUP" "$target"
   chmod 0600 "$target"
 
@@ -361,7 +484,7 @@ for raw in ex_lines:
     if len(d) >= 2 and d[0] == d[-1] and d[0] in ('"', "'"):
         d = d[1:-1]
     if k not in existing or existing[k] == "":
-        if k in {"ND_PASS", "WEB_PASS", "LISTENBRAINZ_TOKEN", "LISTENBRAINZ_USER", "TIDAL_SESSION_FILES", "SITE_URL"}:
+        if k in {"LISTENBRAINZ_TOKEN", "LISTENBRAINZ_USER", "TIDAL_SESSION_FILES", "SITE_URL"}:
             new_items.append({"key": k, "default": d, "desc": pending_comment})
     pending_comment = ""
 
@@ -376,7 +499,7 @@ print(len(json.loads(sys.argv[1])))
 PY
 )"
   if [[ "$count" -eq 0 ]]; then
-    ok "$(t ".env synced with .env.example (no manual fields missing)" ".env синхронизирован с .env.example (новых ручных полей нет)")"
+    ok "$(t ".env synced with .env.example (obsolete keys removed)" ".env синхронизирован с .env.example (устаревшие ключи удалены)")"
     return 0
   fi
 
@@ -396,7 +519,7 @@ PY
     fi
     local val
     case "$k" in
-      ND_PASS|WEB_PASS|LISTENBRAINZ_TOKEN)
+      LISTENBRAINZ_TOKEN)
         val="$(ask_secret "$k" "${!k:-$def_val}")"
         ;;
       TIDAL_SESSION_FILES)
@@ -414,7 +537,7 @@ for i in json.loads(sys.argv[1]):
 PY
 )
 
-  write_env_file "$target"
+  write_env_file "$target" "$drop_nd_pass"
   chown "$SVC_USER:$SVC_GROUP" "$target"
   chmod 0600 "$target"
 }
@@ -746,7 +869,7 @@ run_remove() {
   echo "  - logrotate: /etc/logrotate.d/daily-discovery"
   echo "  - cron: daily_discovery.py for '${target_user}'"
   echo "  - directory: ${APP_DIR} (.env, logs, state, cache, venv, install.sh)"
-  echo "  - untouched: music (${music_root_hint}), Nginx configs, ${HTPASSWD_FILE}"
+  echo "  - untouched: music (${music_root_hint}), Nginx configs"
   echo
 
   if ! ask_yn "Confirm removal? / Подтвердить удаление?" "n"; then
@@ -794,54 +917,6 @@ fetch_github_update_src() {
   fi
   err "$(t "Failed to fetch updates from GitHub" "Не удалось загрузить обновления с GitHub")"
   return 1
-}
-
-check_navidrome_credentials() {
-  local nd_url="$1" nd_user="$2" nd_pass="$3"
-  local tmp_json http_code status
-  tmp_json="$(mktemp)"
-  http_code="$(curl -s -G -o "$tmp_json" -w '%{http_code}' \
-    --data-urlencode "u=${nd_user}" \
-    --data-urlencode "p=${nd_pass}" \
-    --data-urlencode "v=1.16.1" \
-    --data-urlencode "c=DailyDiscovery" \
-    --data-urlencode "f=json" \
-    "${nd_url%/}/rest/ping.view" || echo 000)"
-
-  if [[ "$http_code" == "401" || "$http_code" == "403" || "$http_code" == "000" ]]; then
-    rm -f "$tmp_json"
-    warn "$(t "Navidrome API unreachable or unauthorized (HTTP $http_code)" "Navidrome API недоступен или неверные данные (HTTP $http_code)")"
-    return 1
-  fi
-
-  status="$(python3 - "$tmp_json" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-    resp = data.get("subsonic-response", {})
-    st = resp.get("status", "")
-    err = resp.get("error", {})
-    print(f"{st}|{err.get('code','')}|{err.get('message','')}")
-except Exception:
-    print("unknown||")
-PY
-)"
-  rm -f "$tmp_json"
-
-  case "$status" in
-    ok\|*)
-      ok "$(t "Navidrome connection verified" "Подключение к Navidrome подтверждено")"
-      return 0
-      ;;
-    failed\|*)
-      warn "$(t "Navidrome auth failed: $status" "Ошибка входа в Navidrome: $status")"
-      return 1
-      ;;
-    *)
-      warn "$(t "Could not parse Navidrome response (HTTP $http_code)" "Не удалось разобрать ответ Navidrome (HTTP $http_code)")"
-      return 1
-      ;;
-  esac
 }
 
 check_listenbrainz_token() {
@@ -987,7 +1062,7 @@ test_yadal_session_file() {
   chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
 
   set +e
-  sudo -u "$SVC_USER" env \
+  run_as_svc env \
     HOME="$APP_DIR/config/yadal" \
     XDG_CONFIG_HOME="$APP_DIR/config_single" \
     XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
@@ -1058,7 +1133,7 @@ run_renew_session_menu() {
       echo "$(t "Open the URL from yadal, log in to TIDAL, copy the redirect URL from the browser address bar, and paste it here." "Откройте ссылку от yadal, войдите в TIDAL, скопируйте адрес редиректа из адресной строки и вставьте сюда.")"
       if [[ -r /dev/tty ]]; then
         set +e
-        sudo -u "$SVC_USER" env \
+        run_as_svc env \
           HOME="$APP_DIR/config/yadal" \
           XDG_CONFIG_HOME="$APP_DIR/config_single" \
           XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
@@ -1105,7 +1180,7 @@ run_yadal_pkce_auth() {
 
   if [[ -r /dev/tty ]]; then
     set +e
-    sudo -u "$SVC_USER" env \
+    run_as_svc env \
       HOME="$APP_DIR/config/yadal" \
       XDG_CONFIG_HOME="$APP_DIR/config_single" \
       XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
@@ -1357,70 +1432,73 @@ write_yadal_toml_if_safe() {
   python3 - "$path" "$tpl" "$qual" <<'PY'
 import json, os, pathlib, re, sys, tomllib
 
-p = pathlib.Path(sys.argv[1])
-tpl = sys.argv[2]
-qual = sys.argv[3]
+def main() -> None:
+    p = pathlib.Path(sys.argv[1])
+    tpl = sys.argv[2]
+    qual = sys.argv[3]
 
-tpl_toml = json.dumps(tpl, ensure_ascii=False)
-qual_toml = json.dumps(qual, ensure_ascii=False)
+    tpl_toml = json.dumps(tpl, ensure_ascii=False)
+    qual_toml = json.dumps(qual, ensure_ascii=False)
 
-if p.exists():
-    lines = p.read_text(encoding="utf-8").splitlines()
-    out: list[str] = []
-    in_dl = False
-    found_dl = False
-    seen_tpl = False
-    seen_qual = False
+    if p.exists():
+        lines = p.read_text(encoding="utf-8").splitlines()
+        out: list[str] = []
+        in_dl = False
+        found_dl = False
+        seen_tpl = False
+        seen_qual = False
 
-    def flush_missing():
-        nonlocal seen_tpl, seen_qual
-        if not seen_tpl:
-            out.append(f"output_template = {tpl_toml}")
-            seen_tpl = True
-        if not seen_qual:
-            out.append(f"audio_quality = {qual_toml}")
-            seen_qual = True
+        def flush_missing() -> None:
+            nonlocal seen_tpl, seen_qual
+            if not seen_tpl:
+                out.append(f"output_template = {tpl_toml}")
+                seen_tpl = True
+            if not seen_qual:
+                out.append(f"audio_quality = {qual_toml}")
+                seen_qual = True
 
-    for line in lines:
-        stripped = line.strip()
-        if re.match(r"^\[.*\]$", stripped):
-            if in_dl:
-                flush_missing()
-            in_dl = (stripped == "[download]")
-            if in_dl:
-                found_dl = True
+        for line in lines:
+            stripped = line.strip()
+            if re.match(r"^\[.*\]$", stripped):
+                if in_dl:
+                    flush_missing()
+                in_dl = (stripped == "[download]")
+                if in_dl:
+                    found_dl = True
+                out.append(line)
+                continue
+            if in_dl and re.match(r"^output_template\s*=", stripped):
+                out.append(f"output_template = {tpl_toml}")
+                seen_tpl = True
+                continue
+            if in_dl and re.match(r"^audio_quality\s*=", stripped):
+                out.append(f"audio_quality = {qual_toml}")
+                seen_qual = True
+                continue
             out.append(line)
-            continue
-        if in_dl and re.match(r"^output_template\s*=", stripped):
-            out.append(f"output_template = {tpl_toml}")
-            seen_tpl = True
-            continue
-        if in_dl and re.match(r"^audio_quality\s*=", stripped):
-            out.append(f"audio_quality = {qual_toml}")
-            seen_qual = True
-            continue
-        out.append(line)
 
-    if in_dl:
-        flush_missing()
-    if not found_dl:
-        out.extend(["", "[download]", f"output_template = {tpl_toml}", f"audio_quality = {qual_toml}"])
-    candidate = "\n".join(out).rstrip() + "\n"
-else:
-    candidate = (
-        "[download]\n"
-        'output_path = "~/Music/yadal"\n'
-        f"output_template = {tpl_toml}\n"
-        f"audio_quality = {qual_toml}\n"
-        "max_parallel = 5\n"
-        "[tags]\n"
-        "enable = true\n"
-    )
+        if in_dl:
+            flush_missing()
+        if not found_dl:
+            out.extend(["", "[download]", f"output_template = {tpl_toml}", f"audio_quality = {qual_toml}"])
+        candidate = "\n".join(out).rstrip() + "\n"
+    else:
+        candidate = (
+            "[download]\n"
+            'output_path = "~/Music/yadal"\n'
+            f"output_template = {tpl_toml}\n"
+            f"audio_quality = {qual_toml}\n"
+            "max_parallel = 5\n"
+            "[tags]\n"
+            "enable = true\n"
+        )
 
-tomllib.loads(candidate)
-tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
-tmp.write_text(candidate, encoding="utf-8")
-os.replace(tmp, p)
+    tomllib.loads(candidate)
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    tmp.write_text(candidate, encoding="utf-8")
+    os.replace(tmp, p)
+
+main()
 PY
 }
 
@@ -1461,37 +1539,6 @@ naming_menu() {
   write_yadal_toml_if_safe "$music" "$tpl_music" "$audio_quality"
 }
 
-write_htpasswd_user() {
-  local file="$1" user="$2" pass="$3"
-  if [[ -z "$user" || -z "$pass" ]]; then
-    return 0
-  fi
-  if ! command -v htpasswd >/dev/null 2>&1; then
-    case "$PKG_MGR" in
-      apt) apt-get install -y apache2-utils >/dev/null 2>&1 || true ;;
-      dnf) dnf install -y httpd-tools >/dev/null 2>&1 || true ;;
-    esac
-  fi
-  if ! command -v htpasswd >/dev/null 2>&1; then
-    warn "htpasswd not available; skipping $file"
-    return 0
-  fi
-  mkdir -p "$(dirname "$file")"
-  if [[ -f "$file" ]]; then
-    htpasswd -bB "$file" "$user" "$pass" >/dev/null
-  else
-    htpasswd -cbB "$file" "$user" "$pass" >/dev/null
-  fi
-  local ng_group="root"
-  if getent group www-data >/dev/null 2>&1; then
-    ng_group="www-data"
-  elif getent group nginx >/dev/null 2>&1; then
-    ng_group="nginx"
-  fi
-  chown "root:${ng_group}" "$file"
-  chmod 0640 "$file"
-}
-
 print_manual_nginx_instructions() {
   local ratelimit_snippet="$1"
   local server_snippet="$2"
@@ -1513,7 +1560,7 @@ print_manual_nginx_instructions() {
 }
 
 configure_nginx_flow() {
-  local port="$1" web_user="$2" web_pass="$3"
+  local port="$1"
   local footer_url
   footer_url="$(normalize_dir_path "$SITE_URL_INPUT")/run/updatedailydiscovery/"
 
@@ -1584,10 +1631,6 @@ EOF
     warn "$(t 'No changes were made to the Nginx configuration.' 'Изменений в конфигурацию Nginx не было.')"
     return 0
   fi
-
-  mkdir -p "$(dirname "$RATELIMIT_CONF")"
-  printf "%s\n" "$ratelimit_snippet" > "$RATELIMIT_CONF"
-  write_htpasswd_user "$HTPASSWD_FILE" "$web_user" "$web_pass"
 
   local ng_file real_ng
   while true; do
@@ -1694,8 +1737,21 @@ PY
 
   local backup_dir="/var/backups/daily_discovery"
   mkdir -p "$backup_dir"
-  local backup="$backup_dir/$(basename "$real_ng").$(date +%Y%m%d_%H%M%S).bak"
+  local ts
+  ts="$(date +%Y%m%d_%H%M%S)"
+  local backup="$backup_dir/$(basename "$real_ng").${ts}.bak"
+  local rl_existed=0
+  local rl_backup=""
+
+  if [[ -f "$RATELIMIT_CONF" ]]; then
+    rl_existed=1
+    rl_backup="$backup_dir/$(basename "$RATELIMIT_CONF").${ts}.bak"
+    cp -a "$RATELIMIT_CONF" "$rl_backup"
+  fi
   cp -a "$real_ng" "$backup"
+
+  mkdir -p "$(dirname "$RATELIMIT_CONF")"
+  printf "%s\n" "$ratelimit_snippet" > "$RATELIMIT_CONF"
   cp -f "$candidate" "$real_ng"
   rm -f "$candidate"
 
@@ -1703,8 +1759,13 @@ PY
     ok "Nginx reloaded (backup: $backup)"
   else
     cp -a "$backup" "$real_ng"
+    if [[ "$rl_existed" -eq 1 ]]; then
+      cp -a "$rl_backup" "$RATELIMIT_CONF"
+    else
+      rm -f "$RATELIMIT_CONF"
+    fi
     nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
-    err "Nginx test/reload failed; rolled back from $backup"
+    err "Nginx test/reload failed; all Nginx changes rolled back"
     print_manual_nginx_instructions "$ratelimit_snippet" "$snippet"
     warn "$(t 'No changes were made to the Nginx configuration.' 'Изменений в конфигурацию Nginx не было.')"
   fi
@@ -1762,18 +1823,15 @@ collect_env() {
     TIDAL_COUNTRY="$DETECTED_TIDAL_COUNTRY"
   fi
 
-  local nd_url nd_user nd_pass lb_user lb_token web_user web_pass web_port
+  local nd_url lb_user lb_token web_port
   nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
-  while true; do
-    nd_user="$(ask "Navidrome user" "${ND_USER:-admin}")"
-    nd_pass="$(ask_secret "Navidrome password" "${ND_PASS:-}")"
-    if check_navidrome_credentials "$nd_url" "$nd_user" "$nd_pass"; then
-      break
+  if [[ -n "${ND_TOKEN:-}" && -n "${ND_SALT:-}" ]] && check_navidrome_token "$nd_url" "${ND_USER:-admin}" "$ND_TOKEN" "$ND_SALT"; then
+    if ask_yn "$(t 'Re-authenticate Navidrome Subsonic token anyway?' 'Переавторизовать токен Navidrome Subsonic API заново?')" "n"; then
+      prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}" || true
     fi
-    if ! ask_yn "$(t 'Retry Navidrome credentials?' 'Повторить ввод данных Navidrome?')" "y"; then
-      break
-    fi
-  done
+  else
+    prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}" || true
+  fi
 
   lb_user="$(ask "ListenBrainz user" "${LISTENBRAINZ_USER:-}")"
   while true; do
@@ -1786,8 +1844,6 @@ collect_env() {
     fi
   done
 
-  web_user="$(ask "Web UI fallback Basic user" "${WEB_USER:-admin}")"
-  web_pass="$(ask_secret "Web UI fallback Basic password" "${WEB_PASS:-}")"
   web_port="$(ask "Web UI port" "${WEB_PORT:-8765}")"
 
   local ua_url ua_email mb_ua
@@ -1832,9 +1888,9 @@ collect_env() {
   export RETRY_QUEUE_FILE="$STATE_DIR/mb_retry_queue.json"
   export LOGS_DIR="$LOGS_DIR"
   export LOG_FILE="$APP_LOG_FILE"
-  export NAVIDROME_URL="$nd_url" ND_USER="$nd_user" ND_PASS="$nd_pass"
+  export NAVIDROME_URL="$nd_url"
   export LISTENBRAINZ_USER="$lb_user" LISTENBRAINZ_TOKEN="$lb_token" MB_USER_AGENT="$mb_ua" SITE_URL="$SITE_URL_INPUT"
-  export WEB_USER="$web_user" WEB_PASS="$web_pass" WEB_PORT="$web_port"
+  export WEB_PORT="$web_port"
   export YADAL_BIN="$YADAL_BIN_SELECTED" YADAL_QUALITY="$audio_quality" TIDAL_COUNTRY="${TIDAL_COUNTRY:-US}"
   export NEXTCLOUD_ENABLED="$nc_enabled" NEXTCLOUD_OCC_CMD="$nc_occ" NEXTCLOUD_USER="$nc_user"
   export NC_PATH_MUSIC="$nc_music" NC_PATH_DISCOVERY="$nc_disc" NC_PATH_VARIOUS="$nc_var" NC_PATH_VARIOUS_ALBUMS="$nc_var_alb"
@@ -1842,16 +1898,20 @@ collect_env() {
   export VARIOUS_DIR="$various_dir" VARIOUS_ALBUMS_DIR="$various_albums_dir"
   export RETENTION_DAYS="${RETENTION_DAYS:-30}" MB_RETRY_DELAY_MINUTES="${MB_RETRY_DELAY_MINUTES:-15}" CRON_SLEEP_MAX_SEC="${CRON_SLEEP_MAX_SEC:-129600}"
 
-  write_env_file "$APP_DIR/.env"
+  write_env_file "$APP_DIR/.env" "1"
   chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
   chmod 0600 "$APP_DIR/.env"
 
-  configure_nginx_flow "$web_port" "$web_user" "$web_pass"
-  echo "Summary: .env=$APP_DIR/.env (secrets: ND_PASS, WEB_PASS, LISTENBRAINZ_TOKEN)"
+  configure_nginx_flow "$web_port"
+  echo "Summary: .env=$APP_DIR/.env (tokens: ND_TOKEN/ND_SALT, LISTENBRAINZ_TOKEN)"
   echo "Services: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
 }
 
 install_logrotate() {
+  if [[ ! -d /etc/logrotate.d ]]; then
+    warn "$(t '/etc/logrotate.d not found; skipping logrotate config' '/etc/logrotate.d не найден; настройка logrotate пропущена')"
+    return 0
+  fi
   cat > /etc/logrotate.d/daily-discovery <<EOF
 ${LOGS_DIR}/*.log {
     monthly
@@ -1985,8 +2045,9 @@ print_final_summary() {
   echo "   - discovery-web.service"
   echo "   - discovery-mb-prefetch.service"
   echo "   - discovery-mb-prefetch.timer"
-  echo "2. $(t 'Web UI URL:' 'Ссылка на веб-морду:')"
+  echo "2. $(t 'Web UI URL & Authentication:' 'Ссылка на веб-морду и авторизация:')"
   echo "   - ${WEB_UI_URL}"
+  echo "   - $(t 'Web UI authentication uses your active Navidrome administrator session (Admin SSO).' 'Авторизация в веб-панели выполняется через сессию администратора Navidrome (Admin SSO).')"
   echo "3. $(t 'Management commands:' 'Команды управления (install.sh):')"
   echo "   - sudo ${APP_DIR}/install.sh --check"
   echo "   - sudo ${APP_DIR}/install.sh --dry-run"
@@ -2026,7 +2087,7 @@ if [[ "$MODE" == "lang" ]]; then
   ensure_system_locale "$UI_LANG"
   export UI_LANG LANG="$SYS_LOCALE" LC_ALL="$SYS_LOCALE"
   if [[ -f "$APP_DIR/.env" ]]; then
-    write_env_file "$APP_DIR/.env"
+    write_env_file "$APP_DIR/.env" "1"
     chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
     chmod 0600 "$APP_DIR/.env"
   fi
@@ -2050,7 +2111,7 @@ if [[ "$MODE" == "renew_session" ]]; then
   enable_install_log
   run_renew_session_menu
   if detect_tidal_country_from_session && [[ -f "$APP_DIR/.env" ]]; then
-    write_env_file "$APP_DIR/.env"
+    write_env_file "$APP_DIR/.env" "1"
     chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
     chmod 0600 "$APP_DIR/.env"
   fi
@@ -2062,7 +2123,7 @@ if [[ "$MODE" == "install" ]]; then
   choose_service_user
   if [[ "$PKG_MGR" == "apt" ]]; then
     apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv curl cron ca-certificates locales
+    DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv curl cron logrotate sudo ca-certificates locales
   fi
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
@@ -2073,8 +2134,10 @@ if [[ "$MODE" == "install" ]]; then
   install_units_and_cron
   cleanup_yadal_build_env
   print_final_summary
-  if ask_yn "$(t 'Run read-only --dry-run check now?' 'Запустить проверку --dry-run прямо сейчас?')" "y"; then
-    sudo -u "$SVC_USER" "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run || true
+  echo
+  warn "$(t 'Note: --dry-run will create/update local Navidrome playlists without downloading tracks from TIDAL.' 'Примечание: запуск --dry-run создаст/обновит локальные плейлисты в Navidrome (без скачивания треков из TIDAL).')"
+  if ask_yn "$(t 'Run --dry-run check now?' 'Запустить проверку --dry-run прямо сейчас?')" "y"; then
+    run_as_svc "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run || true
     echo "Repeat later: sudo -u $SVC_USER $APP_DIR/venv/bin/python $APP_DIR/daily_discovery.py --dry-run"
   fi
 elif [[ "$MODE" == "update" ]]; then

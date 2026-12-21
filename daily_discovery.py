@@ -114,7 +114,9 @@ NC_USER = os.getenv("NEXTCLOUD_USER") or "your_user"
 CONFIG = {
     "navidrome_url": os.getenv("NAVIDROME_URL") or "http://127.0.0.1:4533",
     "nd_user": os.getenv("ND_USER") or "admin",
-    "nd_pass": os.getenv("ND_PASS") or "password",
+    "nd_pass": os.getenv("ND_PASS") or "",
+    "nd_token": os.getenv("ND_TOKEN") or "",
+    "nd_salt": os.getenv("ND_SALT") or "",
     "now_playing_max_minutes": int(os.getenv("NOW_PLAYING_MAX_MINUTES") or "15"),
     "scan_wait_sec": int(os.getenv("SCAN_WAIT_SEC") or "10"),
     "listenbrainz_user": os.getenv("LISTENBRAINZ_USER", "").strip(),
@@ -156,6 +158,7 @@ CONFIG = {
     "yadal_max_failures": int(os.getenv("YADAL_MAX_FAILURES") or "3"),
     "max_run_minutes": int(os.getenv("MAX_RUN_MINUTES") or "45"),
     "dry_run_download": os.getenv("DRY_RUN_DOWNLOAD", "0") == "1",
+    
 }
 
 
@@ -291,8 +294,13 @@ def normalize(text: str) -> str:
 
 
 def subsonic_req(endpoint: str, extra_params: list[tuple[str, object]] | dict[str, object] | None = None) -> dict:
-    salt = os.urandom(6).hex()
-    token = hashlib.md5((CONFIG["nd_pass"] + salt).encode()).hexdigest()
+    if CONFIG["nd_token"] and CONFIG["nd_salt"]:
+        token, salt = CONFIG["nd_token"], CONFIG["nd_salt"]
+    elif CONFIG["nd_pass"]:
+        salt = os.urandom(6).hex()
+        token = hashlib.md5((CONFIG["nd_pass"] + salt).encode()).hexdigest()
+    else:
+        raise RuntimeError("Navidrome credentials not configured (ND_TOKEN/ND_SALT missing)")
     params: list[tuple[str, object]] = [
         ("u", CONFIG["nd_user"]), ("t", token), ("s", salt),
         ("v", "1.16.1"), ("c", "daily_discovery_yadal"), ("f", "json"),
