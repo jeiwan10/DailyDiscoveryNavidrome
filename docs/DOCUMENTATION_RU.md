@@ -1,53 +1,364 @@
-# Daily Discovery – Подробная документация (RU)
+# Daily Discovery for Navidrome — Полная техническая документация (RU)
 
-## 1. Архитектура проекта
-- **Точки входа (корень):** `daily_discovery.py`, `mb_prefetch.py`, `web_panel.py`, `index.html`, `install.sh`
-- **Пакет модулей (`discovery_modules/`):**
-  - `config.py` — единый парсер `.env` и переменных окружения
-  - `security.py` — шифрование Fernet (`state/.master.key`, `0600`) и изоляция профилей (`state/users/<user>/`)
-  - `db.py` — база SQLite в режиме WAL (`state/daily_discovery.db`) и миграция старых JSON
-  - `storage.py` — настройка папок `1775` с откатом, RO-чтение `navidrome.db`, FIFO-квоты `quota_gb`, дедупликация
-  - `worker.py` — фоновая очередь задач `jobs_queue` и сборка ZIP
-  - `logger.py` — расширенное логирование (`INFO`/`DEBUG`/`WARN`/`ERROR`, теги `[user:<name>]`)
-  - `providers/` — единый интерфейс загрузчиков (`yadal`, `yamdl`, `gamdl`)
+> **🤖 Дисклеймер (AI / Вайбкодинг):** Код проекта сгенерирован с помощью нейросети (вайбкоженное производство), но проверен, отлажен и протестирован человеком на живом сервере — всё работает. Перед использованием в продакшене рекомендуется делать бэкапы (в `install.sh` встроены 3 авто-снапшота и `--restore`) и проверять настройки.
 
-## 2. Роли и Navidrome SSO
-- **Обычный пользователь:** входит под своим логином/паролем Navidrome. Доступ открывается после включения флага `SSO` администратором в админ-вкладке (или при `SSO_AUTO_ALLOW=1`). Плейлисты (`Daily Discovery 1..3`, `LB Weekly Exploration`, `LB Weekly Jams`), `getNowPlaying` и лайки работают от его имени.
-- **Администратор:** видит вкладку **Админ** (управление SSO, привязка папок, квоты, очередь задач, место на диске, Debug-режим, диагностика). `startScan` вызывается только после задач администратора; для остальных пользователей работает автосканирование Navidrome.
+---
 
-## 3. Хранилище, квоты и дедупликация
-- **Подтверждение и откат:** папки `DailyDiscovery`, `Various`, `Various Albums` создаются с правами `1775` только после подтверждения в UI. При ошибке права откатываются, а **ранее существовавшие папки не удаляются** (выводится предупреждение).
-- **Квоты (`quota_gb`):** при превышении лимита самые старые нелайкнутые и не играющие треки из `managed_files` удаляются по FIFO, а плейлист добивается локальными треками.
-- **Дедупликация:** перед загрузкой трек ищется в `global_library_index`. На одном разделе создаётся хардлинк (`os.link`, работает с Nextcloud), на разных — симлинк (без Nextcloud) или копия (с Nextcloud).
+## 1. Архитектура и структура файлов
 
-## 4. Загрузчики и веб-авторизация
-- **`yadal` (TIDAL):** интерактивный PKCE через `pty` во вкладке **Загрузчики**. `install.sh` запоминает источник установки (`repo_jeiwan10`, `source_codeberg`, `manual_path`) для корректной проверки обновлений.
-- **`yamdl` (Яндекс.Музыка):** OAuth Device Flow через `yandex-music-api` — в UI показываются ссылка и одноразовый код подтверждения.
-- **`gamdl` (Apple Music):** интерактивная авторизация `gamdl auth` через `pty` (Kotone/Widevine). Поддерживает поиск по `isrc:` и ссылки Apple Music.
+**Daily Discovery for Navidrome** — многопользовательская платформа музыкальных рекомендаций, ротации плейлистов и загрузки lossless-музыки для **Navidrome** (Subsonic API). Объединяет рекомендации **ListenBrainz**, кэш **MusicBrainz** и три модульных загрузчика (**yadal**, **yamdl**, **gamdl**).
 
-## 5. Обновление, `--localupdate` и `--restore`
-- **`--update`:** скачивает свежую версию с GitHub, делает бэкап-снапшот в `/var/backups/daily_discovery/snapshots/` (хранятся **3 последние версии**, самая старая удаляется), мигрирует БД и перезапускает службы. При ошибке выполняется автооткат.
-- **`--localupdate`:** выполняет то же самое (бэкап, чистка устаревших файлов в корне, доустановка зависимостей в `venv`, миграция SQLite), но **из текущей локальной папки** без скачивания с GitHub.
-- **`--restore`:** интерактивный выбор и восстановление любого из 3 сохранённых бэкапов.
+### Структура каталогов
+```text
+/opt/daily_discovery/
+├── daily_discovery.py            # Основной многопользовательский ротатор и обработчик лайков
+├── mb_prefetch.py                # Фоновый прогрев кэша MusicBrainz (systemd timer)
+├── web_panel.py                  # Веб-портал и REST API на FastAPI
+├── index.html                    # Ретро веб-интерфейс в стиле Windows (EN/RU)
+├── install.sh                    # Интерактивный установщик, мигратор и система бэкапов
+├── requirements.txt              # Python-зависимости
+├── .env / .env.example           # Конфигурация окружения
+├── SECURITY.md / LICENSE / README.md
+├── docs/                         # Документация и скриншоты
+├── logs/
+│   ├── daily_discovery.log       # Общий журнал работы (включая [DL_RAW] для админа)
+│   └── install.log               # Лог установки/обновления
+├── state/
+│   ├── .master.key               # Мастер-ключ Fernet 32 байта (chmod 0600)
+│   ├── daily_discovery.db        # База данных SQLite в режиме WAL
+│   ├── dailydiscoveryjobs/       # Временная папка загрузок и сборки ZIP
+│   └── users/<username>/         # Изолированные сессии и токены пользователей
+│       ├── yadal/session.json
+│       ├── yamdl_token.enc
+│       └── gamdl/apple-auth.json
+├── config/                       # Глобальный конфиг yadal (music)
+├── config_single/                # Глобальный конфиг yadal (DailyDiscovery / Various)
+└── config_album/                 # Глобальный конфиг yadal (Various Albums / ZIP)
+```
 
-## 6. Отладка и поиск ошибок (Debug)
-- **В веб-панели:** вкладка **Админ** -> кнопка **Debug: ON** (мгновенно включает подробный вывод) и **Запустить диагностику** (выводит версии, статус SQLite, блокировки, провайдеров, `systemctl` и последние строки `journalctl`).
-- **Фильтры лога:** в окне журнала доступны фильтр по уровню (`ALL / DEBUG / ERROR/WARN`) и галочка **Мои логи**.
-- **В консоли:**
+<details>
+<summary><b>📦 Внутренние модули Python (discovery_modules/)</b></summary>
+
+| Модуль | Назначение |
+|---|---|
+| `discovery_modules/config.py` | Единый парсер `.env` (`_split_env_value_and_comment`, `_unquote_env_value`, `load_env_file`), константы путей (`SCRIPT_DIR`, `STATE_DIR`, `LOGS_DIR`, `LOG_FILE`, `LOCK_FILE`, `DB_FILE`), типизированные геттеры (`env_str`, `env_int`, `env_float`, `env_bool`). |
+| `discovery_modules/security.py` | Создание и чтение `state/.master.key` (`0600`), функции `encrypt_secret()` / `decrypt_secret()` (Fernet с префиксом `enc:`) и `get_user_state_dir(username)` с защитой от path-traversal (`safe_username`). |
+| `discovery_modules/db.py` | Работа с SQLite WAL (`get_conn`, `db_tx`), инициализация схемы (`init_db`), одноразовая миграция старых JSON (`migrate_legacy_json_if_needed`), CRUD-методы для пользователей, хранилища, кэша, очереди, плейлистов, чёрного списка и реестра файлов. |
+| `discovery_modules/logger.py` | Логгер с метками времени UTC (`log_msg`, `log_debug`, `is_debug_enabled`), уровнями `INFO`/`WARN`/`ERROR`/`DEBUG`/`DL_RAW` и тегами `[user:<name>]`. |
+| `discovery_modules/storage.py` | Чтение `navidrome.db` строго в Read-Only (`discover_navidrome_libraries`), создание папок `1775` с откатом прав (`confirm_and_setup_user_storage`), FIFO-очистка по квоте (`enforce_user_quota`), дедупликация (`index_library_songs`, `find_and_link_from_global_index`), двухступенчатая защита удаления (`safe_handle_managed_file`). |
+| `discovery_modules/worker.py` | Фоновый поток-обработчик очереди `jobs_queue` (`discovery_run`, `provider_download`, `nextcloud_scan`), сборка ZIP с одноразовым тикетом, удаление `dl_logs.txt` и вызов `startScan` только для админа. |
+| `discovery_modules/i18n.py` | Двуязычный словарь сообщений (`CATALOG`, `en`/`ru`) и функция `tr()`. |
+| `discovery_modules/providers/base.py` | Абстрактный класс `BaseProvider`, структуры `TrackQuery` и `DownloadResult`. |
+| `discovery_modules/providers/yadal.py` | Поиск в TIDAL API (ISRC + название/артист), авто-обновление OAuth-токенов, изоляция `session.json` по пользователям (системный fallback только для админа) и `pty`-авторизация PKCE для веб-панели. |
+| `discovery_modules/providers/yamdl.py` | Yandex OAuth Device Flow (`yandex-music-api`), нормализованный поиск треков, стейджинг через `yamdl --output`, удаление `dl_logs.txt` и раскладка по папкам на основе тегов `ffprobe`. |
+| `discovery_modules/providers/gamdl.py` | Apple Music через `isrc:` + fallback через iTunes Search API, нативные шаблоны папок `--album-folder-template` и `pty`-авторизация `gamdl auth` в веб-панели. |
+
+</details>
+
+---
+
+## 2. Схема базы данных (SQLite WAL)
+
+Все рабочие данные хранятся в `state/daily_discovery.db` (`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`). При первом запуске старые JSON-файлы (`mb_cache.json`, `mb_retry_queue.json`, `discovery_state.json`, `discovery_blacklist.json`) автоматически мигрируют в SQLite и переименовываются в `*.json.migrated.bak`.
+
+<details>
+<summary><b>🗄️ Полная DDL-схема SQLite и описание таблиц</b></summary>
+
+```sql
+CREATE TABLE app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+); -- Хранит legacy_migrated, debug_logging, yadal_session_idx:<user>
+
+CREATE TABLE users (
+    username TEXT PRIMARY KEY,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    sso_enabled INTEGER NOT NULL DEFAULT 0,
+    service_active INTEGER NOT NULL DEFAULT 1,
+    lb_user TEXT NOT NULL DEFAULT '',
+    lb_token_enc TEXT NOT NULL DEFAULT '',      -- Зашифрован Fernet
+    nd_token_enc TEXT NOT NULL DEFAULT '',      -- Зашифрованный Subsonic MD5(pass+salt)
+    nd_salt_enc TEXT NOT NULL DEFAULT '',       -- Зашифрованная соль Subsonic
+    quota_gb REAL NOT NULL DEFAULT 5.0,         -- 0 = без лимита
+    provider_priority_json TEXT NOT NULL DEFAULT '["yadal","yamdl","gamdl"]',
+    weekly_playlists_enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at REAL NOT NULL DEFAULT 0.0,
+    last_run_status TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE user_storage (
+    username TEXT PRIMARY KEY REFERENCES users(username) ON DELETE CASCADE,
+    music_root TEXT NOT NULL DEFAULT '',
+    discovery_dir TEXT NOT NULL DEFAULT '',
+    various_dir TEXT NOT NULL DEFAULT '',
+    various_albums_dir TEXT NOT NULL DEFAULT '',
+    nextcloud_enabled INTEGER NOT NULL DEFAULT 0,
+    nc_occ_cmd TEXT NOT NULL DEFAULT '',
+    nc_path_music TEXT NOT NULL DEFAULT '',
+    nc_path_discovery TEXT NOT NULL DEFAULT '',
+    nc_path_various TEXT NOT NULL DEFAULT '',
+    nc_path_various_albums TEXT NOT NULL DEFAULT '',
+    dirs_confirmed INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE mb_cache (
+    mbid TEXT PRIMARY KEY,
+    artist TEXT NOT NULL,
+    title TEXT NOT NULL,
+    isrcs_json TEXT NOT NULL DEFAULT '[]',
+    updated_at REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE mb_retry_queue (
+    mbid TEXT PRIMARY KEY,
+    retry_after REAL NOT NULL DEFAULT 0.0,
+    retry_streak INTEGER NOT NULL DEFAULT 0,
+    added_at REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE playlist_state (
+    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+    slot_name TEXT NOT NULL,                    -- "Daily Discovery 1..3"
+    playlist_id TEXT NOT NULL DEFAULT '',
+    last_updated REAL NOT NULL DEFAULT 0.0,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, slot_name)
+);
+
+CREATE TABLE blacklist (
+    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+    norm TEXT NOT NULL,                         -- Нормализованный ключ "artist title"
+    created_at REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (username, norm)
+);
+
+CREATE TABLE managed_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+    file_path TEXT NOT NULL UNIQUE,             -- Абсолютный путь внутри discovery_dir
+    norm TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    source_provider TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE global_library_index (
+    norm TEXT NOT NULL,
+    artist_norm TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL PRIMARY KEY,
+    dev_id INTEGER NOT NULL DEFAULT 0,          -- st_dev для проверки хардлинка os.link
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE jobs_queue (
+    job_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    job_type TEXT NOT NULL,                     -- discovery_run | provider_download | nextcloud_scan
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued',      -- queued | running | done | ready | error | cancelled
+    created_at REAL NOT NULL DEFAULT 0.0,
+    started_at REAL NOT NULL DEFAULT 0.0,
+    finished_at REAL NOT NULL DEFAULT 0.0,
+    result_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT ''
+);
+```
+
+</details>
+
+---
+
+## 3. Алгоритмы и логика работы
+
+<details>
+<summary><b>🔄 Ротация плейлистов, обратная связь, квоты и дедупликация (daily_discovery.py)</b></summary>
+
+1. **Проверка активности:** `run_for_user(username)` проверяет `service_active == 1`, `dirs_confirmed == 1` и наличие `nd_token`/`nd_salt`.
+2. **Проверка воспроизведения:** Запрашивает `getNowPlaying` от имени пользователя. Если API недоступен — завершается без опасных действий.
+3. **Обработка лайков и срока жизни (`process_discovery_feedback`):**
+   - Находит треки в `discovery_dir` через `search3`. Пропускает играющие сейчас.
+   - **Лайкнутые (`starred`):** переносятся в `various_dir` через `safe_handle_managed_file(..., action="move")`.
+   - **Устаревшие:** удаляются по истечении `RETENTION_DAYS` через `safe_handle_managed_file(..., action="delete")`.
+   - **Двухуровневая защита:** файл может быть перемещён/удалён **только** если `is_safe_regular_file_inside(full_path, discovery_dir)` истинно **И** путь зарегистрирован в `managed_files` этого пользователя.
+4. **Контроль квоты (`enforce_user_quota`):**
+   - Если `quota_gb > 0` и размер `discovery_dir` превышает лимит: удаляет самые старые нелайкнутые и не играющие файлы из `managed_files` по FIFO (`created_at ASC`).
+   - При `quota_gb <= 0`: безлимит (очистка по квоте отключена).
+5. **Индексация и Weekly-плейлисты:**
+   - Локальные треки (`getRandomSongs`) индексируются в `global_library_index`.
+   - При `weekly_playlists_enabled == 1` синхронизируются `LB Weekly Exploration` и `LB Weekly Jams` (`/1/user/{lb_user}/playlists/createdfor`).
+6. **Выбор слота (`choose_targets_for_update`):**
+   - При `--init` или отсутствии слотов обновляются все не играющие слоты `Daily Discovery 1..3`.
+   - Иначе выбирается самый давно обновлявшийся не играющий слот.
+7. **Сборка треков (`build_playlist_tracks`):**
+   - 50% (`TOTAL_TRACKS // 2`) из локальной библиотеки с лимитом `MAX_PER_ARTIST`.
+   - 50% из рекомендаций ListenBrainz (`mb_cache`):
+     - Есть в библиотеке -> берётся локальный ID.
+     - Есть в `global_library_index` -> на одном `st_dev` создаётся **хардлинк (`os.link`)**, на разных разделах — **симлинк** (без Nextcloud) или **копия** (с Nextcloud).
+     - Иначе скачивается через `download_with_fallback()` по `provider_priority` с учётом `MAX_DOWNLOADS_PER_RUN`, предохранителя `YADAL_MAX_FAILURES`, бюджета времени `MAX_RUN_MINUTES` и пауз между пачками.
+
+</details>
+
+<details>
+<summary><b>📥 Модульные загрузчики и раскладка файлов</b></summary>
+
+- **Приоритет и фоллбэк:** для каждого пользователя задаётся `provider_priority` (по умолчанию `yadal,yamdl,gamdl`). При промахе или ошибке одного провайдера автоматически пробуется следующий.
+- **Единая структура файлов:**
+  - `various` / `DailyDiscovery`: плоские файлы `Artist - Title.ext`
+  - `various_albums` / `zip`: `Artist - Album/01 Title.ext`
+  - `music`: `Artist/Artist - Album/01 Title.ext`
+  - Указана `folder_name` в веб-форме: `<outdir>/<folder_name>/...`
+- **`yamdl`:** качает во временный стейджинг, удаляет `dl_logs.txt`, читает теги через `ffprobe` и раскладывает треки по целевой структуре. Поиск треков идёт через `yandex-music-api` с нормализованной сверкой исполнителя и названия.
+- **`gamdl`:** ищет по `isrc:<ISRC>`, а при отсутствии ISRC использует iTunes Search API. Раскладка задаётся флагами `--album-folder-template` и `--single-disc-file-template`.
+- **`yadal`:** ищет в TIDAL API (`isrc` -> `search/tracks`), сам обновляет токены, изолирует `session.json` по пользователям (системный fallback разрешён только админам).
+- **Подробный лог для админа:** консольный вывод загрузчиков пишется построчно с тегом `[DL_RAW]` — виден только администраторам в веб-логе и скрыт от обычных пользователей.
+
+</details>
+
+---
+
+## 4. Полный справочник переменных `.env`
+
+<details>
+<summary><b>⚙️ Описание каждой переменной окружения</b></summary>
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `SVC_USER` | `navidrome` | Системный пользователь Linux для служб systemd и прав на `state/`, `logs/`, `.env`. |
+| `UI_LANG` | `en` | Язык интерфейса и логов по умолчанию (`en` или `ru`). |
+| `LANG` / `LC_ALL` | `C.UTF-8` | Системная локаль процессов (`ru_RU.UTF-8` при `UI_LANG=ru`). |
+| `STATE_DIR` | `/opt/daily_discovery/state` | Папка состояния: БД SQLite, `.master.key`, профили пользователей. |
+| `DB_FILE` | `/opt/daily_discovery/state/daily_discovery.db` | Путь к базе данных SQLite WAL. |
+| `STATE_FILE` | `/opt/daily_discovery/state/discovery_state.json` | Устаревший JSON состояния (автоматически мигрирует в SQLite). |
+| `BLACKLIST_FILE` | `/opt/daily_discovery/state/discovery_blacklist.json` | Устаревший JSON чёрного списка (мигрирует в SQLite). |
+| `MB_CACHE_FILE` | `/opt/daily_discovery/state/mb_cache.json` | Устаревший JSON кэша MusicBrainz (мигрирует в SQLite). |
+| `RETRY_QUEUE_FILE` | `/opt/daily_discovery/state/mb_retry_queue.json` | Устаревший JSON очереди повторов (мигрирует в SQLite). |
+| `STATE_LOCK` | `/tmp/daily_discovery.lock` | Файл блокировки `flock` между `daily_discovery.py` и `mb_prefetch.py`. |
+| `LOGS_DIR` | `/opt/daily_discovery/logs` | Папка для логов. |
+| `LOG_FILE` | `/opt/daily_discovery/logs/daily_discovery.log` | Основной файл журнала. |
+| `NAVIDROME_URL` | `http://127.0.0.1:4533` | URL сервера Navidrome (локальный или проброшенный из Docker). |
+| `NAVIDROME_DB_PATH` | `""` | Опциональный путь к `navidrome.db` на хосте (открывается строго Read-Only `?mode=ro`). |
+| `ND_USER` | `admin` | Логин системного администратора Navidrome (для `startScan`). |
+| `ND_TOKEN` | `""` | Subsonic-токен администратора (`MD5(password+salt)`). |
+| `ND_SALT` | `""` | Соль Subsonic-токена администратора. |
+| `NOW_PLAYING_MAX_MINUTES` | `15` | Порог `minutesAgo`, при котором трек считается играющим сейчас. |
+| `SCAN_WAIT_SEC` | `10` | Пауза (сек) после запуска `startScan` администратора. |
+| `SSO_AUTO_ALLOW` | `0` | `1` = пускать всех пользователей Navidrome по SSO сразу; `0` = только после одобрения админом. |
+| `DEFAULT_USER_QUOTA_GB` | `5.0` | Квота `discovery_dir` по умолчанию в ГБ для новых пользователей (`0` = без лимита). |
+| `LISTENBRAINZ_USER` | `""` | Пользователь ListenBrainz по умолчанию/админа. |
+| `LISTENBRAINZ_TOKEN` | `""` | Токен ListenBrainz по умолчанию/админа. |
+| `LISTENBRAINZ_LIMIT` | `150` | Максимум рекомендаций CF за один запрос. |
+| `SITE_URL` | `https://example.com` | Публичный адрес сайта (для `MB_USER_AGENT` и ссылки в Nginx). |
+| `MB_USER_AGENT` | `DailyDiscoveryYadal/1.0 (...)` | Заголовок User-Agent для MusicBrainz API. |
+| `MB_CACHE_ONLY` | `1` | `1` = `daily_discovery.py` берёт метаданные только из локального кэша `mb_cache`. |
+| `MB_PREFETCH_BATCH_SIZE` | `25` | Размер пачки MBID за один запуск `mb_prefetch.py`. |
+| `MB_PREFETCH_SLEEP_SEC` | `1.6` | Пауза между запросами к MusicBrainz (сек). |
+| `MB_RETRY_DELAY_MINUTES` | `15` | Базовая задержка при глобальном `503` MusicBrainz. |
+| `WEB_PORT` | `8765` | Локальный порт Uvicorn (`web_panel:app`). |
+| `YADAL_TMP_DIR` | `""` | Временная папка загрузок/ZIP (по умолчанию `STATE_DIR/dailydiscoveryjobs`). |
+| `YADAL_BIN` | `/usr/local/bin/yadal` | Путь к бинарнику `yadal`. |
+| `YADAL_INSTALL_SOURCE` | `repo_jeiwan10` | Источник установки `yadal` (`repo_jeiwan10`, `source_codeberg`, `manual_path`). |
+| `YADAL_RELEASE_TAG` | `""` | Тег установленного релиза `yadal` (чтобы не спрашивать обновление повторно). |
+| `YADAL_QUALITY` | `hi-res` | Качество аудио для `yadal` (`hi-res`, `lossless`, `high`, `low`). |
+| `TIDAL_COUNTRY` | `US` | Резервный код региона TIDAL. |
+| `TIDAL_TOKEN` | `CzET4vdadNUFQ5JU` | Резервный токен поиска TIDAL. |
+| `TIDAL_SESSION_FILES` | `""` | Список путей `session.json` через запятую для ротации у админа. |
+| `YADAL_CONFIG_DIR` | `/opt/daily_discovery/config/yadal` | `HOME` для `yadal` (режим `music`). |
+| `YADAL_SINGLE_CONFIG_HOME` | `/opt/daily_discovery/config_single` | `XDG_CONFIG_HOME` для `yadal` (`DailyDiscovery` / `Various`). |
+| `YADAL_ALBUM_CONFIG_HOME` | `/opt/daily_discovery/config_album` | `XDG_CONFIG_HOME` для `yadal` (`Various Albums` / `ZIP`). |
+| `YADAL_CMD_TEMPLATE` / `SESSION` | `/usr/local/bin/yadal download ...` | Legacy-шаблоны команд CLI. |
+| `YADAL_TIMEOUT_SEC` | `120` | Таймаут скачивания одного трека (сек). |
+| `YADAL_DELAY_MIN_SEC` / `MAX_SEC` | `5.0` / `20.0` | Случайная задержка между треками (сек). |
+| `YADAL_BATCH_SIZE` | `6` | Количество треков в пачке до длинной паузы. |
+| `YADAL_BATCH_PAUSE_MIN_SEC` / `MAX_SEC` | `60.0` / `79.0` | Случайная пауза между пачками (сек). |
+| `YAMDL_BIN` | `/usr/local/bin/yamdl` | Путь к бинарнику `yamdl`. |
+| `YAMDL_RELEASE_TAG` | `""` | Тег установленного релиза `yamdl`. |
+| `YAMDL_FORMAT` | `flac` | Формат для `yamdl` (`flac` или `mp3`). |
+| `YAMDL_PROXY` | `""` | Опциональный прокси (`http://`, `https://`, `socks5://`) для `yamdl`. |
+| `GAMDL_BIN` | `/opt/daily_discovery/venv/bin/gamdl` | Путь к `gamdl` в `venv`. |
+| `GAMDL_ENABLED` | `0` | `1`, если `gamdl` установлен через `install.sh`. |
+| `GAMDL_CODEC_PRIORITY` | `alac,aac` | Приоритет кодеков для `gamdl`. |
+| `GAMDL_DRM_FALLBACK` | `auto` | Бэкенд DRM для `gamdl` (`auto`, `widevine`, `playready`). |
+| `GAMDL_PLAYREADY_DEVICE` | `""` | Опциональный путь к `.prd` файлу устройства PlayReady. |
+| `PROVIDER_PRIORITY` | `yadal,yamdl,gamdl` | Порядок фоллбэка загрузчиков для новых пользователей. |
+| `MAX_DOWNLOADS_PER_RUN` | `20` | Максимум новых загрузок на пользователя за один прогон. |
+| `YADAL_MAX_FAILURES` | `3` | Порог подряд идущих ошибок для срабатывания предохранителя. |
+| `MAX_RUN_MINUTES` | `45` | Бюджет времени на один запуск пользователя (мин). |
+| `DRY_RUN_DOWNLOAD` | `0` | `1` = режим предпросмотра без скачивания и удаления. |
+| `TOTAL_TRACKS` | `150` | Целевое количество треков в плейлисте `Daily Discovery`. |
+| `MAX_PER_ARTIST` | `3` | Максимум треков одного артиста в плейлисте (`0` = без лимита). |
+| `RETENTION_DAYS` | `30` | Срок хранения нелайкнутых треков в `DailyDiscovery` (дней). |
+| `CRON_SLEEP_MAX_SEC` | `129600` | Максимальная случайная задержка перед `--cron` (36 часов). |
+| `MUSIC_ROOT` | `/srv/music` | Корневая папка библиотеки по умолчанию. |
+| `DISCOVERY_DIR` | `/srv/music/DailyDiscovery` | Папка `DailyDiscovery` по умолчанию. |
+| `VARIOUS_DIR` | `/srv/music/Various` | Папка `Various` по умолчанию. |
+| `VARIOUS_ALBUMS_DIR` | `/srv/music/Various Albums` | Папка `Various Albums` по умолчанию. |
+| `NEXTCLOUD_ENABLED` | `0` | `1` = включить интеграцию Nextcloud `occ`. |
+| `NEXTCLOUD_OCC_CMD` | `""` | Команда `occ` (например `php /var/www/nextcloud/occ` или `docker exec -u www-data nextcloud php /var/www/html/occ`). |
+| `NEXTCLOUD_USER` | `""` | Пользователь Nextcloud для путей `NC_PATH_*`. |
+| `NC_PATH_MUSIC` / `DISCOVERY` / `VARIOUS` / `VARIOUS_ALBUMS` | `""` | Виртуальные пути Nextcloud для `occ files:scan --path=...`. |
+
+</details>
+
+---
+
+## 5. Справочник REST API веб-панели
+
+<details>
+<summary><b>🌐 Все HTTP-эндпоинты (web_panel.py)</b></summary>
+
+| Метод и путь | Доступ | Описание |
+|---|---|---|
+| `GET /` | Все | Отдаёт `index.html`. |
+| `POST /api/auth/login` | Все | Авторизация через `NAVIDROME_URL/auth/login`, проверка SSO, генерация и шифрование `nd_token`/`nd_salt`, возврат JWT. |
+| `GET /api/auth/me` | Польз. | Проверка JWT через `/api/keepalive/keepalive`, возвращает `{username, is_admin}`. |
+| `GET /api/config` | Польз. | Профиль, квота/место на диске, статусы провайдеров, Nextcloud, а для админа — `suggested_libraries` и `debug_logging`. |
+| `POST /api/navidrome/reauth` | Польз. | Перегенерация Subsonic `nd_token`/`nd_salt` (и обновление `.env` для админа). |
+| `POST /api/user/profile` | Польз. | Сохранение `lb_user`, `lb_token` (шифруется), `provider_priority`, `weekly_playlists_enabled`, `service_active`. |
+| `POST /api/user/activate` | Польз. | Проверка LB + >=1 авторизованного загрузчика, создание/подключение `DailyDiscovery`, `Various`, `Various Albums` (`1775`), `dirs_confirmed=1`, `service_active=1`. |
+| `POST /api/user/deactivate` | Польз. | Ставит `service_active=0` и отменяет `queued` задачи `discovery_run` пользователя без удаления файлов. |
+| `POST /api/user/storage/confirm` | Админ | Ручная настройка папок и Nextcloud `occ` с правами `1775` и откатом. |
+| `POST/GET /api/providers/yadal/auth/{start,input,status}` | Польз. | Интерактивный `pty` TIDAL PKCE в веб-UI. |
+| `POST/GET /api/providers/yamdl/auth/{start,status}` | Польз. | Yandex Music OAuth Device Flow (`verification_url` + `user_code`). |
+| `POST/GET /api/providers/gamdl/auth/{start,input,status}` | Польз. | Интерактивный `pty` Apple Music `gamdl auth`. |
+| `GET /api/logs` | Польз. | Хвост лога с фильтрами `mine`, `level` и скрытием `[DL_RAW]` от не-админов + состояние воркера/блокировки. |
+| `POST /api/rebuild` | Польз. | Постановка `discovery_run` в очередь (`init=0|1`, `dry_run=0|1`). |
+| `POST /api/nextcloud/scan` | Польз. | Постановка `nextcloud_scan` в очередь (`scope`). |
+| `POST /api/tidal/download` | Польз. | Постановка `provider_download` в очередь (`url`, `target`, `provider=auto|yadal|yamdl|gamdl`, `folder_name`). |
+| `GET /api/tidal/status/{job_id}` | Польз. | Статус задачи и одноразовый `download_ticket` для готового ZIP. |
+| `GET /api/tidal/zip/{job_id}?ticket=...` | Тикет | Отдача ZIP-архива и удаление временной папки после скачивания. |
+| `GET /api/admin/overview` | Админ | Синхронизация всех пользователей из Navidrome `/api/user`, список пользователей, очередь задач, место на диске, размер кэша MB. |
+| `POST /api/admin/user` | Админ | Управление `sso_enabled`, `service_active`, `quota_gb` и путями хранения пользователя. |
+| `POST /api/debug/toggle` | Админ | Переключение `debug_logging` (`0`/`1`) в SQLite. |
+| `GET /api/debug/diagnostics` | Админ | Диагностика: Python, SQLite, блокировки, провайдеры, `systemctl`, `journalctl`. |
+
+</details>
+
+---
+
+## 6. Установщик (`install.sh`), бэкапы, Docker и отладка
+
+<details>
+<summary><b>🛠️ Флаги install.sh, бэкапы (3 версии), Docker и команды отладки</b></summary>
+
+- `--check`: проверка `systemd`, таймера, `cron`, таблиц SQLite, бинарников и порта.
+- `--dry-run`: тестовый прогон `daily_discovery.py --dry-run`.
+- `--update`: скачивание обновлений с GitHub, создание снапшота (хранятся 3 последних в `/var/backups/daily_discovery/snapshots/`), обновление `venv`/бинарников, миграция SQLite и рестарт служб. При ошибке — автооткат через `set -E` ERR trap.
+- `--localupdate`: то же самое, но из текущей локальной папки без клонирования GitHub.
+- `--restore`: интерактивное восстановление любого из 3 сохранённых бэкапов.
+- `--reconfigure` / `--reniew-session` / `--lang en|ru` / `--remove`: перенастройка, CLI-вход в TIDAL, смена языка, удаление (музыка не удаляется).
+
+**Работа с Docker:**
+- **Navidrome в Docker:** `NAVIDROME_URL=http://127.0.0.1:4533`, `MUSIC_ROOT` — **хостовая** папка bind-mount, `NAVIDROME_DB_PATH` — путь к `navidrome.db` на хосте (или пусто). Совместите `UID:GID` `SVC_USER` с `PUID:PGID` контейнера.
+- **Nextcloud в Docker:** `NEXTCLOUD_OCC_CMD="docker exec -u www-data <контейнер> php /var/www/html/occ"` + добавьте `SVC_USER` в группу `docker`.
+
+**Консольная отладка:**
 ```bash
 sudo -u navidrome /opt/daily_discovery/venv/bin/python /opt/daily_discovery/daily_discovery.py --dry-run --debug
 sudo -u navidrome /opt/daily_discovery/venv/bin/python /opt/daily_discovery/mb_prefetch.py --debug
-journalctl -u discovery-web -u discovery-mb-prefetch -n 100 --no-pager
+sudo journalctl -u discovery-web -u discovery-mb-prefetch -n 100 --no-pager
 ```
 
-## 7. Работа с Navidrome и Nextcloud в Docker
-- **Navidrome в Docker:** укажите `NAVIDROME_URL` (проброшенный порт на хост, например `http://127.0.0.1:4533`), `MUSIC_ROOT` как **хостовую** папку volume и `NAVIDROME_DB_PATH` как путь на хосте к `navidrome.db` (или оставьте пустым). Совместите `UID:GID` пользователя `SVC_USER` с `PUID`/`PGID` контейнера.
-- **Nextcloud в Docker:** укажите `NEXTCLOUD_OCC_CMD` в виде `docker exec -u www-data <имя_контейнера> php /var/www/html/occ` и добавьте `SVC_USER` в группу `docker` (или настройте `sudo`).
-
-## 8. Активация, остановка и структура папок
-- **Активация и пауза сервиса:** обычный пользователь не видит системных путей — только кнопку **«Активировать рекомендательный сервис»** (активна после ввода токена ListenBrainz и входа хотя бы в один загрузчик). Кнопка **«Остановить рекомендации»** (доступна и пользователю, и админу, а также в админ-таблице) снимает задачи с очереди и отключает сбор кэша для конкретного пользователя, **не удаляя файлы** и не затрагивая серверную часть.
-- **Безлимитная квота (`quota_gb = 0`):** квота `0` означает отсутствие лимита и отображает свободное место в папке `music` на сервере.
-- **Единая структура файлов и ручные загрузки:** в форме загрузки доступен выбор провайдера (`Авто`, `yadal`, `yamdl`, `gamdl`) и опциональное имя папки (для плейлистов/сборников). `yamdl` раскладывает треки по тегам через `ffprobe` (`Artist - Title.ext` для `Various`, `Artist - Album/Track` для `Various Albums`/`ZIP`, `Artist/Artist - Album/Track` для `music`) и автоматически удаляет `dl_logs.txt`. `gamdl` использует iTunes Search API как fallback, если в MusicBrainz нет ISRC.
-- **Подробный лог загрузчика для админа:** консольный вывод `yadal`/`yamdl`/`gamdl` с тегом `[DL_RAW]` виден в веб-логе администраторам и скрыт от обычных пользователей.
-
-> **Дисклеймер:** Код этого проекта был сгенерирован с помощью нейросети (вайбкодинг), но проверен и протестирован человеком на живом сервере — всё работает. Тем не менее, перед использованием в продакшене рекомендуется делать бэкапы и проверять настройки.
+</details>
