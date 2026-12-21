@@ -11,9 +11,9 @@ from pathlib import Path
 from discovery_modules.config import env_str
 from discovery_modules.db import (
     get_conn,
-    get_user_storage,
     is_managed_file,
     list_managed_files_fifo,
+    normalize_managed_path,
     register_managed_file,
     unregister_managed_file,
     upsert_user_storage,
@@ -45,9 +45,17 @@ def discover_navidrome_libraries() -> list[dict]:
     return []
 
 
-def is_safe_regular_file_inside(path: Path, root_dir: Path) -> tuple[bool, str]:
+def is_safe_regular_file_inside(path: Path, root_dir: Path, *, allow_symlink: bool = False) -> tuple[bool, str]:
     if path.is_symlink():
-        return False, "symlink"
+        if not allow_symlink:
+            return False, "symlink"
+        try:
+            parent_resolved = path.parent.resolve(strict=True)
+            root_resolved = root_dir.resolve(strict=True)
+            parent_resolved.relative_to(root_resolved)
+            return True, ""
+        except Exception:
+            return False, "outside_root"
     if not path.exists():
         return False, "missing"
     if not path.is_file():
@@ -112,9 +120,21 @@ def confirm_and_setup_user_storage(
     nc_path_various_albums: str = "",
 ) -> tuple[bool, str]:
     """
-    Creates directories with sticky bit 1775, verifies Nextcloud if enabled.
+    Validates paths, creates directories with sticky bit 1775, verifies Nextcloud if enabled.
     On any error: rolls back permissions; NEVER deletes pre-existing directories.
     """
+    if not all([music_root.strip(), discovery_dir.strip(), various_dir.strip(), various_albums_dir.strip()]):
+        return False, "All four storage paths (music_root, discovery_dir, various_dir, various_albums_dir) are required"
+
+    root_p = Path(music_root).resolve()
+    disc_p = Path(discovery_dir).resolve()
+    if disc_p == root_p:
+        return False, "discovery_dir must be inside music_root and cannot equal music_root"
+    try:
+        disc_p.relative_to(root_p)
+    except ValueError:
+        return False, "discovery_dir must be inside music_root"
+
     dirs_to_prepare = [
         ("DailyDiscovery", Path(discovery_dir)),
         ("Various", Path(various_dir)),
@@ -140,7 +160,6 @@ def confirm_and_setup_user_storage(
         return "Permissions rolled back."
 
     try:
-        root_p = Path(music_root)
         if not root_p.exists():
             return False, f"music_root does not exist: {music_root}"
 
@@ -153,7 +172,6 @@ def confirm_and_setup_user_storage(
                 d.mkdir(parents=True, exist_ok=True)
                 newly_created.append(d)
             os.chmod(d, 0o1775)
-            # Verify writeability
             probe = d / f".dd_probe_{os.getpid()}"
             probe.write_text("ok", encoding="utf-8")
             probe.unlink()
@@ -208,31 +226,38 @@ def get_dir_size_bytes(path: Path) -> int:
 def enforce_user_quota(
     username: str,
     discovery_dir: Path,
-    quota_gb: float,
+    quota_gb: float | None,
     active_song_paths: set[str],
     *,
+    confirmed_unstarred_paths: set[str],
+    active_song_norms: set[str] | None = None,
     dry_run: bool = False,
 ) -> bool:
-    if quota_gb <= 0 or not discovery_dir.exists():
+    if quota_gb is None or quota_gb <= 0 or not discovery_dir.exists():
         return False
     limit_bytes = int(quota_gb * (1024 ** 3))
     cur_bytes = get_dir_size_bytes(discovery_dir)
     if cur_bytes <= limit_bytes:
         return False
 
+    active_norms = active_song_norms or set()
     changed = False
     for entry in list_managed_files_fifo(username):
         if cur_bytes <= limit_bytes:
             break
         fp = Path(entry["file_path"])
-        if str(fp.resolve()) in active_song_paths:
+        mpath = normalize_managed_path(fp)
+        if mpath in active_song_paths or (entry.get("norm") and entry["norm"] in active_norms):
             continue
-        ok, _ = is_safe_regular_file_inside(fp, discovery_dir)
+        if mpath not in confirmed_unstarred_paths:
+            log_debug(f"[QUOTA] Skipping unknown/starred status: {fp.name}", user=username)
+            continue
+        ok, _ = is_safe_regular_file_inside(fp, discovery_dir, allow_symlink=True)
         if not ok:
-            if not fp.exists():
+            if not fp.exists() and not fp.is_symlink():
                 unregister_managed_file(fp)
             continue
-        size_b = int(entry.get("size_bytes") or fp.stat().st_size)
+        size_b = int(entry.get("size_bytes") or (fp.stat().st_size if not fp.is_symlink() else 0))
         log_msg(tr("quota_evict", mb=size_b / (1024 * 1024), name=fp.name), user=username)
         if not dry_run:
             fp.unlink(missing_ok=True)
@@ -302,7 +327,6 @@ def find_and_link_from_global_index(
         src = Path(r["file_path"])
         if not src.is_file():
             continue
-        # Do not link from inside own discovery_dir
         with contextlib.suppress(ValueError):
             src.resolve().relative_to(discovery_dir.resolve())
             continue
@@ -319,7 +343,7 @@ def find_and_link_from_global_index(
             log_msg(tr("dedup_symlink", name=src.name), user=username)
             if not dry_run:
                 os.symlink(src, dst)
-                register_managed_file(username, dst, norm, "dedup_symlink")
+                register_managed_file(username, dst, norm, "dedup_symlink", target_path=str(src.resolve()))
             return dst
         else:
             log_msg(tr("dedup_copy", name=src.name), user=username)
@@ -339,7 +363,7 @@ def safe_handle_managed_file(
     action: str,
 ) -> bool:
     """Two-level guard: path must be inside discovery_dir AND registered in managed_files."""
-    ok_path, reason = is_safe_regular_file_inside(full_path, discovery_dir)
+    ok_path, reason = is_safe_regular_file_inside(full_path, discovery_dir, allow_symlink=True)
     if not ok_path:
         if reason != "missing":
             log_msg(tr("dd_path_guard", path=str(full_path), reason=reason), level="WARN", user=username)
@@ -352,7 +376,12 @@ def safe_handle_managed_file(
         various_dir.mkdir(parents=True, exist_ok=True)
         target = pick_free_target(various_dir, full_path)
         log_msg(tr("keep_liked", name=full_path.name), user=username)
-        shutil.move(str(full_path), str(target))
+        if full_path.is_symlink():
+            if full_path.exists():
+                shutil.copy2(str(full_path.resolve()), str(target))
+            full_path.unlink(missing_ok=True)
+        else:
+            shutil.move(str(full_path), str(target))
         unregister_managed_file(full_path)
         return True
     elif action == "delete":

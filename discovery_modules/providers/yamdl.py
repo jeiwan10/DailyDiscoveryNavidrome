@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import contextlib
+import json
+import re
 import shutil
 import subprocess
 import threading
@@ -7,7 +9,7 @@ import time
 from pathlib import Path
 
 from discovery_modules.config import env_int, env_str
-from discovery_modules.logger import log_debug, log_msg
+from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery
 from discovery_modules.security import decrypt_secret, encrypt_secret, get_user_state_dir
 
@@ -23,13 +25,13 @@ def get_user_token(username: str) -> str:
     tf = _token_file(username)
     if not tf.is_file():
         return ""
-    return decrypt_secret(tf.read_text(encoding="utf-8", errors="replace").strip())
+    return decrypt_secret(tf.read_text(encoding="utf-8", errors="replace").strip(), username=username)
 
 
 def save_user_token(username: str, token: str) -> None:
     tf = _token_file(username)
     tf.parent.mkdir(parents=True, exist_ok=True)
-    tf.write_text(encrypt_secret(token.strip()), encoding="utf-8")
+    tf.write_text(encrypt_secret(token.strip(), username=username), encoding="utf-8")
     with contextlib.suppress(OSError):
         tf.chmod(0o600)
 
@@ -75,15 +77,12 @@ def get_device_auth_status(username: str) -> dict:
     return dict(st) if st else {"active": False, "done": True, "ok": False, "verification_url": "", "user_code": "", "error": ""}
 
 
-
 def _clean_part(val: str, fallback: str = "Unknown") -> str:
-    import re
     s = re.sub(r'[\\/:*?"<>|]+', " ", (val or "").strip())
     return re.sub(r"\s+", " ", s).strip(" .")[:140] or fallback
 
 
 def _probe_tags(fp: Path) -> dict:
-    import json
     try:
         r = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(fp)],
@@ -122,7 +121,7 @@ def _organize_yamdl_stage(stage_dir: Path, outdir: Path, target_mode: str, folde
         elif target_mode in ("various_albums", "zip", "album"):
             dst_dir = outdir / f"{artist} - {album}"
             dst_name = f"{trk_prefix}{title}{src.suffix}"
-        else:  # music
+        else:
             dst_dir = outdir / artist / f"{artist} - {album}"
             dst_name = f"{trk_prefix}{title}{src.suffix}"
 
@@ -139,7 +138,7 @@ class YamdlProvider(BaseProvider):
     name = "yamdl"
     display_name = "Yandex Music (yamdl)"
     repo_url = "https://github.com/Stmol/yandex-music-downloader"
-    auth_help = "OAuth Device Flow via yandex-music-api (MarshalX/yandex-music-api). Token is encrypted at rest."
+    auth_help = "OAuth Device Flow via yandex-music-api (MarshalX/yandex-music-api). Token is encrypted per user."
 
     def is_available(self) -> bool:
         bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
@@ -147,7 +146,7 @@ class YamdlProvider(BaseProvider):
 
     def get_auth_status(self, username: str) -> dict:
         tok = get_user_token(username)
-        return {"authenticated": bool(tok), "expired": False, "detail": "OAuth token present" if tok else "Not linked"}
+        return {"authenticated": bool(tok), "expired": False, "detail": "OAuth token encrypted" if tok else "Not linked"}
 
     def _find_track_url(self, artist: str, title: str, token: str) -> str | None:
         from yandex_music import Client
@@ -197,7 +196,13 @@ class YamdlProvider(BaseProvider):
             if proxy:
                 cmd.extend(["--proxy", proxy])
             log_msg(f"yamdl: {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
-            proc = subprocess.run(cmd, cwd=str(stage), capture_output=True, text=True, timeout=env_int("YADAL_TIMEOUT_SEC", 120))
+            try:
+                proc = subprocess.run(cmd, cwd=str(stage), capture_output=True, text=True, timeout=env_int("YADAL_TIMEOUT_SEC", 120))
+            except subprocess.TimeoutExpired:
+                return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
+            except OSError as exc:
+                return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
+
             for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
                 if line.strip():
                     log_msg(line.strip(), level="DL_RAW", user=username)
@@ -222,7 +227,11 @@ class YamdlProvider(BaseProvider):
             proxy = env_str("YAMDL_PROXY", "")
             if proxy:
                 cmd.extend(["--proxy", proxy])
-            proc = subprocess.run(cmd, cwd=str(stage), capture_output=True, text=True, timeout=900)
+            try:
+                proc = subprocess.run(cmd, cwd=str(stage), capture_output=True, text=True, timeout=900)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return False, str(exc)
+
             for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
                 if line.strip():
                     log_msg(line.strip(), level="DL_RAW", user=username)

@@ -30,8 +30,11 @@ def download_with_fallback(
     *,
     dry_run: bool = False,
 ) -> DownloadResult:
-    last_result = DownloadResult(ok=False, not_found=True, provider="")
+    attempted_any = False
     any_error = False
+    last_error = ""
+    last_provider = ""
+
     for pname in priority_list:
         prov = get_provider(pname)
         if not prov or not prov.is_available():
@@ -42,6 +45,8 @@ def download_with_fallback(
             log_debug(f"Provider {pname} not authenticated for {username}; skipping", user=username)
             continue
 
+        attempted_any = True
+        last_provider = pname
         res = prov.download_track(query, outdir, username, dry_run=dry_run)
         if res.ok:
             return res
@@ -49,13 +54,14 @@ def download_with_fallback(
             return res
         if res.failed:
             any_error = True
-            last_result = res
+            last_error = res.error
             log_msg(f"[{pname}] Failed for {query.artist} - {query.title}: {res.error}; trying next provider", level="WARN", user=username)
             continue
         if res.not_found:
             log_debug(f"[{pname}] Not found: {query.artist} - {query.title}", user=username)
-            last_result = res
 
-    if any_error and last_result.not_found:
-        return DownloadResult(ok=False, failed=True, not_found=False, provider=last_result.provider, error="All providers failed or missed")
-    return last_result
+    if not attempted_any:
+        return DownloadResult(ok=False, failed=True, not_found=False, provider="", error="No authenticated provider available")
+    if any_error:
+        return DownloadResult(ok=False, failed=True, not_found=False, provider=last_provider, error=last_error or "Provider error")
+    return DownloadResult(ok=False, failed=False, not_found=True, provider=last_provider)

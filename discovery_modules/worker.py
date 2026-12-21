@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 import contextlib
-import hashlib
 import json
-import os
 import re
 import secrets
 import shutil
@@ -11,18 +9,20 @@ import sys
 import threading
 import time
 import urllib.request
-import zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
+import zipfile
 
 from discovery_modules.config import SCRIPT_DIR, STATE_DIR, env_str
 from discovery_modules.db import (
     claim_next_job,
+    cleanup_expired_zip_jobs,
     finish_job,
     get_user,
     get_user_storage,
     init_db,
+    mark_interrupted_jobs,
 )
 from discovery_modules.i18n import tr
 from discovery_modules.logger import log_debug, log_msg
@@ -110,12 +110,14 @@ def _exec_discovery_job(job: dict, payload: dict) -> dict:
         cmd.append("--init")
     if dry_run:
         cmd.append("--dry-run")
+    if payload.get("no_download"):
+        cmd.append("--no-download")
     log_msg(tr("web_dd_start", label="daily_discovery --init" if is_init else "daily_discovery", user=username), user=username)
     proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), capture_output=True, text=True, timeout=3600)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
         log_debug(f"daily_discovery subprocess output: {err}", user=username)
-        raise RuntimeError(f"daily_discovery exited with code {proc.returncode}")
+        raise RuntimeError(f"daily_discovery exited with code {proc.returncode}: {err[-300:]}")
     log_msg(tr("web_dd_done", label="daily_discovery --init" if is_init else "daily_discovery", user=username), user=username)
     return {"ok": True}
 
@@ -220,7 +222,12 @@ def _exec_nextcloud_scan(job: dict, payload: dict) -> dict:
 
 def _worker_loop() -> None:
     init_db()
+    last_cleanup = 0.0
     while True:
+        if time.time() - last_cleanup > 60.0:
+            cleanup_expired_zip_jobs()
+            last_cleanup = time.time()
+
         job = claim_next_job()
         if not job:
             _WORKER_EVENT.wait(timeout=3.0)
@@ -268,6 +275,8 @@ def ensure_worker_started() -> None:
     global _WORKER_STARTED
     with _WORKER_LOCK:
         if not _WORKER_STARTED:
+            init_db()
+            mark_interrupted_jobs()
             threading.Thread(target=_worker_loop, daemon=True, name="dd-worker").start()
             _WORKER_STARTED = True
 

@@ -362,3 +362,8 @@ sudo journalctl -u discovery-web -u discovery-mb-prefetch -n 100 --no-pager
 ```
 
 </details>
+
+## 9. Шифрование сессий (`/dev/shm`), темы интерфейса и лицензия
+- **Шифрование сессий:** `yadal_session.enc` и `gamdl_auth.enc` шифруются индивидуальным ключом `HKDF-SHA256(master_key, username)` и расшифровываются только в RAM (`/dev/shm`, `0700`) на время работы загрузчика. Старые открытые `session.json` / `apple-auth.json` автоматически мигрируют в `.enc` и удаляются.
+- **Модульный фронтенд и темы:** интерфейс разделён на `index.html`, `static/styles.css` и `static/app.js`, поддерживает 3 темы (**Retro XP**, **Светлая**, **Тёмная**) в панели задач и скрывает инъекцию ссылки `daily update` от Nginx.
+- **Лицензия:** код проекта распространяется по **PolyForm Noncommercial License 1.0.0**; бинарник `yadal` — по **GPL-3.0** (`LICENSE-yadal-GPL3.txt`).

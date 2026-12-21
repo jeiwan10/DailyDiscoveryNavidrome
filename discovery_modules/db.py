@@ -2,13 +2,21 @@
 import contextlib
 import json
 import os
+import shutil
 import sqlite3
 import time
 from pathlib import Path
 from typing import Iterator
 
-from discovery_modules.config import DB_FILE, STATE_DIR, env_float, env_str
-from discovery_modules.security import decrypt_secret, encrypt_secret
+from discovery_modules.config import DB_FILE, SCRIPT_DIR, STATE_DIR, env_float, env_str
+from discovery_modules.security import (
+    decrypt_secret,
+    encrypt_secret,
+    get_user_state_dir,
+    legacy_safe_username,
+    safe_username,
+    write_encrypted_bytes,
+)
 
 
 def get_conn() -> sqlite3.Connection:
@@ -115,6 +123,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
                 file_path TEXT NOT NULL UNIQUE,
+                target_path TEXT NOT NULL DEFAULT '',
                 norm TEXT NOT NULL DEFAULT '',
                 size_bytes INTEGER NOT NULL DEFAULT 0,
                 source_provider TEXT NOT NULL DEFAULT '',
@@ -147,6 +156,9 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs_queue(status, created_at);
             """
         )
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(managed_files)").fetchall()}
+        if "target_path" not in cols:
+            conn.execute("ALTER TABLE managed_files ADD COLUMN target_path TEXT NOT NULL DEFAULT '';")
     finally:
         conn.close()
 
@@ -189,14 +201,15 @@ def ensure_user(
                     username, is_admin, sso_enabled, service_active,
                     lb_user, lb_token_enc, nd_token_enc, nd_salt_enc,
                     quota_gb, provider_priority_json, weekly_playlists_enabled, created_at
-                ) VALUES (?, ?, ?, 1, '', '', ?, ?, ?, ?, 1, ?)
+                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, 1, ?)
                 """,
                 (
                     username,
                     1 if is_admin else 0,
                     1 if (sso_enabled or is_admin) else 0,
-                    encrypt_secret(nd_token or ""),
-                    encrypt_secret(nd_salt or ""),
+                    1 if is_admin else 0,
+                    encrypt_secret(nd_token or "", username),
+                    encrypt_secret(nd_salt or "", username),
                     default_quota,
                     default_prio,
                     now,
@@ -217,10 +230,10 @@ def ensure_user(
                 params.append(1 if sso_enabled else 0)
             if nd_token is not None:
                 updates.append("nd_token_enc=?")
-                params.append(encrypt_secret(nd_token))
+                params.append(encrypt_secret(nd_token, username))
             if nd_salt is not None:
                 updates.append("nd_salt_enc=?")
-                params.append(encrypt_secret(nd_salt))
+                params.append(encrypt_secret(nd_salt, username))
             if updates:
                 params.append(username)
                 conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
@@ -235,9 +248,10 @@ def get_user(username: str) -> dict | None:
         if not row:
             return None
         d = dict(row)
-        d["lb_token"] = decrypt_secret(d.get("lb_token_enc") or "")
-        d["nd_token"] = decrypt_secret(d.get("nd_token_enc") or "")
-        d["nd_salt"] = decrypt_secret(d.get("nd_salt_enc") or "")
+        d["lb_token"] = decrypt_secret(d.get("lb_token_enc") or "", username)
+        d["nd_token"] = decrypt_secret(d.get("nd_token_enc") or "", username)
+        d["nd_salt"] = decrypt_secret(d.get("nd_salt_enc") or "", username)
+        d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
         with contextlib.suppress(Exception):
             d["provider_priority"] = json.loads(d.get("provider_priority_json") or '["yadal","yamdl","gamdl"]')
         if not isinstance(d.get("provider_priority"), list):
@@ -251,7 +265,12 @@ def list_users() -> list[dict]:
     conn = get_conn()
     try:
         rows = conn.execute("SELECT * FROM users ORDER BY is_admin DESC, username ASC").fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
+            out.append(d)
+        return out
     finally:
         conn.close()
 
@@ -279,7 +298,7 @@ def update_user_profile(
         params.append(lb_user.strip())
     if lb_token is not None:
         updates.append("lb_token_enc=?")
-        params.append(encrypt_secret(lb_token.strip()))
+        params.append(encrypt_secret(lb_token.strip(), username))
     if provider_priority is not None:
         updates.append("provider_priority_json=?")
         params.append(json.dumps(provider_priority))
@@ -332,21 +351,6 @@ def upsert_user_storage(username: str, **fields: object) -> None:
             f"ON CONFLICT(username) DO UPDATE SET {updates}",
             vals,
         )
-
-
-def get_mb_cache_entry(mbid: str) -> dict | None:
-    conn = get_conn()
-    try:
-        row = conn.execute("SELECT artist, title, isrcs_json FROM mb_cache WHERE mbid=?", (mbid,)).fetchone()
-        if not row:
-            return None
-        return {
-            "artist": row["artist"],
-            "title": row["title"],
-            "isrcs": json.loads(row["isrcs_json"] or "[]"),
-        }
-    finally:
-        conn.close()
 
 
 def get_mb_cache_bulk(mbids: list[str]) -> dict[str, dict]:
@@ -462,23 +466,36 @@ def add_blacklist(username: str, norms: set[str]) -> None:
         )
 
 
-def register_managed_file(username: str, file_path: Path, norm: str, provider: str) -> None:
-    resolved = str(file_path.resolve())
-    size = file_path.stat().st_size if file_path.exists() else 0
+def normalize_managed_path(file_path: Path) -> str:
+    """Normalizes parent directory without dereferencing a final symlink."""
+    return str(file_path.parent.resolve() / file_path.name)
+
+
+def register_managed_file(
+    username: str,
+    file_path: Path,
+    norm: str,
+    provider: str,
+    *,
+    target_path: str = "",
+) -> None:
+    mpath = normalize_managed_path(file_path)
+    size = file_path.stat().st_size if (file_path.exists() and not file_path.is_symlink()) else 0
     with db_tx() as conn:
         conn.execute(
-            "INSERT INTO managed_files(username, file_path, norm, size_bytes, source_provider, created_at) VALUES(?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(file_path) DO UPDATE SET username=excluded.username, norm=excluded.norm, size_bytes=excluded.size_bytes",
-            (username, resolved, norm, size, provider, time.time()),
+            "INSERT INTO managed_files(username, file_path, target_path, norm, size_bytes, source_provider, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(file_path) DO UPDATE SET username=excluded.username, target_path=excluded.target_path, norm=excluded.norm, size_bytes=excluded.size_bytes",
+            (username, mpath, target_path, norm, size, provider, time.time()),
         )
 
 
 def is_managed_file(username: str, file_path: Path) -> bool:
+    mpath = normalize_managed_path(file_path)
     conn = get_conn()
     try:
         row = conn.execute(
             "SELECT 1 FROM managed_files WHERE username=? AND file_path=?",
-            (username, str(file_path.resolve())),
+            (username, mpath),
         ).fetchone()
         return row is not None
     finally:
@@ -498,8 +515,9 @@ def list_managed_files_fifo(username: str) -> list[dict]:
 
 
 def unregister_managed_file(file_path: Path) -> None:
+    mpath = normalize_managed_path(file_path)
     with db_tx() as conn:
-        conn.execute("DELETE FROM managed_files WHERE file_path=?", (str(file_path.resolve()),))
+        conn.execute("DELETE FROM managed_files WHERE file_path=?", (mpath,))
 
 
 def enqueue_job(job_id: str, username: str, job_type: str, payload: dict) -> None:
@@ -559,92 +577,176 @@ def finish_job(job_id: str, status: str, result: dict | None = None, error: str 
         )
 
 
-def migrate_legacy_json_if_needed(admin_username: str = "") -> None:
+def mark_interrupted_jobs() -> None:
+    with db_tx() as conn:
+        conn.execute(
+            "UPDATE jobs_queue SET status='interrupted', finished_at=?, error='Service restarted while job was running' "
+            "WHERE status='running'",
+            (time.time(),),
+        )
+
+
+def cleanup_expired_zip_jobs(ttl_default: int = 600) -> None:
+    now = time.time()
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT job_id, result_json FROM jobs_queue WHERE status='ready'").fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        with contextlib.suppress(Exception):
+            res = json.loads(r["result_json"] or "{}")
+            exp = float(res.get("ticket_exp") or 0.0)
+            if exp and now > exp:
+                jdir = res.get("job_dir")
+                if jdir:
+                    shutil.rmtree(jdir, ignore_errors=True)
+                finish_job(r["job_id"], "expired", result={"status": "expired"}, error="ZIP expired")
+
+
+def _migrate_plaintext_sessions(admin_user: str) -> None:
+    """Encrypts legacy plaintext session.json / apple-auth.json and deletes plaintext copies."""
+    for u in list_users():
+        uname = u["username"]
+        udir = get_user_state_dir(uname)
+        # Migrate legacy dir name if safe_username changed and is unique
+        old_dir = (STATE_DIR / "users" / legacy_safe_username(uname))
+        if old_dir.is_dir() and old_dir.resolve() != udir.resolve() and legacy_safe_username(uname) != "default":
+            for sub in ("yadal/session.json", "gamdl/apple-auth.json", "yamdl_token.enc"):
+                src = old_dir / sub
+                if src.is_file():
+                    dst = udir / sub
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if not dst.exists():
+                        shutil.move(str(src), str(dst))
+
+        plain_yadal = udir / "yadal" / "session.json"
+        enc_yadal = udir / "yadal_session.enc"
+        if plain_yadal.is_file():
+            data = plain_yadal.read_bytes()
+            if data.strip() and not enc_yadal.exists():
+                write_encrypted_bytes(enc_yadal, data, username=uname)
+            plain_yadal.unlink(missing_ok=True)
+
+        plain_gamdl = udir / "gamdl" / "apple-auth.json"
+        enc_gamdl = udir / "gamdl_auth.enc"
+        if plain_gamdl.is_file():
+            data = plain_gamdl.read_bytes()
+            if data.strip() and not enc_gamdl.exists():
+                write_encrypted_bytes(enc_gamdl, data, username=uname)
+            plain_gamdl.unlink(missing_ok=True)
+
+    # Legacy global config*/yadal/session.json -> admin encrypted store
+    admin_enc = get_user_state_dir(admin_user) / "yadal_session.enc"
+    for cand in (
+        Path(env_str("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))) / "yadal" / "session.json",
+        Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / "session.json",
+        Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / ".local" / "share" / "yadal" / "session.json",
+        SCRIPT_DIR / "config_album" / "yadal" / "session.json",
+    ):
+        if cand.is_file():
+            data = cand.read_bytes()
+            if data.strip() and not admin_enc.exists():
+                write_encrypted_bytes(admin_enc, data, username=admin_user)
+            cand.unlink(missing_ok=True)
+
+
+def sync_admin_from_env(admin_username: str = "") -> None:
+    """Explicitly syncs admin settings from .env into SQLite (called by install.sh --install/--reconfigure)."""
     init_db()
     admin_user = admin_username or env_str("ND_USER", "admin")
     ensure_user(
         admin_user,
         is_admin=True,
         sso_enabled=True,
-        nd_token=env_str("ND_TOKEN", ""),
-        nd_salt=env_str("ND_SALT", ""),
+        nd_token=env_str("ND_TOKEN", "") or None,
+        nd_salt=env_str("ND_SALT", "") or None,
     )
-
-    if get_setting("legacy_migrated") == "1":
-        return
-
-    # Migrate admin env storage & LB settings if not yet populated
-    storage = get_user_storage(admin_user)
-    if not storage.get("music_root"):
-        upsert_user_storage(
-            admin_user,
-            music_root=env_str("MUSIC_ROOT", "/srv/music"),
-            discovery_dir=env_str("DISCOVERY_DIR", "/srv/music/DailyDiscovery"),
-            various_dir=env_str("VARIOUS_DIR", "/srv/music/Various"),
-            various_albums_dir=env_str("VARIOUS_ALBUMS_DIR", "/srv/music/Various Albums"),
-            nextcloud_enabled=1 if env_str("NEXTCLOUD_ENABLED", "0") == "1" else 0,
-            nc_occ_cmd=env_str("NEXTCLOUD_OCC_CMD", ""),
-            nc_path_music=env_str("NC_PATH_MUSIC", ""),
-            nc_path_discovery=env_str("NC_PATH_DISCOVERY", ""),
-            nc_path_various=env_str("NC_PATH_VARIOUS", ""),
-            nc_path_various_albums=env_str("NC_PATH_VARIOUS_ALBUMS", ""),
-            dirs_confirmed=1,
-        )
-    admin_row = get_user(admin_user)
-    if admin_row and not admin_row.get("lb_user") and env_str("LISTENBRAINZ_USER"):
+    upsert_user_storage(
+        admin_user,
+        music_root=env_str("MUSIC_ROOT", "/srv/music"),
+        discovery_dir=env_str("DISCOVERY_DIR", "/srv/music/DailyDiscovery"),
+        various_dir=env_str("VARIOUS_DIR", "/srv/music/Various"),
+        various_albums_dir=env_str("VARIOUS_ALBUMS_DIR", "/srv/music/Various Albums"),
+        nextcloud_enabled=1 if env_str("NEXTCLOUD_ENABLED", "0") == "1" else 0,
+        nc_occ_cmd=env_str("NEXTCLOUD_OCC_CMD", ""),
+        nc_path_music=env_str("NC_PATH_MUSIC", ""),
+        nc_path_discovery=env_str("NC_PATH_DISCOVERY", ""),
+        nc_path_various=env_str("NC_PATH_VARIOUS", ""),
+        nc_path_various_albums=env_str("NC_PATH_VARIOUS_ALBUMS", ""),
+        dirs_confirmed=1,
+    )
+    if env_str("LISTENBRAINZ_USER"):
         update_user_profile(
             admin_user,
             lb_user=env_str("LISTENBRAINZ_USER"),
-            lb_token=env_str("LISTENBRAINZ_TOKEN"),
+            lb_token=env_str("LISTENBRAINZ_TOKEN") or None,
         )
 
-    # 1. mb_cache.json
-    mb_cache_path = Path(os.getenv("MB_CACHE_FILE") or str(STATE_DIR / "mb_cache.json"))
-    if mb_cache_path.exists():
-        with contextlib.suppress(Exception):
-            raw = json.loads(mb_cache_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                put_mb_cache_entries({str(k): v for k, v in raw.items() if isinstance(v, dict)})
-            mb_cache_path.rename(mb_cache_path.with_suffix(".json.migrated.bak"))
 
-    # 2. mb_retry_queue.json
-    queue_path = Path(os.getenv("RETRY_QUEUE_FILE") or str(STATE_DIR / "mb_retry_queue.json"))
-    if queue_path.exists():
-        with contextlib.suppress(Exception):
-            q = json.loads(queue_path.read_text(encoding="utf-8"))
-            if isinstance(q, dict) and q.get("mbids"):
-                set_mb_retry_queue(
-                    [str(x) for x in q["mbids"] if x],
-                    retry_after=float(q.get("retry_after", 0.0)),
-                    retry_streak=int(q.get("retry_streak", 0)),
-                )
-            queue_path.rename(queue_path.with_suffix(".json.migrated.bak"))
+def migrate_legacy_json_if_needed(admin_username: str = "") -> None:
+    init_db()
+    admin_user = admin_username or env_str("ND_USER", "admin")
 
-    # 3. discovery_state.json
-    state_path = Path(os.getenv("STATE_FILE") or str(STATE_DIR / "discovery_state.json"))
-    if state_path.exists():
-        with contextlib.suppress(Exception):
-            st = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(st, dict):
-                for slot, info in (st.get("playlists") or {}).items():
-                    if isinstance(info, dict):
-                        upsert_playlist_state(
-                            admin_user,
-                            str(slot),
-                            str(info.get("id") or ""),
-                            int(info.get("count") or 0),
-                        )
-                if "session_index" in st:
-                    set_setting(f"yadal_session_idx:{admin_user}", str(int(st["session_index"])))
-            state_path.rename(state_path.with_suffix(".json.migrated.bak"))
+    if get_setting("legacy_migrated") != "1":
+        ensure_user(
+            admin_user,
+            is_admin=True,
+            sso_enabled=True,
+            nd_token=env_str("ND_TOKEN", "") or None,
+            nd_salt=env_str("ND_SALT", "") or None,
+        )
+        storage = get_user_storage(admin_user)
+        if not storage.get("music_root"):
+            sync_admin_from_env(admin_user)
 
-    # 4. discovery_blacklist.json
-    bl_path = Path(os.getenv("BLACKLIST_FILE") or str(STATE_DIR / "discovery_blacklist.json"))
-    if bl_path.exists():
-        with contextlib.suppress(Exception):
-            bl = json.loads(bl_path.read_text(encoding="utf-8"))
-            if isinstance(bl, list):
-                add_blacklist(admin_user, {str(x) for x in bl if x})
-            bl_path.rename(bl_path.with_suffix(".json.migrated.bak"))
+        mb_cache_path = Path(os.getenv("MB_CACHE_FILE") or str(STATE_DIR / "mb_cache.json"))
+        if mb_cache_path.exists():
+            with contextlib.suppress(Exception):
+                raw = json.loads(mb_cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    put_mb_cache_entries({str(k): v for k, v in raw.items() if isinstance(v, dict)})
+                mb_cache_path.rename(mb_cache_path.with_suffix(".json.migrated.bak"))
 
-    set_setting("legacy_migrated", "1")
+        queue_path = Path(os.getenv("RETRY_QUEUE_FILE") or str(STATE_DIR / "mb_retry_queue.json"))
+        if queue_path.exists():
+            with contextlib.suppress(Exception):
+                q = json.loads(queue_path.read_text(encoding="utf-8"))
+                if isinstance(q, dict) and q.get("mbids"):
+                    set_mb_retry_queue(
+                        [str(x) for x in q["mbids"] if x],
+                        retry_after=float(q.get("retry_after", 0.0)),
+                        retry_streak=int(q.get("retry_streak", 0)),
+                    )
+                queue_path.rename(queue_path.with_suffix(".json.migrated.bak"))
+
+        state_path = Path(os.getenv("STATE_FILE") or str(STATE_DIR / "discovery_state.json"))
+        if state_path.exists():
+            with contextlib.suppress(Exception):
+                st = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(st, dict):
+                    for slot, info in (st.get("playlists") or {}).items():
+                        if isinstance(info, dict):
+                            upsert_playlist_state(
+                                admin_user,
+                                str(slot),
+                                str(info.get("id") or ""),
+                                int(info.get("count") or 0),
+                            )
+                    if "session_index" in st:
+                        set_setting(f"yadal_session_idx:{admin_user}", str(int(st["session_index"])))
+                state_path.rename(state_path.with_suffix(".json.migrated.bak"))
+
+        bl_path = Path(os.getenv("BLACKLIST_FILE") or str(STATE_DIR / "discovery_blacklist.json"))
+        if bl_path.exists():
+            with contextlib.suppress(Exception):
+                bl = json.loads(bl_path.read_text(encoding="utf-8"))
+                if isinstance(bl, list):
+                    add_blacklist(admin_user, {str(x) for x in bl if x})
+                bl_path.rename(bl_path.with_suffix(".json.migrated.bak"))
+
+        set_setting("legacy_migrated", "1")
+    else:
+        ensure_user(admin_user, is_admin=True, sso_enabled=True)
+
+    _migrate_plaintext_sessions(admin_user)

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_ABS="${SELF_DIR}/$(basename "${BASH_SOURCE[0]}")"
+SRC_DIR="$SELF_DIR"
 cd /
 
 APP_DIR="/opt/daily_discovery"
@@ -20,6 +22,7 @@ RATELIMIT_CONF="/etc/nginx/conf.d/discovery-ratelimit.conf"
 MODE="install"
 UI_LANG="en"
 UI_LANG_ARG=""
+LANG_PRE_SELECTED=0
 SYS_LOCALE="C.UTF-8"
 SCREEN_WRAP_DONE=0
 BOOTSTRAPPED_FROM_GIT=0
@@ -49,7 +52,13 @@ while [[ $# -gt 0 ]]; do
     --reconfigure)           MODE="reconfigure"; shift ;;
     --reniew-session)        MODE="renew_session"; shift ;;
     --remove)                MODE="remove"; shift ;;
-    --lang)                  MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2 ;;
+    --lang)
+      if [[ $# -eq 2 && ( "${2:-}" == "en" || "${2:-}" == "ru" ) && "$MODE" == "install" ]]; then
+        UI_LANG="$2"; LANG_PRE_SELECTED=1; shift 2
+      else
+        MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2
+      fi ;;
+    --ui-lang)               UI_LANG="${2:-en}"; LANG_PRE_SELECTED=1; shift 2 ;;
     --screen-wrapped)        SCREEN_WRAP_DONE=1; shift ;;
     --bootstrapped-from-git) BOOTSTRAPPED_FROM_GIT=1; shift ;;
     *) echo "Usage: $0 [--check | --dry-run | --update | --localupdate | --restore | --reconfigure | --reniew-session | --remove | --lang <en|ru>]"; exit 1 ;;
@@ -66,35 +75,22 @@ t() {
   if [[ "$UI_LANG" == "ru" ]]; then printf "%s" "$ru"; else printf "%s" "$en"; fi
 }
 
-explain() {
-  printf "\033[0;36m[?]\033[0m %s\n" "$(t "$1" "$2")" >&2
-}
-
-security_warn() {
-  printf "\033[1;33m[SECURITY]\033[0m %s\n" "$(t "$1" "$2")" >&2
-}
+explain() { printf "\033[0;36m[?]\033[0m %s\n" "$(t "$1" "$2")" >&2; }
+security_warn() { printf "\033[1;33m[SECURITY]\033[0m %s\n" "$(t "$1" "$2")" >&2; }
 
 cleanup_tmp() {
-  if [[ -n "$TMP_FETCH_DIR" && -d "$TMP_FETCH_DIR" ]]; then
-    rm -rf "$TMP_FETCH_DIR" || true
-  fi
+  if [[ -n "$TMP_FETCH_DIR" && -d "$TMP_FETCH_DIR" ]]; then rm -rf "$TMP_FETCH_DIR" || true; fi
 }
 trap cleanup_tmp EXIT
 
 run_as_svc() {
-  if command -v sudo >/dev/null 2>&1; then
-    sudo -u "$SVC_USER" "$@"
-  elif command -v runuser >/dev/null 2>&1; then
-    runuser -u "$SVC_USER" -- "$@"
-  else
-    su -s /bin/sh "$SVC_USER" -c "$(printf '%q ' "$@")"
-  fi
+  if command -v sudo >/dev/null 2>&1; then sudo -u "$SVC_USER" "$@"
+  elif command -v runuser >/dev/null 2>&1; then runuser -u "$SVC_USER" -- "$@"
+  else su -s /bin/sh "$SVC_USER" -c "$(printf '%q ' "$@")"; fi
 }
 
 enable_install_log() {
-  if [[ "$INSTALL_LOG_ACTIVE" -eq 1 ]]; then
-    return 0
-  fi
+  [[ "$INSTALL_LOG_ACTIVE" -eq 1 ]] && return 0
   mkdir -p "$LOGS_DIR"
   touch "$INSTALL_LOG_FILE"
   chmod 0640 "$INSTALL_LOG_FILE" || true
@@ -136,11 +132,9 @@ read_tty() {
 ask() {
   local prompt="$1" default="${2:-}" var
   if [[ -n "$default" ]]; then
-    var="$(read_tty "$prompt [$default]: " 0)"
-    printf "%s\n" "${var:-$default}"
+    var="$(read_tty "$prompt [$default]: " 0)"; printf "%s\n" "${var:-$default}"
   else
-    var="$(read_tty "$prompt: " 0)"
-    printf "%s\n" "$var"
+    var="$(read_tty "$prompt: " 0)"; printf "%s\n" "$var"
   fi
 }
 
@@ -160,19 +154,16 @@ ask_dir() { ask_file "$1" "$2"; }
 ask_secret() {
   local prompt="$1" default="${2:-}" var
   if [[ -n "$default" ]]; then
-    var="$(read_tty "$prompt [Enter = keep]: " 1)"
-    printf "%s\n" "${var:-$default}"
+    var="$(read_tty "$prompt [Enter = keep]: " 1)"; printf "%s\n" "${var:-$default}"
   else
-    var="$(read_tty "$prompt: " 1)"
-    printf "%s\n" "$var"
+    var="$(read_tty "$prompt: " 1)"; printf "%s\n" "$var"
   fi
 }
 
 ask_yn() {
   local prompt="$1" default="${2:-y}" ans hint="[Y/n]"
   [[ "$default" == "n" ]] && hint="[y/N]"
-  ans="$(read_tty "$prompt $hint: " 0)"
-  ans="${ans:-$default}"
+  ans="$(read_tty "$prompt $hint: " 0)"; ans="${ans:-$default}"
   [[ "$ans" =~ ^[YyДд]$ ]]
 }
 
@@ -199,9 +190,7 @@ load_env_safe() {
 
 write_env_file() {
   local target="$1" drop_nd_pass="${2:-1}" example_path="" p
-  for p in "$SRC_DIR/.env.example" "$APP_DIR/.env.example"; do
-    [[ -f "$p" ]] && example_path="$p" && break
-  done
+  for p in "$SRC_DIR/.env.example" "$APP_DIR/.env.example"; do [[ -f "$p" ]] && example_path="$p" && break; done
   python3 - "$target" "$example_path" "$drop_nd_pass" <<'PY'
 import os, re, sys
 from pathlib import Path
@@ -262,15 +251,34 @@ target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 PY
 }
 
-# --- Backup & Restore (3 snapshots) ---
+# --- Consistent Backup (SQLite Backup API + 3 snapshots) & Restore ---
 create_snapshot_backup() {
   [[ -d "$APP_DIR" ]] || return 0
   mkdir -p "$BACKUP_SNAPSHOTS_DIR"
-  local ts snap_dir
+  local ts snap_dir db_path
   ts="$(date +%Y%m%d_%H%M%S)"
   snap_dir="$BACKUP_SNAPSHOTS_DIR/$ts"
   mkdir -p "$snap_dir/app" "$snap_dir/systemd"
-  tar -C "$APP_DIR" --exclude='./venv' --exclude='./logs/*.gz' -cf - . | tar -C "$snap_dir/app" -xf -
+
+  tar -C "$APP_DIR" --exclude='./venv' --exclude='./logs/*.gz' --exclude='./state/daily_discovery.db*' -cf - . | tar -C "$snap_dir/app" -xf -
+  db_path="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
+  if [[ -f "$db_path" ]]; then
+    python3 - "$db_path" "$snap_dir/app/state/daily_discovery.db" <<'PY'
+import sqlite3, sys
+from pathlib import Path
+src_p, dst_p = Path(sys.argv[1]), Path(sys.argv[2])
+dst_p.parent.mkdir(parents=True, exist_ok=True)
+src = sqlite3.connect(str(src_p), timeout=30.0)
+dst = sqlite3.connect(str(dst_p))
+with dst:
+    src.backup(dst)
+dst.close()
+src.close()
+PY
+  fi
+  if [[ -f "$APP_DIR/requirements.txt" ]]; then
+    cp -f "$APP_DIR/requirements.txt" "$snap_dir/requirements.txt"
+  fi
   cp -a /etc/systemd/system/discovery-web.service "$snap_dir/systemd/" 2>/dev/null || true
   cp -a /etc/systemd/system/discovery-mb-prefetch.service "$snap_dir/systemd/" 2>/dev/null || true
   cp -a /etc/systemd/system/discovery-mb-prefetch.timer "$snap_dir/systemd/" 2>/dev/null || true
@@ -278,7 +286,7 @@ create_snapshot_backup() {
     crontab -u "$SVC_USER" -l > "$snap_dir/crontab.bak" 2>/dev/null || true
   fi
   LAST_SNAPSHOT_DIR="$snap_dir"
-  ok "$(t "Created backup snapshot: $snap_dir" "Создан бэкап: $snap_dir")"
+  ok "$(t "Created consistent backup snapshot: $snap_dir" "Создан консистентный бэкап: $snap_dir")"
   local snaps=()
   mapfile -t snaps < <(ls -1dt "$BACKUP_SNAPSHOTS_DIR"/*/ 2>/dev/null || true)
   if [[ ${#snaps[@]} -gt 3 ]]; then
@@ -294,23 +302,49 @@ restore_from_snapshot() {
   local snap_dir="$1"
   [[ -d "$snap_dir/app" ]] || { err "Invalid snapshot: $snap_dir"; return 1; }
   log "$(t "Restoring from snapshot: $snap_dir" "Восстановление из бэкапа: $snap_dir")"
+
+  if [[ -f "$snap_dir/app/state/daily_discovery.db" ]]; then
+    python3 - "$snap_dir/app/state/daily_discovery.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+res = c.execute("PRAGMA integrity_check;").fetchone()
+c.close()
+if not res or res[0] != "ok":
+    sys.exit(1)
+PY
+    if [[ $? -ne 0 ]]; then
+      err "$(t "Snapshot SQLite integrity check failed!" "Проверка целостности SQLite в бэкапе не пройдена!")"
+      return 1
+    fi
+  fi
+
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
   mkdir -p "$APP_DIR"
+  find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name 'venv' ! -name 'logs' -exec rm -rf {} +
   tar -C "$snap_dir/app" -cf - . | tar -C "$APP_DIR" -xf -
   cp -a "$snap_dir/systemd/"*.service /etc/systemd/system/ 2>/dev/null || true
   cp -a "$snap_dir/systemd/"*.timer /etc/systemd/system/ 2>/dev/null || true
+
   detect_previous_service_user
   SVC_USER="${PREV_SVC_USER:-navidrome}"
   SVC_GROUP="$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")"
   if [[ -s "$snap_dir/crontab.bak" ]] && command -v crontab >/dev/null 2>&1; then
     crontab -u "$SVC_USER" "$snap_dir/crontab.bak" || true
   fi
+  if [[ -x "$APP_DIR/venv/bin/pip" && -f "$APP_DIR/requirements.txt" ]]; then
+    "$APP_DIR/venv/bin/pip" install --no-input -q -r "$APP_DIR/requirements.txt" || true
+  fi
   chown -R "$SVC_USER:$SVC_GROUP" "$STATE_DIR" "$LOGS_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album" 2>/dev/null || true
   [[ -f "$APP_DIR/.env" ]] && chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env" && chmod 0600 "$APP_DIR/.env"
+
   systemctl daemon-reload
-  systemctl enable --now discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
-  systemctl restart discovery-web.service 2>/dev/null || true
-  ok "$(t "Restored successfully from $snap_dir" "Успешно восстановлено из $snap_dir")"
+  systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
+  if ! systemctl restart discovery-web.service; then
+    err "$(t "Failed to restart discovery-web.service after restore!" "Ошибка перезапуска discovery-web.service после отката!")"
+    return 1
+  fi
+  systemctl is-active --quiet discovery-web.service || { err "discovery-web.service is not active"; return 1; }
+  ok "$(t "Restored and verified successfully from $snap_dir" "Успешно восстановлено и проверено из $snap_dir")"
 }
 
 run_restore_menu() {
@@ -374,7 +408,7 @@ PY
 prompt_navidrome_token_auth() {
   local nd_url="$1" default_user="${2:-admin}" nd_user nd_pass nd_salt nd_token
   explain "Navidrome admin Subsonic token is used to trigger startScan after admin downloads." "Subsonic-токен администратора Navidrome нужен для запуска startScan после загрузок администратора."
-  security_warn "Your Navidrome password is NEVER saved to disk. It is used once in RAM to compute MD5(password+salt) stored in .env (0600) and encrypted in SQLite. Anyone with root or $SVC_USER access can read .env." "Пароль Navidrome НИКОГДА не сохраняется на диск. Он используется один раз в памяти для вычисления MD5(пароль+соль) в .env (0600) и SQLite. Доступ к .env есть у root и $SVC_USER."
+  security_warn "Your Navidrome password is NEVER saved to disk. It is used once in RAM to compute MD5(password+salt) stored in .env (0600) and encrypted in SQLite." "Пароль Navidrome НИКОГДА не сохраняется на диск. Он используется один раз в памяти для вычисления MD5(пароль+соль) в .env (0600) и SQLite."
   while true; do
     nd_user="$(ask "Navidrome admin user" "$default_user")"
     nd_pass="$(ask_secret "Navidrome password (used only to generate Subsonic token, not stored)" "")"
@@ -508,6 +542,10 @@ ensure_system_locale() {
 }
 
 choose_language() {
+  if [[ "$LANG_PRE_SELECTED" -eq 1 ]]; then
+    SYS_LOCALE="$(map_sys_locale "$UI_LANG")"
+    return 0
+  fi
   local current="en"
   load_env_safe "$APP_DIR/.env"
   [[ "${UI_LANG:-}" == "ru" || "${UI_LANG:-}" == "en" ]] && current="$UI_LANG"
@@ -532,7 +570,7 @@ maybe_wrap_in_screen() {
       esac
     fi
     echo "Reconnect: screen -r daily_discovery_install"
-    exec screen -S daily_discovery_install "$0" "${ORIG_ARGS[@]}" --screen-wrapped
+    exec screen -S daily_discovery_install bash "$SELF_ABS" "${ORIG_ARGS[@]}" --ui-lang "$UI_LANG" --screen-wrapped
   fi
 }
 
@@ -550,7 +588,9 @@ detect_previous_service_user() {
     PREV_SVC_GROUP="$(awk -F= '/^Group=/{print $2; exit}' /etc/systemd/system/discovery-web.service | tr -d '[:space:]' || true)"
   fi
   if [[ -z "$PREV_SVC_USER" ]]; then load_env_safe "$APP_DIR/.env"; PREV_SVC_USER="${SVC_USER:-}"; fi
-  if [[ -n "$PREV_SVC_USER" && -z "$PREV_SVC_GROUP" ]]; then PREV_SVC_GROUP="$(id -gn "$PREV_SVC_USER" 2>/dev/null || echo "$PREV_SVC_USER")"; fi
+  if [[ -n "$PREV_SVC_USER" && -z "$PREV_SVC_GROUP" ]]; then
+    PREV_SVC_GROUP="$(id -gn "$PREV_SVC_USER" 2>/dev/null || echo "$PREV_SVC_USER")"
+  fi
 }
 
 choose_service_user() {
@@ -670,9 +710,7 @@ remove_project_cron_for_user() {
   rc=$?
   set -e
   if [[ "$rc" -ne 0 ]]; then
-    if printf "%s" "$old_cron" | grep -qi "no crontab"; then
-      return 0
-    fi
+    if printf "%s" "$old_cron" | grep -qi "no crontab"; then return 0; fi
     warn "Failed to read crontab for ${user}; leaving crontab untouched: ${old_cron}"
     return 1
   fi
@@ -683,30 +721,17 @@ remove_project_cron_for_user() {
   local tmp_cron
   tmp_cron="$(mktemp)"
   printf "%s\n" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
-  if [[ -s "$tmp_cron" ]]; then
-    crontab -u "$user" "$tmp_cron"
-  else
-    crontab -u "$user" -r 2>/dev/null || true
-  fi
+  if [[ -s "$tmp_cron" ]]; then crontab -u "$user" "$tmp_cron"
+  else crontab -u "$user" -r 2>/dev/null || true; fi
   rm -f "$tmp_cron"
 }
 
 run_remove() {
-  if [[ "$EUID" -ne 0 ]]; then
-    err "Run as root: sudo $0 --remove"
-    exit 1
-  fi
+  if [[ "$EUID" -ne 0 ]]; then err "Run as root: sudo $0 --remove"; exit 1; fi
   detect_previous_service_user
-  local target_user="${PREV_SVC_USER:-navidrome}"
-  local music_root_hint="not set"
-  if [[ -f "$APP_DIR/.env" ]]; then
-    load_env_safe "$APP_DIR/.env"
-    music_root_hint="${MUSIC_ROOT:-not set}"
-  fi
-
-  if ! check_music_overlap_with_app_dir; then
-    exit 1
-  fi
+  local target_user="${PREV_SVC_USER:-navidrome}" music_root_hint="not set"
+  if [[ -f "$APP_DIR/.env" ]]; then load_env_safe "$APP_DIR/.env"; music_root_hint="${MUSIC_ROOT:-not set}"; fi
+  check_music_overlap_with_app_dir || exit 1
 
   log "Remove Daily Discovery / Удаление Daily Discovery"
   echo "Will be removed / Будет удалено:"
@@ -716,53 +741,32 @@ run_remove() {
   echo "  - directory: ${APP_DIR} (.env, logs, state, SQLite DB, config, venv, install.sh)"
   echo "  - untouched: music (${music_root_hint}), Nginx configs"
   echo
-
-  if ! ask_yn "Confirm removal? / Подтвердить удаление?" "n"; then
-    warn "Cancelled / Отменено."
-    exit 0
-  fi
+  ask_yn "Confirm removal? / Подтвердить удаление?" "n" || { warn "Cancelled / Отменено."; exit 0; }
 
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
   systemctl disable discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
-  rm -f /etc/systemd/system/discovery-web.service \
-        /etc/systemd/system/discovery-mb-prefetch.service \
-        /etc/systemd/system/discovery-mb-prefetch.timer \
-        /etc/logrotate.d/daily-discovery
+  rm -f /etc/systemd/system/discovery-web.service /etc/systemd/system/discovery-mb-prefetch.service /etc/systemd/system/discovery-mb-prefetch.timer /etc/logrotate.d/daily-discovery
   systemctl daemon-reload
-
   remove_project_cron_for_user "$target_user" || true
   rm -rf "$APP_DIR" /tmp/daily_discovery.lock
 
-  if [[ -f /usr/local/bin/yadal ]] && ask_yn "Remove /usr/local/bin/yadal? / Удалить бинарник yadal?" "n"; then
-    rm -f /usr/local/bin/yadal
-  fi
-  if [[ -f /usr/local/bin/yamdl ]] && ask_yn "Remove /usr/local/bin/yamdl? / Удалить бинарник yamdl?" "n"; then
-    rm -f /usr/local/bin/yamdl
-  fi
+  if [[ -f /usr/local/bin/yadal ]] && ask_yn "Remove /usr/local/bin/yadal? / Удалить бинарник yadal?" "n"; then rm -f /usr/local/bin/yadal; fi
+  if [[ -f /usr/local/bin/yamdl ]] && ask_yn "Remove /usr/local/bin/yamdl? / Удалить бинарник yamdl?" "n"; then rm -f /usr/local/bin/yamdl; fi
 
   ok "Removed / Удалено. If you added an Nginx block, remove '# --- Daily Discovery BEGIN ---' ... '# --- Daily Discovery END ---' and ${RATELIMIT_CONF}, then run 'sudo nginx -t && sudo systemctl reload nginx'."
   exit 0
 }
 
 fetch_github_update_src() {
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
-  TMP_FETCH_DIR="$tmp_dir"
+  local tmp_dir; tmp_dir="$(mktemp -d)"; TMP_FETCH_DIR="$tmp_dir"
   log "$(t "Fetching updates from GitHub (${REPO_URL})" "Загрузка обновлений с GitHub (${REPO_URL})")"
   if command -v git >/dev/null 2>&1 && git clone --depth 1 "${REPO_URL}.git" "$tmp_dir/repo" >/dev/null 2>&1; then
-    SRC_DIR="$tmp_dir/repo"
-    ok "$(t "Downloaded latest sources via git" "Исходники загружены через git")"
-    return 0
+    SRC_DIR="$tmp_dir/repo"; ok "$(t "Downloaded latest sources via git" "Исходники загружены через git")"; return 0
   fi
-  if curl -fsSL "${REPO_URL}/archive/refs/heads/main.tar.gz" -o "$tmp_dir/main.tar.gz" \
-     && tar -xzf "$tmp_dir/main.tar.gz" -C "$tmp_dir" \
-     && [[ -d "$tmp_dir/DailyDiscoveryNavidrome-main" ]]; then
-    SRC_DIR="$tmp_dir/DailyDiscoveryNavidrome-main"
-    ok "$(t "Downloaded latest sources via archive" "Исходники загружены архивом")"
-    return 0
+  if curl -fsSL "${REPO_URL}/archive/refs/heads/main.tar.gz" -o "$tmp_dir/main.tar.gz" && tar -xzf "$tmp_dir/main.tar.gz" -C "$tmp_dir" && [[ -d "$tmp_dir/DailyDiscoveryNavidrome-main" ]]; then
+    SRC_DIR="$tmp_dir/DailyDiscoveryNavidrome-main"; ok "$(t "Downloaded latest sources via archive" "Исходники загружены архивом")"; return 0
   fi
-  err "$(t "Failed to fetch updates from GitHub" "Не удалось загрузить обновления с GitHub")"
-  return 1
+  err "$(t "Failed to fetch updates from GitHub" "Не удалось загрузить обновления с GitHub")"; return 1
 }
 
 check_listenbrainz_token() {
@@ -773,30 +777,18 @@ check_listenbrainz_token() {
   http_code="$(curl -s -o "$tmp_json" -w '%{http_code}' -H "Authorization: Token ${lb_token}" "https://api.listenbrainz.org/1/validate-token" || echo 000)"
   valid="$(python3 -c 'import json,sys; print("1" if json.load(open(sys.argv[1])).get("valid") else "0")' "$tmp_json" 2>/dev/null || echo 0)"
   rm -f "$tmp_json"
-  if [[ "$http_code" == "200" && "$valid" == "1" ]]; then
-    ok "$(t "ListenBrainz token verified" "Токен ListenBrainz подтверждён")"
-    return 0
-  fi
-  warn "$(t "ListenBrainz token check failed (HTTP $http_code)" "Проверка токена ListenBrainz не прошла (HTTP $http_code)")"
-  return 1
+  if [[ "$http_code" == "200" && "$valid" == "1" ]]; then ok "$(t "ListenBrainz token verified" "Токен ListenBrainz подтверждён")"; return 0; fi
+  warn "$(t "ListenBrainz token check failed (HTTP $http_code)" "Проверка токена ListenBrainz не прошла (HTTP $http_code)")"; return 1
 }
 
 sync_yadal_session_file() {
   local src_session="$1"
-  local targets=(
-    "$APP_DIR/config/yadal/session.json"
-    "$APP_DIR/config/yadal/.local/share/yadal/session.json"
-    "$APP_DIR/config_single/yadal/session.json"
-    "$APP_DIR/config_album/yadal/session.json"
-  )
+  local targets=("$APP_DIR/config/yadal/session.json" "$APP_DIR/config/yadal/.local/share/yadal/session.json" "$APP_DIR/config_single/yadal/session.json" "$APP_DIR/config_album/yadal/session.json")
   local dst
   for dst in "${targets[@]}"; do
     mkdir -p "$(dirname "$dst")"
-    if [[ "$(readlink -f "$src_session")" != "$(readlink -f "$dst" 2>/dev/null || echo "$dst")" ]]; then
-      cp -f "$src_session" "$dst"
-    fi
-    chown "$SVC_USER:$SVC_GROUP" "$dst"
-    chmod 0600 "$dst"
+    if [[ "$(readlink -f "$src_session")" != "$(readlink -f "$dst" 2>/dev/null || echo "$dst")" ]]; then cp -f "$src_session" "$dst"; fi
+    chown "$SVC_USER:$SVC_GROUP" "$dst"; chmod 0600 "$dst"
   done
 }
 
@@ -860,8 +852,7 @@ print_session_instructions() {
 
 test_yadal_session_file() {
   local session_path="$1" tmp_out tmp_log ok_auth=0
-  tmp_out="$(mktemp -d)"; tmp_log="$(mktemp)"
-  chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
+  tmp_out="$(mktemp -d)"; tmp_log="$(mktemp)"; chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
   set +e
   run_as_svc env HOME="$APP_DIR/config/yadal" XDG_CONFIG_HOME="$APP_DIR/config_single" XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
     "$YADAL_BIN_SELECTED" download --session-file "$session_path" --output "$tmp_out" https://tidal.com/track/437468401 >"$tmp_log" 2>&1
@@ -878,7 +869,7 @@ run_renew_session_menu() {
     if command -v yadal >/dev/null 2>&1; then YADAL_BIN_SELECTED="$(command -v yadal)"
     else warn "$(t "yadal binary not found" "Бинарник yadal не найден")"; print_session_instructions; return 0; fi
   fi
-  security_warn "session.json contains OAuth access/refresh tokens for TIDAL. It is stored with chmod 0600 (readable only by $SVC_USER and root)." "session.json содержит OAuth-токены доступа/обновления TIDAL. Он хранится с правами 0600 (доступ только у $SVC_USER и root)."
+  security_warn "Plaintext session.json will be encrypted into state/ during DB migration and removed from disk." "Открытый session.json будет зашифрован при миграции БД и удалён с диска."
   echo "  1) $(t "Interactive TIDAL PKCE authorization" "Авторизоваться в TIDAL в интерактивном режиме (PKCE)")"
   echo "  2) $(t "Specify existing session.json and test" "Указать существующий session.json и проверить")"
   local ch; ch="$(ask "$(t "Choice [1-2]" "Выбор [1-2]")" "1")"
@@ -891,13 +882,11 @@ run_renew_session_menu() {
         warn "$(t "File not found or empty: $src_file" "Файл не найден или пуст: $src_file")"
         ask_yn "$(t "Retry path?" "Повторить ввод пути?")" "y" || { print_session_instructions; return 0; }
       done
-      if test_yadal_session_file "$src_file"; then
-        sync_yadal_session_file "$src_file"; detect_tidal_country_from_session "$src_file" || true
+      if test_yadal_session_file "$src_file"; then sync_yadal_session_file "$src_file"; detect_tidal_country_from_session "$src_file" || true
       else print_session_instructions; fi ;;
     *)
       local tmp_out; tmp_out="$(mktemp -d)"; chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
       log "$(t "Interactive TIDAL PKCE Authorization" "Интерактивная PKCE-авторизация TIDAL")"
-      echo "$(t "Open the URL from yadal, log in to TIDAL, copy the redirect URL, and paste it here." "Откройте ссылку от yadal, войдите в TIDAL, скопируйте URL редиректа и вставьте сюда.")"
       if [[ -r /dev/tty ]]; then
         set +e
         run_as_svc env HOME="$APP_DIR/config/yadal" XDG_CONFIG_HOME="$APP_DIR/config_single" XDG_CACHE_HOME="$APP_DIR/config/yadal/.cache" \
@@ -918,8 +907,8 @@ run_yadal_pkce_auth() {
     ask_yn "$(t "Re-run interactive TIDAL PKCE login anyway?" "Повторить интерактивный PKCE-вход в TIDAL?")" "n" || return 0
   else
     warn "$(t "No TIDAL session.json found" "Файл session.json не найден")"
-    explain "TIDAL PKCE session allows downloading tracks and searching via authenticated TIDAL API." "PKCE-сессия TIDAL нужна для поиска и скачивания треков через авторизованный API TIDAL."
-    security_warn "OAuth tokens are saved into session.json (chmod 0600). Your TIDAL password is entered only on TIDAL's official login page." "OAuth-токены сохраняются в session.json (chmod 0600). Ваш пароль TIDAL вводится только на официальной странице входа TIDAL."
+    explain "TIDAL PKCE session allows downloading tracks via authenticated TIDAL API." "PKCE-сессия TIDAL нужна для поиска и скачивания треков через TIDAL API."
+    security_warn "OAuth tokens are encrypted at rest; your TIDAL password is entered only on TIDAL's official login page." "OAuth-токены шифруются при хранении; пароль TIDAL вводится только на официальной странице входа TIDAL."
     ask_yn "$(t "Run interactive TIDAL PKCE login now?" "Выполнить интерактивный PKCE-вход в TIDAL сейчас?")" "y" || { print_session_instructions; return 0; }
   fi
   local tmp_out; tmp_out="$(mktemp -d)"; chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
@@ -935,8 +924,7 @@ run_yadal_pkce_auth() {
 
 acquire_yadal_binary() {
   detect_repo_url
-  local arch pkg_arch
-  arch="$(uname -m)"
+  local arch pkg_arch; arch="$(uname -m)"
   case "$arch" in x86_64) pkg_arch="amd64" ;; aarch64) pkg_arch="arm64" ;; *) pkg_arch="$arch" ;; esac
 
   echo
@@ -945,9 +933,7 @@ acquire_yadal_binary() {
 
   if command -v yadal >/dev/null 2>&1; then
     if ask_yn "$(t "Use existing yadal at $(command -v yadal)?" "Использовать найденный yadal ($(command -v yadal))?")" "y"; then
-      YADAL_BIN_SELECTED="$(command -v yadal)"
-      YADAL_INSTALL_SOURCE="${YADAL_INSTALL_SOURCE:-manual_path}"
-      return 0
+      YADAL_BIN_SELECTED="$(command -v yadal)"; YADAL_INSTALL_SOURCE="${YADAL_INSTALL_SOURCE:-manual_path}"; return 0
     fi
   fi
 
@@ -966,59 +952,36 @@ acquire_yadal_binary() {
       1)
         local archive_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz"
         local raw_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
-        local tmp_dir tmp_bin=""
-        tmp_dir="$(mktemp -d)"
+        local tmp_dir tmp_bin=""; tmp_dir="$(mktemp -d)"
         if curl -fsSL "$archive_url" -o "$tmp_dir/yadal.tar.gz" && tar -xzf "$tmp_dir/yadal.tar.gz" -C "$tmp_dir"; then
           tmp_bin="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
-        elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
-          tmp_bin="$tmp_dir/yadal"
-        fi
+        elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then tmp_bin="$tmp_dir/yadal"; fi
         if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
-          install -m 0755 "$tmp_bin" /usr/local/bin/yadal
-          rm -rf "$tmp_dir"
-          YADAL_BIN_SELECTED="/usr/local/bin/yadal"
-          YADAL_INSTALL_SOURCE="repo_jeiwan10"
-          ok "Installed yadal ($pkg_arch)"; return 0
+          install -m 0755 "$tmp_bin" /usr/local/bin/yadal; rm -rf "$tmp_dir"
+          YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="repo_jeiwan10"; ok "Installed yadal ($pkg_arch)"; return 0
         fi
         rm -rf "$tmp_dir"; warn "Failed to download yadal from ${archive_url}" ;;
       2) REPO_URL="$(normalize_dir_path "$(ask "$(t 'Repository URL' 'URL репозитория')" "$REPO_URL")")" ;;
       3)
         local p; p="$(ask_file "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
         if [[ -x "$p" ]]; then
-          install -m 0755 "$p" /usr/local/bin/yadal
-          YADAL_BIN_SELECTED="/usr/local/bin/yadal"
-          YADAL_INSTALL_SOURCE="manual_path"
-          ok "Installed yadal from $p"; return 0
+          install -m 0755 "$p" /usr/local/bin/yadal; YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="manual_path"; ok "Installed yadal from $p"; return 0
         else warn "File not found or not executable: $p"; fi ;;
       4)
-        warn "$(t 'Building yadal from source: installs build tools, git, rustup (--profile minimal), and compiles release binary.' 'Сборка yadal из исходников: установит пакеты сборки, git, rustup (--profile minimal) и скомпилирует релизный бинарник.')"
         case "$PKG_MGR" in
-          apt)
-            local pkg
-            for pkg in build-essential pkg-config libssl-dev git; do
-              dpkg -s "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
-            done
-            [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && apt-get install -y "${INSTALLED_BUILD_PKGS[@]}" ;;
-          dnf)
-            local pkg
-            for pkg in gcc gcc-c++ make pkgconfig openssl-devel git; do
-              rpm -q "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg")
-            done
-            [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && dnf install -y "${INSTALLED_BUILD_PKGS[@]}" ;;
+          apt) for pkg in build-essential pkg-config libssl-dev git; do dpkg -s "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg"); done
+               [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && apt-get install -y "${INSTALLED_BUILD_PKGS[@]}" ;;
+          dnf) for pkg in gcc gcc-c++ make pkgconfig openssl-devel git; do rpm -q "$pkg" >/dev/null 2>&1 || INSTALLED_BUILD_PKGS+=("$pkg"); done
+               [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 ]] && dnf install -y "${INSTALLED_BUILD_PKGS[@]}" ;;
         esac
         if ! command -v cargo >/dev/null 2>&1; then
-          INSTALLED_RUSTUP=1
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+          INSTALLED_RUSTUP=1; curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
           export PATH="$HOME/.cargo/bin:$PATH"
         fi
         CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 cargo install --git https://codeberg.org/tomkoid/yadal --locked
         install -m 0755 "$(command -v yadal)" /usr/local/bin/yadal
-        YADAL_BIN_SELECTED="/usr/local/bin/yadal"
-        YADAL_INSTALL_SOURCE="source_codeberg"
-        YADAL_BUILT_BY_SCRIPT=1
-        return 0 ;;
+        YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="source_codeberg"; YADAL_BUILT_BY_SCRIPT=1; return 0 ;;
       5) [[ ! -x "$YADAL_BIN_SELECTED" ]] && YADAL_BIN_SELECTED=""; return 0 ;;
-      *) warn "Invalid choice: $choice" ;;
     esac
   done
 }
@@ -1036,15 +999,14 @@ check_and_update_yadal() {
       ok "$(t "yadal is already installed and up to date ($latest_tag)" "Пакет для загрузки с TIDAL (yadal) установлен и актуален ($latest_tag)")"
     elif [[ -n "$latest_tag" ]]; then
       if ask_yn "$(t "New yadal release ($latest_tag) found in jeiwan10/DailyDiscoveryNavidrome. Update?" "Найден новый релиз yadal ($latest_tag) в jeiwan10/DailyDiscoveryNavidrome. Обновить?")" "y"; then
-        local tmp_dir; tmp_dir="$(mktemp -d)"
-        local tb=""
+        local tmp_dir tb=""; tmp_dir="$(mktemp -d)"
         if curl -fsSL "${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz" -o "$tmp_dir/y.tar.gz" && tar -xzf "$tmp_dir/y.tar.gz" -C "$tmp_dir"; then
           tb="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
         elif curl -fsSL "${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
           tb="$tmp_dir/yadal"
         fi
-        if true; then
-          [[ -n "$tb" ]] && install -m 0755 "$tb" "$YADAL_BIN_SELECTED" && export YADAL_RELEASE_TAG="$latest_tag" && ok "yadal updated ($latest_tag)"
+        if [[ -n "$tb" ]]; then
+          install -m 0755 "$tb" "$YADAL_BIN_SELECTED"; export YADAL_RELEASE_TAG="$latest_tag"; ok "yadal updated ($latest_tag)"
         fi
         rm -rf "$tmp_dir"
       fi
@@ -1071,14 +1033,8 @@ check_and_update_yadal() {
 cleanup_yadal_build_env() {
   [[ "$YADAL_BUILT_BY_SCRIPT" -eq 0 && "$INSTALLED_RUSTUP" -eq 0 && ${#INSTALLED_BUILD_PKGS[@]} -eq 0 ]] && return 0
   if ask_yn "$(t 'Clean up yadal build environment?' 'Очистить окружение сборки yadal?')" "y"; then
-    if [[ "$INSTALLED_RUSTUP" -eq 1 ]]; then
-      rustup self uninstall -y || true
-      rm -rf "$HOME/.rustup" "$HOME/.cargo"
-    fi
-    if [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 && "$PKG_MGR" == "apt" ]]; then
-      apt-get purge -y "${INSTALLED_BUILD_PKGS[@]}" || true
-      apt-get autoremove -y || true
-    fi
+    if [[ "$INSTALLED_RUSTUP" -eq 1 ]]; then rustup self uninstall -y || true; rm -rf "$HOME/.rustup" "$HOME/.cargo"; fi
+    if [[ ${#INSTALLED_BUILD_PKGS[@]} -gt 0 && "$PKG_MGR" == "apt" ]]; then apt-get purge -y "${INSTALLED_BUILD_PKGS[@]}" || true; apt-get autoremove -y || true; fi
   fi
 }
 
@@ -1100,16 +1056,13 @@ url = ""
 for a in data.get("assets", []):
     n = a.get("name", "").lower()
     if f"linux_{arch}" in n and n.endswith(".zip"):
-        url = a.get("browser_download_url", "")
-        break
+        url = a.get("browser_download_url", ""); break
 print(f"{tag} {url}")
 PY
 ) || true
   fi
-
   if [[ -z "$latest_tag" ]]; then
-    local eff_url
-    eff_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/Stmol/yandex-music-downloader/releases/latest" 2>/dev/null || true)"
+    local eff_url; eff_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/Stmol/yandex-music-downloader/releases/latest" 2>/dev/null || true)"
     latest_tag="${eff_url##*/}"
   fi
   if [[ -z "$dl_url" && -n "$latest_tag" && "$latest_tag" != "latest" ]]; then
@@ -1121,6 +1074,7 @@ PY
       cur_ver="$("${YAMDL_BIN_SELECTED}" --version 2>/dev/null | head -n1 || true)"
       if [[ -n "$latest_tag" && ( "$latest_tag" == "${YAMDL_RELEASE_TAG:-}" || "$cur_ver" == *"${latest_tag#v}"* ) ]]; then
         ok "$(t "yamdl is already installed and up to date ($latest_tag)" "Пакет для загрузки из Яндекс.Музыки (yamdl) установлен и актуален ($latest_tag)")"
+        if ! command -v ffprobe >/dev/null 2>&1 && [[ "$PKG_MGR" == "apt" ]]; then apt-get install -y ffmpeg || true; fi
         return 0
       fi
     else
@@ -1129,9 +1083,7 @@ PY
   fi
 
   ask_yn "$(t "Install/update Yandex Music downloader (yamdl ${latest_tag})?" "Установить/обновить загрузчик Яндекс.Музыки (yamdl ${latest_tag})?")" "y" || return 0
-  if [[ -z "$dl_url" ]]; then
-    warn "$(t 'Could not resolve yamdl release URL; skipping.' 'Не удалось определить ссылку на релиз yamdl; пропуск.')"; return 0
-  fi
+  [[ -z "$dl_url" ]] && { warn "Could not resolve yamdl URL"; return 0; }
 
   local tmp_dir; tmp_dir="$(mktemp -d)"
   if curl -fsSL "$dl_url" -o "$tmp_dir/yamdl.zip"; then
@@ -1145,12 +1097,10 @@ if zipfile.is_zipfile(pkg):
 elif tarfile.is_tarfile(pkg):
     with tarfile.open(pkg) as tf: tf.extractall(out)
 for p in out.rglob("*"):
-    if p.is_file() and p != pkg and p.name.startswith("yamdl"):
-        if p.read_bytes()[:4] == b"\x7fELF":
-            print(p); break
+    if p.is_file() and p != pkg and p.name.startswith("yamdl") and p.read_bytes()[:4] == b"\x7fELF":
+        print(p); break
 else:
-    if pkg.is_file() and pkg.read_bytes()[:4] == b"\x7fELF":
-        print(pkg)
+    if pkg.is_file() and pkg.read_bytes()[:4] == b"\x7fELF": print(pkg)
 PY
 )"
     if [[ -n "$yb" && -f "$yb" ]]; then
@@ -1159,11 +1109,7 @@ PY
       export YAMDL_RELEASE_TAG="$latest_tag"
       if ! command -v ffprobe >/dev/null 2>&1 && [[ "$PKG_MGR" == "apt" ]]; then apt-get install -y ffmpeg || true; fi
       ok "Installed yamdl (${latest_tag})"
-    else
-      warn "$(t 'Extracted yamdl is not a valid Linux ELF binary' 'Скачанный yamdl не является исполняемым ELF-файлом')"
-    fi
-  else
-    warn "$(t "Failed to download $dl_url" "Не удалось скачать $dl_url")"
+    else warn "Extracted yamdl is not a valid Linux ELF binary"; fi
   fi
   rm -rf "$tmp_dir"
 }
@@ -1176,8 +1122,7 @@ acquire_gamdl() {
     latest_g="$(curl -fsSL "https://pypi.org/pypi/gamdl/json" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])' 2>/dev/null || true)"
     if [[ -n "$cur_g" && -n "$latest_g" && "$cur_g" == "$latest_g" ]]; then
       ok "$(t "gamdl is already installed and up to date ($cur_g)" "Пакет для загрузки из Apple Music (gamdl) установлен и актуален ($cur_g)")"
-      GAMDL_ENABLED_VAL="1"
-      return 0
+      GAMDL_ENABLED_VAL="1"; return 0
     fi
   fi
   ask_yn "$(t "Install/update Apple Music downloader (gamdl[widevine] ${latest_g}) in venv?" "Установить/обновить загрузчик Apple Music (gamdl[widevine] ${latest_g}) в venv?")" "n" || return 0
@@ -1234,7 +1179,7 @@ choose_template() {
       2) printf "%s\n" "$standard"; return 0 ;;
       3) printf "%s\n" "$alt"; return 0 ;;
       4)
-        if [[ -r /dev/tty ]]; then IFS= read -e -r -i "$old" -p "MiniJinja > " custom < /dev/tty || true
+        if [[ -r /dev/tty && -w /dev/tty ]]; then IFS= read -e -r -i "$old" -p "MiniJinja > " custom < /dev/tty > /dev/tty 2>&1 || true
         else custom="$(ask "MiniJinja" "$old")"; fi
         case "/$custom/" in *'/../'*|//*|*\\*) warn "$(t "Unsafe path pattern rejected" "Небезопасный шаблон пути отклонён")"; continue ;; esac
         [[ "$custom" != *'{{ track.extension }}'* ]] && { warn "$(t "Template must contain {{ track.extension }}" "Шаблон должен содержать {{ track.extension }}")"; continue; }
@@ -1250,32 +1195,36 @@ write_yadal_toml_if_safe() {
   mkdir -p "$(dirname "$path")"
   python3 - "$path" "$tpl" "$qual" <<'PY'
 import json, os, pathlib, re, sys, tomllib
-p, tpl, qual = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-tpl_toml, qual_toml = json.dumps(tpl, ensure_ascii=False), json.dumps(qual, ensure_ascii=False)
-if p.exists():
-    lines, out, in_dl, found_dl, seen_tpl, seen_qual = p.read_text(encoding="utf-8").splitlines(), [], False, False, False, False
-    def flush():
-        nonlocal seen_tpl, seen_qual
-        if not seen_tpl: out.append(f"output_template = {tpl_toml}"); seen_tpl = True
-        if not seen_qual: out.append(f"audio_quality = {qual_toml}"); seen_qual = True
-    for line in lines:
-        st = line.strip()
-        if re.match(r"^\[.*\]$", st):
-            if in_dl: flush()
-            in_dl = (st == "[download]")
-            if in_dl: found_dl = True
-            out.append(line); continue
-        if in_dl and re.match(r"^output_template\s*=", st): out.append(f"output_template = {tpl_toml}"); seen_tpl = True; continue
-        if in_dl and re.match(r"^audio_quality\s*=", st): out.append(f"audio_quality = {qual_toml}"); seen_qual = True; continue
-        out.append(line)
-    if in_dl: flush()
-    if not found_dl: out.extend(["", "[download]", f"output_template = {tpl_toml}", f"audio_quality = {qual_toml}"])
-    cand = "\n".join(out).rstrip() + "\n"
-else:
-    cand = f'[download]\noutput_path = "~/Music/yadal"\noutput_template = {tpl_toml}\naudio_quality = {qual_toml}\nmax_parallel = 5\n[tags]\nenable = true\n'
-tomllib.loads(cand)
-tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
-tmp.write_text(cand, encoding="utf-8"); os.replace(tmp, p)
+
+def main() -> None:
+    p, tpl, qual = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    tpl_toml, qual_toml = json.dumps(tpl, ensure_ascii=False), json.dumps(qual, ensure_ascii=False)
+    if p.exists():
+        lines, out, in_dl, found_dl, seen_tpl, seen_qual = p.read_text(encoding="utf-8").splitlines(), [], False, False, False, False
+        def flush() -> None:
+            nonlocal seen_tpl, seen_qual
+            if not seen_tpl: out.append(f"output_template = {tpl_toml}"); seen_tpl = True
+            if not seen_qual: out.append(f"audio_quality = {qual_toml}"); seen_qual = True
+        for line in lines:
+            st = line.strip()
+            if re.match(r"^\[.*\]$", st):
+                if in_dl: flush()
+                in_dl = (st == "[download]")
+                if in_dl: found_dl = True
+                out.append(line); continue
+            if in_dl and re.match(r"^output_template\s*=", st): out.append(f"output_template = {tpl_toml}"); seen_tpl = True; continue
+            if in_dl and re.match(r"^audio_quality\s*=", st): out.append(f"audio_quality = {qual_toml}"); seen_qual = True; continue
+            out.append(line)
+        if in_dl: flush()
+        if not found_dl: out.extend(["", "[download]", f"output_template = {tpl_toml}", f"audio_quality = {qual_toml}"])
+        cand = "\n".join(out).rstrip() + "\n"
+    else:
+        cand = f'[download]\noutput_path = "~/Music/yadal"\noutput_template = {tpl_toml}\naudio_quality = {qual_toml}\nmax_parallel = 5\n[tags]\nenable = true\n'
+    tomllib.loads(cand)
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    tmp.write_text(cand, encoding="utf-8"); os.replace(tmp, p)
+
+main()
 PY
 }
 
@@ -1334,6 +1283,7 @@ sub_filter_types text/html;
 sub_filter '</body>' '<script>(function(){if(document.getElementById("dd-footer-link"))return;var a=document.createElement("a");a.id="dd-footer-link";a.href="${footer_url}";a.target="_blank";a.rel="noopener noreferrer";a.textContent="daily update";a.style.cssText="position:fixed;right:10px;bottom:6px;z-index:9999;font-size:11px;opacity:.65;color:inherit;text-decoration:underline;";document.body.appendChild(a);})();</script></body>';
 
 location = /run/updatedailydiscovery/api/auth/login {
+    sub_filter off;
     limit_req zone=discovery_login burst=5 nodelay;
     limit_conn discovery_conn 5;
     limit_req_status 429;
@@ -1352,6 +1302,7 @@ location = /run/updatedailydiscovery/api/auth/login {
 }
 
 location ^~ /run/updatedailydiscovery/ {
+    sub_filter off;
     limit_req zone=discovery_auth burst=60 nodelay;
     limit_conn discovery_conn 15;
     limit_req_status 429;
@@ -1457,10 +1408,10 @@ PY
 
 deploy_files_and_perms() {
   mkdir -p "$APP_DIR" "$STATE_DIR/users" "$LOGS_DIR" "$APP_DIR/discovery_modules/providers" \
-           "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
+           "$APP_DIR/static" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
   enable_install_log
   local f src_f dst_f
-  for f in daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh .env.example README.md SECURITY.md LICENSE; do
+  for f in daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh .env.example README.md SECURITY.md LICENSE LICENSE-yadal-GPL3.txt; do
     src_f="$SRC_DIR/$f"; dst_f="$APP_DIR/$f"
     if [[ -f "$src_f" && "$(readlink -f "$src_f")" != "$(readlink -f "$dst_f" 2>/dev/null || echo "$dst_f")" ]]; then
       cp -f "$src_f" "$dst_f"
@@ -1469,11 +1420,13 @@ deploy_files_and_perms() {
   if [[ -d "$SRC_DIR/discovery_modules" && "$(readlink -f "$SRC_DIR/discovery_modules")" != "$(readlink -f "$APP_DIR/discovery_modules")" ]]; then
     cp -rf "$SRC_DIR/discovery_modules/." "$APP_DIR/discovery_modules/"
   fi
+  if [[ -d "$SRC_DIR/static" && "$(readlink -f "$SRC_DIR/static")" != "$(readlink -f "$APP_DIR/static")" ]]; then
+    cp -rf "$SRC_DIR/static/." "$APP_DIR/static/"
+  fi
   if [[ -d "$SRC_DIR/docs" && "$(readlink -f "$SRC_DIR/docs")" != "$(readlink -f "$APP_DIR/docs" 2>/dev/null || echo "$APP_DIR/docs")" ]]; then
     mkdir -p "$APP_DIR/docs"; cp -rf "$SRC_DIR/docs/." "$APP_DIR/docs/"
   fi
 
-  # Cleanup obsolete root helper files migrated into discovery_modules/
   rm -f "$APP_DIR/i18n.py"
   rm -rf "$APP_DIR/__pycache__"
 
@@ -1495,7 +1448,12 @@ setup_venv() {
 
 run_db_migration() {
   run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import migrate_legacy_json_if_needed; migrate_legacy_json_if_needed()"
-  ok "$(t 'SQLite DB initialized & legacy JSONs migrated' 'База SQLite инициализирована, старые JSON перенесены')"
+  ok "$(t 'SQLite DB initialized & sessions encrypted' 'База SQLite инициализирована, сессии зашифрованы')"
+}
+
+sync_admin_db_from_env() {
+  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import sync_admin_from_env; sync_admin_from_env()"
+  ok "$(t 'Admin settings synchronized to SQLite DB' 'Настройки администратора синхронизированы в SQLite')"
 }
 
 collect_env() {
@@ -1543,10 +1501,7 @@ collect_env() {
     local nc_def="${NEXTCLOUD_OCC_CMD:-php /var/www/nextcloud/occ}"
     if command -v docker >/dev/null 2>&1; then
       local nc_c; nc_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -i nextcloud | head -n1 || true)"
-      if [[ -n "$nc_c" && -z "${NEXTCLOUD_OCC_CMD:-}" ]]; then
-        nc_def="docker exec -u www-data ${nc_c} php /var/www/html/occ"
-        explain "Docker Nextcloud container detected: ${nc_c}" "Обнаружен Docker-контейнер Nextcloud: ${nc_c}"
-      fi
+      if [[ -n "$nc_c" && -z "${NEXTCLOUD_OCC_CMD:-}" ]]; then nc_def="docker exec -u www-data ${nc_c} php /var/www/html/occ"; fi
     fi
     nc_occ="$(ask "occ command" "$nc_def")"
     nc_user="$(ask "Nextcloud user" "${NEXTCLOUD_USER:-admin}")"
@@ -1629,7 +1584,7 @@ ExecStart=${APP_DIR}/venv/bin/uvicorn web_panel:app --host 127.0.0.1 --port ${we
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
-ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album ${APP_DIR}/.env /tmp ${music_root}
+ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album ${APP_DIR}/.env /tmp /dev/shm ${music_root}
 
 [Install]
 WantedBy=multi-user.target
@@ -1676,9 +1631,7 @@ EOF
     mkdir -p "$BACKUP_ROOT"
     printf "%s\n" "$old_cron" > "${BACKUP_ROOT}/crontab_${SVC_USER}.$(date +%Y%m%d_%H%M%S).bak"
     printf "%s\n" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
-  elif ! printf "%s" "$old_cron" | grep -qi "no crontab"; then
-    rm -f "$tmp_cron"; return 0
-  fi
+  elif ! printf "%s" "$old_cron" | grep -qi "no crontab"; then rm -f "$tmp_cron"; return 0; fi
   echo "$cron_line" >> "$tmp_cron"
   crontab -u "$SVC_USER" "$tmp_cron"; rm -f "$tmp_cron"
   if [[ "$USER_CHANGED" -eq 1 && -n "$PREV_SVC_USER" && "$PREV_SVC_USER" != "$SVC_USER" ]]; then
@@ -1693,23 +1646,14 @@ print_final_summary() {
   log "$(t 'Installation summary' 'Итоговая сводка установки')"
   echo "1. Systemd: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
   echo "2. Web UI (Navidrome SSO): ${WEB_UI_URL}"
-  echo "3. Management:"
-  echo "   - sudo ${APP_DIR}/install.sh --check"
-  echo "   - sudo ${APP_DIR}/install.sh --dry-run"
-  echo "   - sudo ${APP_DIR}/install.sh --update"
-  echo "   - sudo ${APP_DIR}/install.sh --localupdate"
-  echo "   - sudo ${APP_DIR}/install.sh --restore"
-  echo "   - sudo ${APP_DIR}/install.sh --reconfigure"
-  echo "   - sudo ${APP_DIR}/install.sh --reniew-session"
-  echo "   - sudo ${APP_DIR}/install.sh --lang en|ru"
-  echo "   - sudo ${APP_DIR}/install.sh --remove"
+  echo "3. Management: --check | --dry-run | --update | --localupdate | --restore | --reconfigure | --reniew-session | --lang | --remove"
   echo "4. Logs: ${APP_LOG_FILE} | Install log: ${INSTALL_LOG_FILE}"
 }
 
 [[ "$MODE" == "check" ]] && run_check
 [[ "$MODE" == "remove" ]] && run_remove
 [[ "$MODE" == "restore" ]] && run_restore_menu
-[[ "$MODE" == "dry_run" ]] && { load_env_safe "$APP_DIR/.env"; "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run; exit $?; }
+if [[ "$MODE" == "dry_run" ]]; then detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; load_env_safe "$APP_DIR/.env"; run_as_svc "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run; exit $?; fi
 
 detect_distro
 
@@ -1748,6 +1692,7 @@ if [[ "$MODE" == "install" ]]; then
   run_yadal_pkce_auth
   collect_env
   run_db_migration
+  sync_admin_db_from_env
   install_units_and_cron
   cleanup_yadal_build_env
   print_final_summary
@@ -1757,13 +1702,9 @@ if [[ "$MODE" == "install" ]]; then
 elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   if [[ "$MODE" == "update" && "$BOOTSTRAPPED_FROM_GIT" -eq 0 ]]; then
     fetch_github_update_src
-    if [[ -f "$SRC_DIR/install.sh" ]]; then
-      chmod 0755 "$SRC_DIR/install.sh"
-      exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git
-    fi
+    if [[ -f "$SRC_DIR/install.sh" ]]; then chmod 0755 "$SRC_DIR/install.sh"; exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git; fi
   fi
-  detect_previous_service_user
-  SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="$(id -gn "$SVC_USER")"; export SVC_USER
+  detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="$(id -gn "$SVC_USER")"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
   create_snapshot_backup
   trap rollback_on_update_err ERR
@@ -1781,7 +1722,7 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   print_final_summary
 elif [[ "$MODE" == "reconfigure" ]]; then
   choose_service_user; ensure_system_locale "$UI_LANG"
-  run_yadal_pkce_auth; collect_env; deploy_files_and_perms; run_db_migration; install_units_and_cron; print_final_summary
+  run_yadal_pkce_auth; collect_env; deploy_files_and_perms; run_db_migration; sync_admin_db_from_env; install_units_and_cron; print_final_summary
 fi
 
 ok "Done."

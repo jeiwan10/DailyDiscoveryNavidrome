@@ -1,36 +1,75 @@
-MIT License
+PolyForm Noncommercial License 1.0.0
 
-Copyright (c) 2026 Daily Discovery Navidrome Contributors
+<https://polyformproject.org/licenses/noncommercial/1.0.0>
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+## Acceptance
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+In order to get any license under these terms, you must agree to them as both
+strict obligations and conditions to all your licenses.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+## Copyright License
+
+The licensor grants you a copyright license for the software to do everything
+you might do with the software that would otherwise infringe the licensor's
+copyright in it for any permitted purpose. However, you may only distribute
+the software according to [Distribution Limitation](#distribution-limitation)
+and make changes or new works based on the software according to
+[Changes and New Works Limitation](#changes-and-new-works-limitation).
+
+## Distribution Limitation
+
+The license grants you the right to distribute copies of the software only
+if you do so without charging a fee or receiving commercial compensation, and
+if you provide a copy of these terms with each copy of the software.
+
+## Changes and New Works Limitation
+
+The license grants you the right to make changes and new works based on the
+software only for permitted purposes, and you may distribute them only under
+these same terms.
+
+## Permitted Purpose
+
+A permitted purpose is any purpose other than a commercial purpose.
+"Commercial purpose" means any purpose for which you receive or intend to
+receive financial gain or commercial advantage, directly or indirectly.
+
+## Patent License
+
+The licensor grants you a patent license for the software that covers patent
+claims the licensor can license, or becomes able to license, that you would
+infringe by using the software.
+
+## Fair Use
+
+You may have "fair use" rights for the software under the law. These terms
+do not limit them.
+
+## No Liability
+
+As far as the law allows, the software comes as is, without any warranty or
+condition, and the licensor will not be liable to you for any damages arising
+out of these terms or the use or nature of the software, under any kind of
+legal claim.
 
 --------------------------------------------------------------------------------
-Third-Party Projects & Acknowledgments
+Third-Party Projects & Separate Licenses
 --------------------------------------------------------------------------------
-This project integrates with and gratefully acknowledges the following projects:
-- yadal (TIDAL downloader): https://codeberg.org/tomkoid/yadal
-- yandex-music-downloader (yamdl): https://github.com/Stmol/yandex-music-downloader
-- yandex-music-api: https://github.com/MarshalX/yandex-music-api
-- gamdl (Apple Music downloader): https://github.com/glomatico/gamdl
-- Navidrome: https://www.navidrome.org/ (https://github.com/navidrome/navidrome)
-- ListenBrainz: https://listenbrainz.org/
-- MusicBrainz: https://musicbrainz.org/
-- FastAPI: https://fastapi.tiangolo.com/
-- Uvicorn: https://www.uvicorn.org/
-- Cryptography: https://cryptography.io/
+The PolyForm Noncommercial License 1.0.0 above applies strictly to the original
+code of DailyDiscoveryNavidrome. Third-party tools and libraries retain their
+respective licenses:
+
+- yadal (TIDAL CLI downloader, invoked as an external binary):
+  License: GNU General Public License v3.0 (GPL-3.0)
+  Upstream source: https://codeberg.org/tomkoid/yadal (commit 683d16b6bd88)
+  Full GPL-3.0 text for distributed yadal binaries: see LICENSE-yadal-GPL3.txt
+- yandex-music-api:
+  License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+  Upstream: https://github.com/MarshalX/yandex-music-api
+- yandex-music-downloader (yamdl):
+  License: MIT License — https://github.com/Stmol/yandex-music-downloader
+- gamdl:
+  License: MIT License — https://github.com/glomatico/gamdl
+- Navidrome: https://www.navidrome.org/ (GPL-3.0)
+- ListenBrainz / MusicBrainz: https://listenbrainz.org/ | https://musicbrainz.org/
+- FastAPI / Uvicorn / Cryptography: MIT / BSD / Apache-2.0

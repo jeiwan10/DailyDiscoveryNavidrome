@@ -364,3 +364,8 @@ sudo journalctl -u discovery-web -u discovery-mb-prefetch -n 100 --no-pager
 ```
 
 </details>
+
+## 9. Encrypted Sessions (`/dev/shm`), Web Themes & Licensing
+- **Session Encryption:** `yadal_session.enc` and `gamdl_auth.enc` are encrypted per user with `HKDF-SHA256(master_key, username)` and decrypted only into `/dev/shm` (`0700`) during CLI execution. Plaintext `session.json` / `apple-auth.json` files are automatically migrated and removed.
+- **Web UI Modularity & Themes:** Frontend is split into `index.html`, `static/styles.css`, and `static/app.js` with 3 themes (**Retro XP**, **Modern Light**, **Modern Dark**) selectable from the taskbar, and suppresses Nginx's `dd-footer-link` injection.
+- **License:** Project code is under **PolyForm Noncommercial License 1.0.0**; `yadal` binary is **GPL-3.0** (`LICENSE-yadal-GPL3.txt`).

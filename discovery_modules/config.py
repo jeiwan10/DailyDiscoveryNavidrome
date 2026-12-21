@@ -76,7 +76,7 @@ load_env_file()
 STATE_DIR = Path(os.getenv("STATE_DIR") or str(SCRIPT_DIR / "state"))
 LOGS_DIR = Path(os.getenv("LOGS_DIR") or str(SCRIPT_DIR / "logs"))
 LOG_FILE = Path(os.getenv("LOG_FILE") or str(LOGS_DIR / "daily_discovery.log"))
-LOCK_FILE = Path(os.getenv("STATE_LOCK") or "/tmp/daily_discovery.lock")
+LOCK_FILE = Path(os.getenv("STATE_LOCK") or str(STATE_DIR / "daily_discovery.lock"))
 DB_FILE = Path(os.getenv("DB_FILE") or str(STATE_DIR / "daily_discovery.db"))
 
 

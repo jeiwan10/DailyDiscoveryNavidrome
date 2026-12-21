@@ -28,31 +28,13 @@ from discovery_modules.logger import log_debug, log_msg
 from discovery_modules.security import decrypt_secret
 
 
-def _pid_alive(pid: int) -> bool:
-    return pid > 0 and Path(f"/proc/{pid}").exists()
-
-
-def _stale_lock_reason(lock_path: Path, stale_after_sec: int) -> str:
-    try:
-        age = time.time() - lock_path.stat().st_mtime
-        if age > stale_after_sec:
-            return f"stale>{stale_after_sec}s"
-    except OSError:
-        return "stat_error"
-    try:
-        content = lock_path.read_text(encoding="utf-8", errors="replace").strip()
-        first_line = content.splitlines()[0].strip() if content else ""
-        if first_line:
-            pid = int(first_line)
-            if not _pid_alive(pid):
-                return f"dead_pid={pid}"
-    except Exception:
-        return "invalid_pid"
-    return ""
+class TransientMBError(RuntimeError):
+    pass
 
 
 @contextlib.contextmanager
-def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
+def managed_lock(lock_path: Path):
+    """Persistent flock file — never unlinked while another process holds flock."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fh = lock_path.open("a+", encoding="utf-8")
     acquired = False
@@ -61,37 +43,20 @@ def managed_lock(lock_path: Path, stale_after_sec: int = 3600):
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             acquired = True
         except BlockingIOError:
-            reason = _stale_lock_reason(lock_path, stale_after_sec)
-            if reason:
-                with contextlib.suppress(OSError):
-                    lock_path.unlink()
-                fh.close()
-                fh = lock_path.open("a+", encoding="utf-8")
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                log_msg(tr("lock_released", path=str(lock_path), reason=reason))
-            else:
-                log_msg(tr("pf_locked"))
-                yield False
-                return
+            log_msg(tr("pf_locked"))
+            yield False
+            return
         fh.seek(0)
         fh.truncate()
         fh.write(f"{os.getpid()}\n")
         fh.flush()
         yield True
-    except BaseException as exc:
-        reason = "interrupted" if isinstance(exc, KeyboardInterrupt) else f"error:{exc}"
-        log_msg(tr("lock_released", path=str(lock_path), reason=reason))
-        raise
     finally:
         if acquired:
             with contextlib.suppress(OSError):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             fh.close()
-        if acquired:
-            with contextlib.suppress(OSError):
-                lock_path.unlink()
 
 
 def fetch_listenbrainz_mbids(username: str, token: str, limit: int, ua: str) -> list[str]:
@@ -134,7 +99,7 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
             with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
                 raw = resp.read().decode("utf-8", errors="replace").strip()
                 if not raw or "json" not in (resp.headers.get("Content-Type") or "").lower() or raw.lstrip().startswith("<"):
-                    return None
+                    raise TransientMBError("Non-JSON response")
                 rec = json.loads(raw)
                 break
         except urllib.error.HTTPError as exc:
@@ -145,10 +110,14 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
                 wait_sec = (2 ** attempt) * 2.0
             if exc.code == 503 and exc.headers and exc.headers.get("x-ratelimit-who") == "global":
                 raise RuntimeError(f"GLOBAL_503:{wait_sec}")
-            if exc.code in (429, 503, 502, 504) and attempt < 2:
-                time.sleep(max(1.0, wait_sec) + random.uniform(0.2, 0.8))
-                continue
+            if exc.code in (429, 503, 502, 504):
+                if attempt < 2:
+                    time.sleep(max(1.0, wait_sec) + random.uniform(0.2, 0.8))
+                    continue
+                raise TransientMBError(f"HTTP {exc.code}")
             return None
+        except TransientMBError:
+            raise
         except Exception as exc:
             if _is_timeout_error(exc):
                 log_msg(tr("pf_conn_timeout", mbid=mbid, err=exc), level="WARN")
@@ -157,7 +126,7 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
             if attempt < 2:
                 time.sleep(2.0 * (attempt + 1))
                 continue
-            return None
+            raise TransientMBError(str(exc))
     else:
         return None
     title = (rec.get("title") or "").strip()
@@ -199,10 +168,11 @@ def main() -> None:
         lb_pairs: list[tuple[str, str]] = []
         for u in list_users():
             if u.get("service_active") and u.get("lb_user"):
-                lb_pairs.append((u["lb_user"], decrypt_secret(u.get("lb_token_enc") or "")))
+                lb_pairs.append((u["lb_user"], decrypt_secret(u.get("lb_token_enc") or "", u["username"])))
         if not lb_pairs and env_str("LISTENBRAINZ_USER"):
             lb_pairs.append((env_str("LISTENBRAINZ_USER"), env_str("LISTENBRAINZ_TOKEN")))
 
+        lb_fetch_failed = False
         for lb_user, lb_tok in lb_pairs:
             try:
                 mbids = fetch_listenbrainz_mbids(lb_user, lb_tok, limit, ua)
@@ -212,10 +182,14 @@ def main() -> None:
                         seen.add(m)
                         candidates.append(m)
             except Exception as exc:
+                lb_fetch_failed = True
                 if _is_timeout_error(exc):
                     log_msg(tr("pf_conn_timeout", mbid=f"listenbrainz:{lb_user}", err=exc), level="WARN")
                 else:
                     log_msg(tr("pf_lb_err", err=exc), level="WARN")
+
+        if lb_fetch_failed:
+            log_msg(tr("pf_stale_warning"), level="WARN")
 
         cached_map = get_mb_cache_bulk(candidates)
         pending = [m for m in candidates if m not in cached_map]
@@ -227,6 +201,7 @@ def main() -> None:
 
         batch, rest = pending[:batch_size], pending[batch_size:]
         new_entries: dict[str, dict] = {}
+        deferred_transient: list[str] = []
         added, retry_gap, idx = 0, max(sleep_sec, 1.6), 0
         log_msg(tr("pf_start", cached=total_cached, batch=len(batch), total=len(pending)))
 
@@ -235,6 +210,10 @@ def main() -> None:
             while True:
                 try:
                     entry = resolve_recording(mbid, ua)
+                    break
+                except TransientMBError:
+                    deferred_transient.append(mbid)
+                    entry = None
                     break
                 except RuntimeError as exc:
                     if not str(exc).startswith("GLOBAL_503:"):
@@ -246,7 +225,7 @@ def main() -> None:
                         continue
                     streak = 1 if added > 0 else int(queue.get("retry_streak", 0)) + 1
                     delay_min = min(60, retry_delay_minutes * (2 ** (streak - 1)))
-                    remaining = batch[idx:] + rest
+                    remaining = deferred_transient + batch[idx:] + rest
                     set_mb_retry_queue(remaining, time.time() + delay_min * 60, streak)
                     log_msg(tr("pf_503_defer", streak=streak, count=len(remaining), mins=delay_min))
                     hit_backoff = True
@@ -260,7 +239,9 @@ def main() -> None:
             if sleep_sec > 0:
                 time.sleep(sleep_sec)
         else:
-            set_mb_retry_queue(rest, 0.0, 0)
+            next_queue = deferred_transient + rest
+            retry_at = (time.time() + retry_delay_minutes * 60) if deferred_transient else 0.0
+            set_mb_retry_queue(next_queue, retry_at, 0)
 
         if new_entries:
             put_mb_cache_entries(new_entries)

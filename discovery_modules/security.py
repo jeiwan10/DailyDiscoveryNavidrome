@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
+import base64
 import contextlib
+import hashlib
+import json
 import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
+from typing import Iterator
 
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from discovery_modules.config import STATE_DIR
 
@@ -31,32 +39,132 @@ def _ensure_master_key() -> bytes:
     return key
 
 
-def _get_fernet() -> Fernet:
-    return Fernet(_ensure_master_key())
+def _get_fernet(username: str = "") -> Fernet:
+    master = _ensure_master_key()
+    if not username:
+        return Fernet(master)
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=username.encode("utf-8"),
+        info=b"daily-discovery-user-key-v1",
+    )
+    derived = base64.urlsafe_b64encode(hkdf.derive(master))
+    return Fernet(derived)
 
 
-def encrypt_secret(plaintext: str) -> str:
+def encrypt_secret(plaintext: str, username: str = "") -> str:
     if not plaintext:
         return ""
-    token = _get_fernet().encrypt(plaintext.encode("utf-8"))
-    return f"enc:{token.decode('ascii')}"
+    token = _get_fernet(username).encrypt(plaintext.encode("utf-8"))
+    prefix = "uenc:" if username else "enc:"
+    return f"{prefix}{token.decode('ascii')}"
 
 
-def decrypt_secret(ciphertext: str) -> str:
+def decrypt_secret(ciphertext: str, username: str = "") -> str:
     if not ciphertext:
         return ""
-    if not ciphertext.startswith("enc:"):
-        return ciphertext
-    raw = ciphertext[4:].encode("ascii")
+    if ciphertext.startswith("uenc:"):
+        raw = ciphertext[5:].encode("ascii")
+        try:
+            return _get_fernet(username).decrypt(raw).decode("utf-8")
+        except (InvalidToken, ValueError):
+            return ""
+    if ciphertext.startswith("enc:"):
+        raw = ciphertext[4:].encode("ascii")
+        try:
+            return _get_fernet("").decrypt(raw).decode("utf-8")
+        except (InvalidToken, ValueError):
+            return ""
+    return ciphertext
+
+
+def read_encrypted_bytes(path: Path, username: str = "") -> bytes:
+    if not path.is_file():
+        return b""
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return b""
+    if raw.startswith(("uenc:", "enc:")):
+        dec = decrypt_secret(raw, username=username)
+        return dec.encode("utf-8")
+    return raw.encode("utf-8")
+
+
+def write_encrypted_bytes(path: Path, data: bytes, username: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    enc = encrypt_secret(data.decode("utf-8", errors="replace"), username=username)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        return _get_fernet().decrypt(raw).decode("utf-8")
-    except (InvalidToken, ValueError):
-        return ""
+        os.write(fd, enc.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+
+
+def read_encrypted_json(path: Path, username: str = "") -> dict:
+    raw = read_encrypted_bytes(path, username=username)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_encrypted_json(path: Path, payload: dict, username: str = "") -> None:
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    write_encrypted_bytes(path, raw, username=username)
+
+
+@contextlib.contextmanager
+def ephemeral_decrypted_file(
+    enc_path: Path,
+    username: str,
+    filename: str = "session.json",
+    *,
+    write_back: bool = True,
+) -> Iterator[Path]:
+    """Decrypts enc_path into RAM (/dev/shm) for CLI execution and re-encrypts if modified."""
+    shm_root = Path("/dev/shm")
+    base_dir = str(shm_root) if (shm_root.is_dir() and os.access(shm_root, os.W_OK)) else None
+    tmp_dir = Path(tempfile.mkdtemp(prefix="dd_sess_", dir=base_dir))
+    os.chmod(tmp_dir, 0o700)
+    tmp_file = tmp_dir / filename
+    orig_bytes = read_encrypted_bytes(enc_path, username=username)
+    if orig_bytes:
+        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, orig_bytes)
+        finally:
+            os.close(fd)
+    try:
+        yield tmp_file
+        if write_back and tmp_file.is_file():
+            new_bytes = tmp_file.read_bytes()
+            if new_bytes and new_bytes != orig_bytes:
+                write_encrypted_bytes(enc_path, new_bytes, username=username)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def legacy_safe_username(username: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (username or "").strip())
+    return cleaned.strip("._") or "default"
 
 
 def safe_username(username: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (username or "").strip())
-    return cleaned.strip("._") or "default"
+    raw = (username or "").strip()
+    if raw and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", raw) and ".." not in raw:
+        return raw
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._") or "u"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return f"{slug}_{digest}"
 
 
 def get_user_state_dir(username: str) -> Path:

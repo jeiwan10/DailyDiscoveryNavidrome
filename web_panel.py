@@ -22,9 +22,12 @@ from starlette.background import BackgroundTask
 
 from discovery_modules.config import LOCK_FILE, LOG_FILE, LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_bool, env_str
 from discovery_modules.db import (
+    cleanup_expired_zip_jobs,
     count_mb_cache,
+    db_tx,
     enqueue_job,
     ensure_user,
+    finish_job,
     get_conn,
     get_job,
     get_playlist_state,
@@ -58,6 +61,7 @@ from discovery_modules.worker import (
 
 NAVIDROME_URL = env_str("NAVIDROME_URL", "http://127.0.0.1:4533").rstrip("/")
 INDEX_HTML_PATH = SCRIPT_DIR / "index.html"
+STATIC_DIR = (SCRIPT_DIR / "static").resolve()
 
 app = FastAPI(title="Daily Discovery Control")
 router = APIRouter()
@@ -253,6 +257,20 @@ def index() -> str:
     return INDEX_HTML_PATH.read_text(encoding="utf-8")
 
 
+@router.get("/static/{file_path:path}")
+def serve_static(file_path: str):
+    if not STATIC_DIR.is_dir():
+        raise HTTPException(status_code=404, detail="Static directory missing")
+    target = (STATIC_DIR / file_path).resolve()
+    try:
+        target.relative_to(STATIC_DIR)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(str(target))
+
+
 @router.post("/api/auth/login")
 def navidrome_login(username: str = Form(...), password: str = Form(...)) -> JSONResponse:
     req = urllib.request.Request(
@@ -303,6 +321,8 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
     u = get_user(uname) or {}
     storage = get_user_storage(uname)
     subsonic_ok = _ping_subsonic(uname, u.get("nd_token") or "", u.get("nd_salt") or "")
+    quota_val = u.get("quota_gb")
+    quota_gb = float(quota_val) if quota_val is not None else 5.0
 
     disc_dir = Path(storage.get("discovery_dir") or "") if storage.get("discovery_dir") else None
     used_bytes = get_dir_size_bytes(disc_dir) if (disc_dir and disc_dir.exists()) else 0
@@ -324,6 +344,13 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             "detail": st.get("detail", ""),
         })
 
+    disk = None
+    if user["is_admin"] or quota_gb <= 0:
+        mr = Path(storage.get("music_root") or env_str("MUSIC_ROOT", "/srv/music"))
+        with contextlib.suppress(OSError):
+            du = shutil.disk_usage(mr if mr.exists() else Path("/"))
+            disk = {"total_gb": round(du.total / (1024**3), 1), "free_gb": round(du.free / (1024**3), 1)}
+
     return JSONResponse({
         "nextcloud_enabled": bool(storage.get("nextcloud_enabled")) or env_bool("NEXTCLOUD_ENABLED", False),
         "default_lang": UI_LANG,
@@ -333,12 +360,13 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
         "debug_logging": is_debug_enabled(),
         "providers": providers_info,
         "suggested_libraries": discover_navidrome_libraries() if user["is_admin"] else [],
+        "disk": disk,
         "playlist_state": get_playlist_state(uname),
         "user_profile": {
             "service_active": bool(u.get("service_active", 1)),
             "lb_user": u.get("lb_user") or "",
             "has_lb_token": bool(u.get("lb_token")),
-            "quota_gb": float(u.get("quota_gb") or 5.0),
+            "quota_gb": quota_gb,
             "used_bytes": used_bytes,
             "provider_priority": u.get("provider_priority") or ["yadal", "yamdl", "gamdl"],
             "weekly_playlists_enabled": bool(u.get("weekly_playlists_enabled", 1)),
@@ -431,16 +459,11 @@ def activate_user_service(user: dict = Depends(check_auth)) -> JSONResponse:
 def deactivate_user_service(user: dict = Depends(check_auth)) -> JSONResponse:
     uname = user["username"]
     update_user_profile(uname, service_active=False)
-    conn = get_conn()
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
+    with db_tx() as conn:
         conn.execute(
             "UPDATE jobs_queue SET status='cancelled' WHERE username=? AND job_type='discovery_run' AND status='queued'",
             (uname,),
         )
-        conn.execute("COMMIT;")
-    finally:
-        conn.close()
     log_msg("Recommendations paused by user (files untouched)", user=uname)
     return JSONResponse({"ok": True, "message": "Recommendations stopped. Your files remain untouched."})
 
@@ -547,9 +570,9 @@ def get_logs(lines: int = 200, mine: int = 0, level: str = "ALL", user: dict = D
 
 
 @router.post("/api/rebuild")
-def rebuild(init: int = 0, dry_run: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
+def rebuild(init: int = 0, dry_run: int = 0, no_download: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
     job_id = uuid.uuid4().hex[:8]
-    enqueue_job(job_id, user["username"], "discovery_run", {"init": init == 1, "dry_run": dry_run == 1})
+    enqueue_job(job_id, user["username"], "discovery_run", {"init": init == 1, "dry_run": dry_run == 1, "no_download": no_download == 1})
     wake_worker()
     return JSONResponse({"ok": True, "job_id": job_id, "message": tr("web_started_bg")})
 
@@ -591,6 +614,7 @@ def media_download(
 
 @router.get("/api/tidal/status/{job_id}")
 def tidal_status(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
+    cleanup_expired_zip_jobs()
     job = get_job(job_id)
     if not job or (job["username"] != user["username"] and not user["is_admin"]):
         raise HTTPException(status_code=404, detail="Job not found")
@@ -598,7 +622,11 @@ def tidal_status(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
     st = job["status"]
     if st == "ready":
         zp = res.get("zip_path")
-        if not zp or not Path(zp).is_file():
+        exp = float(res.get("ticket_exp") or 0.0)
+        if not zp or not Path(zp).is_file() or (exp and time.time() > exp):
+            if res.get("job_dir"):
+                shutil.rmtree(res["job_dir"], ignore_errors=True)
+            finish_job(job_id, "expired", result={"status": "expired"}, error="ZIP expired")
             st = "expired"
     return JSONResponse({
         "status": st,
@@ -607,23 +635,37 @@ def tidal_status(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
     })
 
 
-def _cleanup_zip_job(job_dir: Path) -> None:
+def _cleanup_zip_job(job_dir: Path, job_id: str) -> None:
     shutil.rmtree(job_dir, ignore_errors=True)
+    finish_job(job_id, "downloaded", result={"status": "downloaded"})
 
 
 @router.get("/api/tidal/zip/{job_id}")
 def tidal_zip(job_id: str, ticket: str = ""):
-    job = get_job(job_id)
-    if not job or job["status"] != "ready":
-        raise HTTPException(status_code=404, detail="ZIP is not ready")
-    res = json.loads(job.get("result_json") or "{}")
-    expected = res.get("ticket") or ""
-    exp = float(res.get("ticket_exp") or 0.0)
-    if not ticket or not expected or not secrets.compare_digest(ticket, expected) or time.time() > exp:
-        raise HTTPException(status_code=401, detail="Invalid or expired download ticket")
-    zip_path = Path(res["zip_path"])
-    if not zip_path.is_file():
-        raise HTTPException(status_code=404, detail="ZIP file missing")
+    cleanup_expired_zip_jobs()
+    with db_tx() as conn:
+        row = conn.execute("SELECT * FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
+        if not row or row["status"] != "ready":
+            raise HTTPException(status_code=404, detail="ZIP is not ready or expired")
+        res = json.loads(row["result_json"] or "{}")
+        expected = res.get("ticket") or ""
+        exp = float(res.get("ticket_exp") or 0.0)
+        if not ticket or not expected or not secrets.compare_digest(ticket, expected) or time.time() > exp:
+            if exp and time.time() > exp:
+                if res.get("job_dir"):
+                    shutil.rmtree(res["job_dir"], ignore_errors=True)
+                conn.execute("UPDATE jobs_queue SET status='expired', finished_at=? WHERE job_id=?", (time.time(), job_id))
+            raise HTTPException(status_code=401, detail="Invalid or expired download ticket")
+        zip_path = Path(res["zip_path"])
+        if not zip_path.is_file():
+            conn.execute("UPDATE jobs_queue SET status='expired', finished_at=? WHERE job_id=?", (time.time(), job_id))
+            raise HTTPException(status_code=404, detail="ZIP file missing")
+        res["ticket"] = ""
+        conn.execute(
+            "UPDATE jobs_queue SET status='downloading', result_json=? WHERE job_id=?",
+            (json.dumps(res, ensure_ascii=False), job_id),
+        )
+
     zip_filename = res.get("zip_filename") or zip_path.name
     job_dir = Path(res["job_dir"])
     ascii_fallback = re.sub(r"[^\x20-\x7E]+", "_", zip_filename)
@@ -631,7 +673,7 @@ def tidal_zip(job_id: str, ticket: str = ""):
         path=str(zip_path),
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(zip_filename)}'},
-        background=BackgroundTask(_cleanup_zip_job, job_dir),
+        background=BackgroundTask(_cleanup_zip_job, job_dir, job_id),
     )
 
 
@@ -669,7 +711,7 @@ def admin_overview(request: Request, _: dict = Depends(check_admin)) -> JSONResp
             "is_admin": bool(u["is_admin"]),
             "sso_enabled": bool(u["sso_enabled"]),
             "service_active": bool(u["service_active"]),
-            "quota_gb": float(u["quota_gb"]),
+            "quota_gb": float(u["quota_gb"]) if u.get("quota_gb") is not None else 5.0,
             "last_run_at": float(u["last_run_at"]),
             "last_run_status": u["last_run_status"],
             "storage": st,
@@ -691,48 +733,81 @@ def admin_overview(request: Request, _: dict = Depends(check_admin)) -> JSONResp
 @router.post("/api/admin/user")
 def admin_update_user(
     username: str = Form(...),
-    sso_enabled: str = Form("0"),
-    service_active: str = Form("1"),
-    quota_gb: float = Form(5.0),
-    music_root: str = Form(""),
-    discovery_dir: str = Form(""),
-    various_dir: str = Form(""),
-    various_albums_dir: str = Form(""),
-    nextcloud_enabled: str = Form("0"),
-    nc_occ_cmd: str = Form(""),
-    nc_path_music: str = Form(""),
-    nc_path_discovery: str = Form(""),
-    nc_path_various: str = Form(""),
-    nc_path_various_albums: str = Form(""),
+    sso_enabled: str | None = Form(None),
+    service_active: str | None = Form(None),
+    quota_gb: float | None = Form(None),
+    music_root: str | None = Form(None),
+    discovery_dir: str | None = Form(None),
+    various_dir: str | None = Form(None),
+    various_albums_dir: str | None = Form(None),
+    nextcloud_enabled: str | None = Form(None),
+    nc_occ_cmd: str | None = Form(None),
+    nc_path_music: str | None = Form(None),
+    nc_path_discovery: str | None = Form(None),
+    nc_path_various: str | None = Form(None),
+    nc_path_various_albums: str | None = Form(None),
     _: dict = Depends(check_admin),
 ) -> JSONResponse:
     target = username.strip()
     ensure_user(target)
-    is_srv_active = service_active in ("1", "true", "on")
-    update_user_profile(target, sso_enabled=sso_enabled in ("1", "true", "on"), service_active=is_srv_active, quota_gb=quota_gb)
-    if not is_srv_active:
-        conn = get_conn()
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            conn.execute("UPDATE jobs_queue SET status='cancelled' WHERE username=? AND job_type='discovery_run' AND status='queued'", (target,))
-            conn.execute("COMMIT;")
-        finally:
-            conn.close()
-    if music_root.strip():
-        upsert_user_storage(
+
+    prof_kwargs: dict = {}
+    if sso_enabled is not None:
+        prof_kwargs["sso_enabled"] = sso_enabled in ("1", "true", "on")
+    if service_active is not None:
+        prof_kwargs["service_active"] = service_active in ("1", "true", "on")
+    if quota_gb is not None:
+        prof_kwargs["quota_gb"] = quota_gb
+    update_user_profile(target, **prof_kwargs)
+
+    if prof_kwargs.get("service_active") is False:
+        with db_tx() as conn:
+            conn.execute(
+                "UPDATE jobs_queue SET status='cancelled' WHERE username=? AND job_type='discovery_run' AND status='queued'",
+                (target,),
+            )
+
+    path_fields_given = any(x is not None and x.strip() != "" for x in (music_root, discovery_dir, various_dir, various_albums_dir))
+    nc_fields_given = any(x is not None for x in (nextcloud_enabled, nc_occ_cmd, nc_path_music, nc_path_discovery, nc_path_various, nc_path_various_albums))
+
+    if path_fields_given:
+        cur_st = get_user_storage(target)
+        mr = (music_root if music_root is not None else cur_st.get("music_root", "")).strip()
+        dd = (discovery_dir if discovery_dir is not None else cur_st.get("discovery_dir", "")).strip()
+        vd = (various_dir if various_dir is not None else cur_st.get("various_dir", "")).strip()
+        vad = (various_albums_dir if various_albums_dir is not None else cur_st.get("various_albums_dir", "")).strip()
+        nc_en = (nextcloud_enabled in ("1", "true", "on")) if nextcloud_enabled is not None else bool(cur_st.get("nextcloud_enabled"))
+        ok, msg = confirm_and_setup_user_storage(
             target,
-            music_root=music_root.strip(),
-            discovery_dir=discovery_dir.strip(),
-            various_dir=various_dir.strip(),
-            various_albums_dir=various_albums_dir.strip(),
-            nextcloud_enabled=1 if nextcloud_enabled in ("1", "true", "on") else 0,
-            nc_occ_cmd=nc_occ_cmd.strip(),
-            nc_path_music=nc_path_music.strip(),
-            nc_path_discovery=nc_path_discovery.strip(),
-            nc_path_various=nc_path_various.strip(),
-            nc_path_various_albums=nc_path_various_albums.strip(),
-            dirs_confirmed=1,
+            music_root=mr,
+            discovery_dir=dd,
+            various_dir=vd,
+            various_albums_dir=vad,
+            nextcloud_enabled=nc_en,
+            nc_occ_cmd=(nc_occ_cmd if nc_occ_cmd is not None else cur_st.get("nc_occ_cmd", "")).strip(),
+            nc_path_music=(nc_path_music if nc_path_music is not None else cur_st.get("nc_path_music", "")).strip(),
+            nc_path_discovery=(nc_path_discovery if nc_path_discovery is not None else cur_st.get("nc_path_discovery", "")).strip(),
+            nc_path_various=(nc_path_various if nc_path_various is not None else cur_st.get("nc_path_various", "")).strip(),
+            nc_path_various_albums=(nc_path_various_albums if nc_path_various_albums is not None else cur_st.get("nc_path_various_albums", "")).strip(),
         )
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+    elif nc_fields_given:
+        nc_updates: dict = {}
+        if nextcloud_enabled is not None:
+            nc_updates["nextcloud_enabled"] = 1 if nextcloud_enabled in ("1", "true", "on") else 0
+        for key, val in (
+            ("nc_occ_cmd", nc_occ_cmd),
+            ("nc_path_music", nc_path_music),
+            ("nc_path_discovery", nc_path_discovery),
+            ("nc_path_various", nc_path_various),
+            ("nc_path_various_albums", nc_path_various_albums),
+        ):
+            if val is not None:
+                nc_updates[key] = val.strip()
+        if nc_updates:
+            upsert_user_storage(target, **nc_updates)
+
     log_msg(f"Admin updated user config for '{target}'")
     return JSONResponse({"ok": True})
 
