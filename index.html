@@ -367,6 +367,7 @@ function apiFetch(url, opts = {}) {
 function showLogin(show) {
   document.body.classList.toggle("authed", !show);
   document.getElementById("login-overlay").style.display = show ? "flex" : "none";
+  if (!show) restoreWindowPositions();
 }
 
 function t(key) {
@@ -650,6 +651,33 @@ document.getElementById("dlForm").addEventListener("submit", async (e) => {
   else box.textContent = t("job_started") + data.job_id + ").";
   refreshLogs(true);
 });
+const WIN_POS_KEY = "dd_win_pos";
+
+function saveWindowPositions() {
+  const pos = {};
+  ["main-window", "logs-window"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el || !el.style.left || !el.style.top) return;
+    pos[id] = { left: parseInt(el.style.left, 10) || 0, top: parseInt(el.style.top, 10) || 0 };
+  });
+  try { localStorage.setItem(WIN_POS_KEY, JSON.stringify(pos)); } catch (e) {}
+}
+
+function restoreWindowPositions() {
+  if (window.innerWidth <= 720) return;
+  let pos = {};
+  try { pos = JSON.parse(localStorage.getItem(WIN_POS_KEY) || "{}"); } catch (e) {}
+  ["main-window", "logs-window"].forEach((id) => {
+    const el = document.getElementById(id);
+    const saved = pos[id];
+    if (!el || !saved) return;
+    const maxX = Math.max(0, window.innerWidth - (el.offsetWidth || 580));
+    const maxY = Math.max(0, window.innerHeight - (el.offsetHeight || 250) - 30);
+    el.style.left = Math.max(0, Math.min(Number(saved.left) || 0, maxX)) + "px";
+    el.style.top = Math.max(0, Math.min(Number(saved.top) || 0, maxY)) + "px";
+  });
+}
+
 let activeDrag = null, dragOffsetX = 0, dragOffsetY = 0;
 document.querySelectorAll(".window-header").forEach((header) => {
   header.addEventListener("mousedown", (e) => {
@@ -661,6 +689,19 @@ document.querySelectorAll(".window-header").forEach((header) => {
     activeDrag = win; dragOffsetX = e.clientX - rect.left; dragOffsetY = e.clientY - rect.top;
   });
 });
+document.addEventListener("mousemove", (e) => {
+  if (!activeDrag) return;
+  const maxX = Math.max(0, window.innerWidth - activeDrag.offsetWidth);
+  const maxY = Math.max(0, window.innerHeight - activeDrag.offsetHeight - 30);
+  activeDrag.style.left = Math.max(0, Math.min(e.clientX - dragOffsetX, maxX)) + "px";
+  activeDrag.style.top = Math.max(0, Math.min(e.clientY - dragOffsetY, maxY)) + "px";
+});
+document.addEventListener("mouseup", () => {
+  if (!activeDrag) return;
+  activeDrag = null;
+  saveWindowPositions();
+});
+window.addEventListener("resize", restoreWindowPositions);
 document.addEventListener("mousemove", (e) => {
   if (!activeDrag) return;
   const maxX = Math.max(0, window.innerWidth - activeDrag.offsetWidth);

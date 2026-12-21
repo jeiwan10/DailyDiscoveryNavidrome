@@ -134,7 +134,7 @@ def _ping_subsonic(user: str, token: str, salt: str) -> bool:
 
 
 def _update_env_navidrome_auth(user: str, token: str, salt: str) -> None:
-    env_path = SCRIPT_DIR / ".env"
+    env_path = (SCRIPT_DIR / ".env").resolve()
     lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.exists() else []
     updates = {"ND_USER": user, "ND_TOKEN": token, "ND_SALT": salt}
     out: list[str] = []
@@ -153,11 +153,33 @@ def _update_env_navidrome_auth(user: str, token: str, salt: str) -> None:
     for k, v in updates.items():
         if k not in seen:
             out.append(f'{k}="{v}"')
-    tmp = env_path.with_name(f".env.tmp.{os.getpid()}")
-    tmp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-    with contextlib.suppress(OSError):
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, env_path)
+
+    payload = ("\n".join(out).rstrip() + "\n").encode("utf-8")
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = STATE_DIR / f".env.tmp.{os.getpid()}"
+    try:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        if env_path.parent == STATE_DIR:
+            os.replace(tmp_path, env_path)
+        else:
+            data = tmp_path.read_bytes()
+            with env_path.open("r+b" if env_path.exists() else "wb") as dst:
+                dst.seek(0)
+                dst.write(data)
+                dst.truncate()
+                dst.flush()
+                os.fsync(dst.fileno())
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+
     os.environ["ND_USER"] = user
     os.environ["ND_TOKEN"] = token
     os.environ["ND_SALT"] = salt
@@ -567,7 +589,7 @@ def navidrome_reauth(
     salt = secrets.token_hex(6)
     token = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
     if not _ping_subsonic(user, token, salt):
-        raise HTTPException(status_code=401, detail="Invalid Navidrome credentials")
+        raise HTTPException(status_code=400, detail="Invalid Navidrome credentials")
     _update_env_navidrome_auth(user, token, salt)
     append_log(f"[WEB] Navidrome Subsonic token updated for user '{user}'")
     return JSONResponse({"ok": True})
