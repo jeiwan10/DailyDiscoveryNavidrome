@@ -593,6 +593,22 @@ body.theme-y2k .btn-retro.btn-danger {
 body.theme-y2k .btn-retro:disabled { opacity: 0.45; }
 body.theme-y2k .progress-wrap { background: #031124; border: 1px solid #38bdf8; border-radius: 100px; height: 14px; overflow: hidden; }
 body.theme-y2k .progress-bar { background: linear-gradient(90deg, #00f5d4, #00bbf9, #a855f7); }
+
+body.theme-y2k .switch-input {
+  appearance: none; -webkit-appearance: none; width: 46px; height: 22px; border-radius: 100px;
+  background: rgba(3, 15, 34, 0.85); border: 1px solid #38bdf8; position: relative; cursor: pointer;
+  flex-shrink: 0; box-shadow: inset 0 2px 5px rgba(0,0,0,0.65); transition: background .2s, box-shadow .2s;
+}
+body.theme-y2k .switch-input::after {
+  content: ""; position: absolute; width: 16px; height: 16px; border-radius: 50%;
+  background: linear-gradient(180deg, #e0f2fe 0%, #38bdf8 100%); top: 2px; left: 2px;
+  transition: transform .2s; box-shadow: 0 1px 4px rgba(0,0,0,0.5);
+}
+body.theme-y2k .switch-input:checked {
+  background: linear-gradient(90deg, #06b6d4, #00f5d4); border-color: #a5f3fc;
+  box-shadow: 0 0 10px rgba(0, 245, 212, 0.55);
+}
+body.theme-y2k .switch-input:checked::after { transform: translateX(24px); background: #ffffff; }
 body.theme-y2k .log-box {
   background: #04101c; color: #67f8d6; border: 2px solid #22d3ee;
   border-radius: 14px 3px 14px 3px; padding: 10px;
@@ -649,11 +665,24 @@ body.theme-y2k table.admin-tbl th, body.theme-y2k table.admin-tbl td { border-co
   }
 }
 
+html, body { max-width: 100%; overflow-x: clip; }
+body.theme-metro .workspace-grid, body.theme-metro .workspace-grid > *,
+body.theme-metro .window, body.theme-metro .window-body,
+body.theme-metro .tab-pane, body.theme-metro fieldset,
+body.theme-metro .table-scroll { min-width: 0; max-width: 100%; }
+
 @media (max-width: 720px) {
   body { padding: 10px 8px 66px 8px; }
   body.theme-light, body.theme-dark, body.theme-metro, body.theme-y2k { padding: 10px 10px 76px 10px; }
-  .desktop-icons { position: static; flex-direction: row; flex-wrap: wrap; justify-content: center; margin-bottom: 10px; gap: 6px; }
-  body.theme-metro #tab-control.active { grid-template-columns: 1fr; }
+  .desktop-icons { position: static; flex-direction: row; flex-wrap: wrap; justify-content: center; margin-bottom: 10px; gap: 6px; max-width: 100%; }
+  body.theme-metro .workspace-grid { grid-template-columns: minmax(0, 1fr); }
+  body.theme-metro #tab-control.active { grid-template-columns: minmax(0, 1fr); }
+  body.theme-metro .tabs { gap: 12px; max-width: 100%; overflow-x: auto; }
+  body.theme-metro .tab-btn { font-size: 16px; }
+  body.theme-metro .banner-text h1 { font-size: 19px; overflow-wrap: anywhere; }
+  body.theme-metro .desktop-icon { padding: 7px 10px; font-size: 11px; }
+  body.theme-metro .tiles-badges .badge-ok,
+  body.theme-metro .tiles-badges .badge-err { min-width: 0; flex: 1 1 calc(50% - 6px); max-width: 100%; overflow-wrap: anywhere; }
   .window { position: static !important; width: 100% !important; margin: 0 auto 10px auto; }
   .window-body { max-height: none; padding: 10px 12px; }
   .form-row { flex-direction: column; align-items: stretch; gap: 4px; }
@@ -669,4 +698,26 @@ body.theme-y2k table.admin-tbl th, body.theme-y2k table.admin-tbl td { border-co
   }
   .taskbar .lang-box { margin-left: 0 !important; width: 100%; justify-content: space-between; }
   .taskbar-tray { margin-left: auto; }
+}
+
+/* Apple Music (gamdl) Auth Options */
+.gamdl-alt-details {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.05);
+}
+.gamdl-alt-details summary {
+  cursor: pointer;
+  font-weight: bold;
+  user-select: none;
+}
+.gamdl-warn-box {
+  line-height: 1.4;
+}
+.gamdl-cmd-box {
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
 }

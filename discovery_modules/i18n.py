@@ -2,6 +2,8 @@ import contextlib
 import contextvars
 import os
 import sqlite3
+import threading
+import time
 from typing import Any, Iterator
 
 from discovery_modules.config import DB_FILE
@@ -107,7 +109,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "weekly_api_partial": "ListenBrainz {name}: skipped update due to {errors} Navidrome search3 API errors",
         "weekly_none_local": "ListenBrainz {name}: none of the {total} tracks matched your local library",
         "dl_scan_failed": "Files downloaded, but Nextcloud scan failed. Use Retry Scan.",
-        "lang_updated": "Log language changed to: {lang}",
+        "lang_updated": "Log language changed to: {code}",
+        "login_rate_limited": "Too many login attempts. Please try again later.",
     },
     "ru": {
         "pf_no_lb_user": "Не задан пользователь ListenBrainz; пропуск загрузки CF",
@@ -205,7 +208,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "weekly_api_partial": "ListenBrainz {name}: обновление пропущено из-за {errors} ошибок поиска Navidrome search3",
         "weekly_none_local": "ListenBrainz {name}: ни один из {total} треков не найден в вашей библиотеке",
         "dl_scan_failed": "Файлы скачаны, но сканирование Nextcloud завершилось с ошибкой. Повторите скан.",
-        "lang_updated": "Язык новых логов изменён на: {lang}",
+        "lang_updated": "Язык новых логов изменён на: {code}",
+        "login_rate_limited": "Слишком много попыток входа. Попробуйте позже.",
     },
 }
 
@@ -217,21 +221,35 @@ def normalize_lang(lang: str | None) -> str:
     return base if base in SUPPORTED_LANGS else "en"
 
 
+_LANG_CACHE_LOCK = threading.Lock()
+_LANG_CACHE_VAL = ""
+_LANG_CACHE_TS = 0.0
+_LANG_CACHE_TTL = 3.0
+
+
 def _read_db_ui_lang() -> str:
+    global _LANG_CACHE_VAL, _LANG_CACHE_TS
     if not DB_FILE.is_file():
         return ""
+    now = time.monotonic()
+    with _LANG_CACHE_LOCK:
+        if (now - _LANG_CACHE_TS) < _LANG_CACHE_TTL:
+            return _LANG_CACHE_VAL
+    val = ""
     try:
         conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=2.0)
         try:
             row = conn.execute("SELECT value FROM app_settings WHERE key='ui_lang'").fetchone()
             if row and row[0]:
-                norm = normalize_lang(str(row[0]))
-                return norm
+                val = normalize_lang(str(row[0]))
         finally:
             conn.close()
     except Exception:
-        return ""
-    return ""
+        val = ""
+    with _LANG_CACHE_LOCK:
+        _LANG_CACHE_VAL = val
+        _LANG_CACHE_TS = now
+    return val
 
 
 @contextlib.contextmanager

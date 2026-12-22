@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import contextlib
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from discovery_modules.config import env_str
+from discovery_modules.config import LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_str
 from discovery_modules.db import (
     get_conn,
     is_managed_file,
@@ -44,6 +45,14 @@ def discover_navidrome_libraries() -> list[dict]:
         except Exception as exc:
             log_debug(f"Could not read navidrome.db ({db_path}) in RO mode: {exc}")
     return []
+
+
+def is_path_inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except Exception:
+        return False
 
 
 def is_safe_regular_file_inside(path: Path, root_dir: Path, *, allow_symlink: bool = False) -> tuple[bool, str]:
@@ -82,9 +91,38 @@ def pick_free_target(target_dir: Path, src_path: Path) -> Path:
     return target_dir / f"{src_path.stem}_{ts}_{os.urandom(3).hex()}{src_path.suffix}"
 
 
-def resolve_occ_cmd(storage_cmd: str = "") -> str:
-    if storage_cmd and storage_cmd.strip():
-        return storage_cmd.strip()
+def get_trusted_occ_profiles() -> dict[str, str]:
+    """Returns admin-defined trusted Nextcloud OCC commands keyed by profile name."""
+    import json
+    try:
+        from discovery_modules.db import get_setting
+        raw = get_setting("nc_occ_profiles", "{}")
+        data = json.loads(raw or "{}")
+        if isinstance(data, dict):
+            return {
+                str(k).strip(): str(v).strip()
+                for k, v in data.items()
+                if str(k).strip() and str(v).strip()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def resolve_occ_cmd(storage: dict | str | None = None) -> str:
+    """
+    Resolves an OCC command strictly from trusted admin settings.
+    Never executes arbitrary user_storage.nc_occ_cmd (even legacy rows).
+    """
+    profile_name = ""
+    if isinstance(storage, dict):
+        profile_name = str(storage.get("nc_occ_profile") or "").strip()
+    elif isinstance(storage, str):
+        profile_name = storage.strip()
+
+    if profile_name:
+        return get_trusted_occ_profiles().get(profile_name, "")
+
     try:
         from discovery_modules.db import get_setting
         glob = get_setting("global_nc_occ_cmd", "").strip()
@@ -95,18 +133,191 @@ def resolve_occ_cmd(storage_cmd: str = "") -> str:
     return env_str("NEXTCLOUD_OCC_CMD", "").strip()
 
 
+
+
+_FORBIDDEN_CHMOD_ROOTS = (
+    Path("/"),
+    Path("/etc"),
+    Path("/usr"),
+    Path("/var"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/boot"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path("/root"),
+    Path("/home"),
+    Path("/srv"),
+    Path("/mnt"),
+    Path("/media"),
+    Path("/opt"),
+)
+
+_FORBIDDEN_SYMLINK_SUBTREES = (
+    Path("/etc"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path("/root"),
+)
+
+
+def _is_php_occ_tail(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    if len(tokens) == 1:
+        p = tokens[0]
+        return p.endswith("/occ") and ".." not in p.split("/") and not p.startswith("-")
+    exe = Path(tokens[0]).name
+    if not re.fullmatch(r"php(?:\d+(?:\.\d+)?)?", exe):
+        return False
+    rest = tokens[1:]
+    if rest and rest[0] == "-f":
+        rest = rest[1:]
+    if len(rest) != 1:
+        return False
+    p = rest[0]
+    return (p == "occ" or p.endswith("/occ")) and ".." not in p.split("/") and not p.startswith("-")
+
+
+def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
+    raw = (occ_cmd or "").strip()
+    if not raw:
+        return True, ""
+    if any(ch in raw for ch in ("\x00", "\r", "\n")):
+        return False, "occ command contains forbidden control characters."
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        return False, "Invalid quoting in occ command."
+    if not tokens:
+        return True, ""
+    if _is_php_occ_tail(tokens):
+        return True, ""
+    head = Path(tokens[0]).name
+    if head == "sudo" and len(tokens) >= 4 and tokens[1] == "-u":
+        sudo_user = tokens[2]
+        if sudo_user == "root" or (sudo_user.startswith("#") and sudo_user[1:] == "0"):
+            return False, "sudo -u root is not allowed for occ."
+        if not (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", sudo_user) or re.fullmatch(r"#[1-9][0-9]*", sudo_user)):
+            return False, "Invalid sudo user in occ command."
+        if _is_php_occ_tail(tokens[3:]):
+            return True, ""
+        return False, "sudo occ command must invoke php .../occ."
+    if head in ("docker", "podman") and len(tokens) >= 4 and tokens[1] == "exec":
+        idx = 2
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            opt = tokens[idx]
+            if opt in ("-u", "--user"):
+                if idx + 1 >= len(tokens):
+                    return False, "Missing user argument after -u/--user."
+                u_spec = tokens[idx + 1]
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?", u_spec) or u_spec in ("0", "root") or u_spec.startswith(("0:", "root:")):
+                    return False, "Invalid container user for occ."
+                idx += 2
+            elif opt in ("-i", "-T"):
+                idx += 1
+            else:
+                return False, f"Unsupported docker/podman exec option: {opt}"
+        if idx >= len(tokens):
+            return False, "Missing container name in occ command."
+        container = tokens[idx]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container):
+            return False, "Invalid container name in occ command."
+        if _is_php_occ_tail(tokens[idx + 1:]):
+            return True, ""
+        return False, "docker/podman exec must invoke php .../occ."
+    return False, "occ command must be 'php .../occ', 'sudo -u <user> php .../occ', 'docker|podman exec ... php .../occ', or '.../occ'."
+
+
+def validate_nc_path(rel_path: str) -> tuple[bool, str]:
+    raw = (rel_path or "").strip()
+    if not raw:
+        return True, ""
+    if any(ch in raw for ch in ("\x00", "\r", "\n")) or raw.startswith("-"):
+        return False, "Invalid Nextcloud path."
+    if not raw.startswith("/") or ".." in raw.split("/"):
+        return False, "Nextcloud path must start with '/' and must not contain '..'."
+    return True, ""
+
+
+def _is_forbidden_storage_dir(path: Path) -> bool:
+    resolved = path.resolve()
+    app_real = SCRIPT_DIR.resolve()
+    if resolved == app_real or resolved.is_relative_to(app_real):
+        return True
+    if resolved in {p.resolve() for p in _FORBIDDEN_CHMOD_ROOTS if p.exists()}:
+        return True
+    for sys_dir in (Path("/etc"), Path("/usr"), Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64"), Path("/boot"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/root")):
+        if resolved == sys_dir or (sys_dir.exists() and resolved.is_relative_to(sys_dir)):
+            return True
+    return False
+
+
+def _is_allowed_symlink_target(full_path: Path, username: str) -> bool:
+    try:
+        target_real = full_path.resolve(strict=True)
+    except OSError:
+        return False
+    if not target_real.is_file() or target_real.suffix.lower() not in AUDIO_EXTS:
+        return False
+    for forbidden in (STATE_DIR.resolve(), LOGS_DIR.resolve(), SCRIPT_DIR.resolve(), *_FORBIDDEN_SYMLINK_SUBTREES):
+        if target_real == forbidden or target_real.is_relative_to(forbidden):
+            return False
+    mpath = normalize_managed_path(full_path)
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT target_path FROM managed_files WHERE username=? AND file_path=?",
+            (username, mpath),
+        ).fetchone()
+        if row and row["target_path"]:
+            try:
+                return target_real == Path(str(row["target_path"])).resolve()
+            except OSError:
+                return False
+        if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=?", (str(target_real),)).fetchone():
+            return True
+        st_row = conn.execute("SELECT music_root FROM user_storage WHERE username=?", (username,)).fetchone()
+        if st_row and st_row["music_root"]:
+            with contextlib.suppress(OSError, ValueError):
+                target_real.relative_to(Path(str(st_row["music_root"])).resolve())
+                return True
+    finally:
+        conn.close()
+    return False
+
 def run_nextcloud_scan_for_user(storage: dict, rel_paths: list[str], tag: str = "NC", username: str = "") -> bool:
     if not storage.get("nextcloud_enabled"):
         return True
-    occ_cmd = resolve_occ_cmd(str(storage.get("nc_occ_cmd") or ""))
+    occ_cmd = resolve_occ_cmd(storage)
     if not occ_cmd:
-        return True
+        log_msg(
+            tr("nc_scan_warn", rel=",".join(p for p in rel_paths if p) or "-", err="No trusted OCC command configured"),
+            level="ERROR",
+            user=username,
+        )
+        return False
+    clean_paths = [str(r).strip() for r in rel_paths if r and str(r).strip()]
+    if not clean_paths:
+        log_msg(tr("nc_scan_warn", rel="-", err="No Nextcloud scan paths provided"), level="ERROR", user=username)
+        return False
+    ok_cmd, cmd_err = validate_occ_command(occ_cmd)
+    if not ok_cmd:
+        log_msg(f"Rejected unsafe occ command: {cmd_err}", level="ERROR", user=username)
+        return False
     base_cmd = shlex.split(occ_cmd)
     ok_all = True
-    for rel in rel_paths:
-        if not rel:
-            continue
+    for rel in clean_paths:
         try:
+            ok_rel, rel_err = validate_nc_path(rel)
+            if not ok_rel:
+                log_msg(f"Rejected invalid Nextcloud path '{rel}': {rel_err}", level="ERROR", user=username)
+                ok_all = False
+                continue
             proc = subprocess.run(base_cmd + ["files:scan", f"--path={rel}"], capture_output=True, text=True, timeout=600)
             if proc.returncode != 0:
                 log_msg(tr("nc_scan_warn", rel=rel, err=proc.stderr.strip() or proc.stdout.strip()), level="WARN", user=username)
@@ -131,8 +342,11 @@ def detect_nextcloud_public_url(storage: dict, *, force_refresh: bool = False) -
         return explicit.rstrip("/")
     if not storage.get("nextcloud_enabled"):
         return ""
-    occ_cmd = (storage.get("nc_occ_cmd") or env_str("NEXTCLOUD_OCC_CMD", "")).strip()
+    occ_cmd = resolve_occ_cmd(str(storage.get("nc_occ_cmd") or ""))
     if not occ_cmd:
+        return ""
+    ok_cmd, _ = validate_occ_command(occ_cmd)
+    if not ok_cmd:
         return ""
 
     import hashlib, json
@@ -203,7 +417,7 @@ def confirm_and_setup_user_storage(
     various_dir: str,
     various_albums_dir: str,
     nextcloud_enabled: bool,
-    nc_occ_cmd: str = "",
+    nc_occ_profile: str = "",
     nc_path_music: str = "",
     nc_path_discovery: str = "",
     nc_path_various: str = "",
@@ -226,6 +440,29 @@ def confirm_and_setup_user_storage(
         msg = "All four storage paths (music_root, discovery_dir, various_dir, various_albums_dir) are required"
         _report("error", 100, msg)
         return False, msg
+
+    raw_paths = [
+        ("music_root", Path(music_root)),
+        ("discovery_dir", Path(discovery_dir)),
+        ("various_dir", Path(various_dir)),
+        ("various_albums_dir", Path(various_albums_dir)),
+    ]
+    for label, chk_p in raw_paths:
+        if chk_p.is_symlink():
+            msg = f"{label} must not be a symlink: {chk_p}"
+            _report("error", 100, msg)
+            return False, msg
+        if _is_forbidden_storage_dir(chk_p):
+            msg = f"{label} points to a forbidden system/application directory: {chk_p}"
+            _report("error", 100, msg)
+            return False, msg
+
+    if nextcloud_enabled:
+        for nc_p in (nc_path_music, nc_path_discovery, nc_path_various, nc_path_various_albums):
+            ok_np, np_err = validate_nc_path(nc_p)
+            if not ok_np:
+                _report("error", 100, np_err)
+                return False, np_err
 
     root_p = Path(music_root).resolve()
     disc_p = Path(discovery_dir).resolve()
@@ -291,8 +528,13 @@ def confirm_and_setup_user_storage(
             _report("scanning_nc", 80, "Running Nextcloud occ scan...")
             test_storage = {
                 "nextcloud_enabled": 1,
-                "nc_occ_cmd": resolve_occ_cmd(nc_occ_cmd),
+                "nc_occ_profile": nc_occ_profile.strip(),
             }
+            if not resolve_occ_cmd(test_storage):
+                note = rollback()
+                msg = f"Nextcloud enabled but no trusted OCC command configured. {note}"
+                _report("error", 100, msg)
+                return False, msg
             paths_to_scan = [p for p in (nc_path_discovery, nc_path_various, nc_path_various_albums) if p]
             if not paths_to_scan:
                 note = rollback()
@@ -315,13 +557,21 @@ def confirm_and_setup_user_storage(
                 various_dir=various_dir,
                 various_albums_dir=various_albums_dir,
                 nextcloud_enabled=1 if nextcloud_enabled else 0,
-                nc_occ_cmd=nc_occ_cmd,
+                nc_occ_cmd="",
+                nc_occ_profile=nc_occ_profile.strip(),
                 nc_path_music=nc_path_music,
                 nc_path_discovery=nc_path_discovery,
                 nc_path_various=nc_path_various,
                 nc_path_various_albums=nc_path_various_albums,
                 dirs_confirmed=1,
             )
+        if nextcloud_enabled:
+            with contextlib.suppress(Exception):
+                c_tmp = get_conn()
+                try:
+                    c_tmp.execute("DELETE FROM app_settings WHERE key LIKE 'nc_url_cache:%'")
+                finally:
+                    c_tmp.close()
         ok_msg = "Storage confirmed and configured (1775)."
         _report("done", 100, ok_msg)
         return True, ok_msg
@@ -509,7 +759,10 @@ def safe_handle_managed_file(
         log_msg(tr("keep_liked", name=full_path.name), user=username)
         if full_path.is_symlink():
             if full_path.exists():
-                shutil.copy2(str(full_path.resolve()), str(target))
+                if not _is_allowed_symlink_target(full_path, username):
+                    log_msg(tr("dd_path_guard", path=str(full_path), reason="symlink_target_rejected"), level="WARN", user=username)
+                    return False
+                shutil.copy2(str(full_path.resolve(strict=True)), str(target))
             full_path.unlink(missing_ok=True)
         else:
             shutil.move(str(full_path), str(target))

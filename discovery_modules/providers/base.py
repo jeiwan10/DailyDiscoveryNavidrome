@@ -1,14 +1,84 @@
 #!/usr/bin/env python3
 import contextlib
+import errno
+import os
+import re
+import shutil
+import signal
 import subprocess
 import threading
 from abc import ABC, abstractmethod
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from discovery_modules.logger import log_msg
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
+_MASK_RE = re.compile(
+    r"((?:--token|Authorization:|Token|Bearer|password|lb_token|nd_token)[\s:=]+)([^\s\x22\x27&]+)",
+    re.IGNORECASE,
+)
+_REDACT_PATTERNS = (
+    (re.compile(r"([?&](?:t|s|token|access_token|refresh_token|password|pass|secret|lb_token|nd_token)=)[^&\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"((?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|token|oauth|basic)\s+)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"(--token(?:=|\s+))[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"(media-user-token=)[^;\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\by0_[A-Za-z0-9_-]{16,}\b"), "<REDACTED>"),
+    (re.compile(r"((?:https?|socks5h?)://)[^/\s@:]+:[^/\s@]+@", re.I), r"\1<REDACTED>@"),
+)
+
+
+def redact_secrets(text: str, extra_secrets: Sequence[str] | None = None) -> str:
+    """Mask explicit secrets and common credential patterns before logging."""
+    out = text
+    if extra_secrets:
+        for secret in sorted({s for s in extra_secrets if isinstance(s, str) and len(s) >= 6}, key=len, reverse=True):
+            out = out.replace(secret, "<REDACTED>")
+    for pattern, repl in _REDACT_PATTERNS:
+        out = pattern.sub(repl, out)
+    out = _MASK_RE.sub(r"\1<REDACTED>", out)
+    return out
+
+
+def mask_secrets(text: str) -> str:
+    return redact_secrets(text)
+
+
+def move_file_unique_atomic(src: Path, dst_dir: Path, base_stem: str, suffix: str) -> Path:
+    """Moves src into dst_dir without ever creating a visible 0-byte placeholder."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    idx = 0
+    while True:
+        cand = dst_dir / (f"{base_stem}{suffix}" if idx == 0 else f"{base_stem}_{idx}{suffix}")
+        idx += 1
+        try:
+            os.link(src, cand)
+            src.unlink(missing_ok=True)
+            return cand.resolve()
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            # Cross-device fallback: copy to hidden temp inside dst_dir, then atomic link
+            tmp = dst_dir / f".dd_mv_{os.getpid()}_{os.urandom(4).hex()}{suffix}"
+            try:
+                shutil.copy2(str(src), str(tmp))
+                while True:
+                    cand_x = dst_dir / (f"{base_stem}{suffix}" if idx == 0 else f"{base_stem}_{idx}{suffix}")
+                    idx += 1
+                    try:
+                        os.link(tmp, cand_x)
+                        tmp.unlink(missing_ok=True)
+                        src.unlink(missing_ok=True)
+                        return cand_x.resolve()
+                    except FileExistsError:
+                        continue
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
 
 
 def is_valid_audio_file(path: Path) -> bool:
@@ -18,6 +88,14 @@ def is_valid_audio_file(path: Path) -> bool:
         return False
 
 
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
 def run_streaming_command(
     cmd: list[str],
     *,
@@ -25,13 +103,15 @@ def run_streaming_command(
     env: dict[str, str] | None = None,
     timeout: int = 120,
     username: str = "",
+    redact_secrets_list: Sequence[str] | None = None,
+    max_output_lines: int = 250,
 ) -> tuple[int, str, bool]:
     """
-    Runs a downloader subprocess and streams every raw output line into daily_discovery.log
-    with level='DL_RAW' (visible to admins, hidden from regular users).
-    Returns (returncode, collected_output, timed_out).
+    Runs a downloader subprocess in its own process group, redacts secrets from
+    every output line, streams into daily_discovery.log with level='DL_RAW', and
+    bounds collected lines in memory. Returns (returncode, tail_output, timed_out).
     """
-    lines: list[str] = []
+    lines: deque[str] = deque(maxlen=max(1, max_output_lines))
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -42,6 +122,7 @@ def run_streaming_command(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        start_new_session=True,
     )
 
     def _reader() -> None:
@@ -51,8 +132,9 @@ def run_streaming_command(
             for raw in proc.stdout:
                 line = raw.rstrip("\r\n")
                 if line:
-                    lines.append(line)
-                    log_msg(line, level="DL_RAW", user=username)
+                    safe_line = redact_secrets(line, redact_secrets_list)
+                    lines.append(safe_line)
+                    log_msg(safe_line, level="DL_RAW", user=username)
         except Exception:
             pass
 
@@ -63,8 +145,7 @@ def run_streaming_command(
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        with contextlib.suppress(OSError):
-            proc.kill()
+        _kill_process_group(proc)
         with contextlib.suppress(Exception):
             proc.wait(timeout=5)
         rc = -1

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import contextlib
+import fcntl
 import json
 import os
 import pty
@@ -24,9 +25,11 @@ from discovery_modules.providers.base import (
     DownloadResult,
     TrackQuery,
     is_valid_audio_file,
+    move_file_unique_atomic,
     run_streaming_command,
 )
 from discovery_modules.security import (
+    create_ephemeral_dir,
     ephemeral_decrypted_file,
     get_user_state_dir,
     read_encrypted_json,
@@ -38,16 +41,67 @@ _PTY_SESSIONS: dict[str, dict] = {}
 _PTY_LOCK = threading.Lock()
 
 
+_YADAL_VER_KW = (
+    r"(?:feat\.?|ft\.?|featuring|remaster(?:ed)?|mix|remix|version|edit|live|"
+    r"acoustic|instrumental|deluxe|radio|mono|stereo|explicit|clean|demo|dub|extended|single|album)"
+)
+_YADAL_PAREN_RE = re.compile(rf"[\(\[][^\)\]]*\b{_YADAL_VER_KW}\b[^\)\]]*[\)\]]", re.IGNORECASE)
+_YADAL_DASH_RE = re.compile(rf"\s+-\s+.*\b{_YADAL_VER_KW}\b.*$", re.IGNORECASE)
+_YADAL_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\b.*$", re.IGNORECASE)
+
+
 def normalize(text: str) -> str:
-    text = text.casefold()
-    text = re.sub(r"\(.*?\)|\[.*?\]", "", text)
-    text = re.sub(r"\b(feat\.?|ft\.?|remaster(ed)?|mix|version|edit|live)\b.*", "", text)
-    cleaned = "".join(ch if ch.isalnum() else " " for ch in text)
+    val = (text or "").strip()
+    if not val:
+        return ""
+    val = _YADAL_PAREN_RE.sub("", val)
+    val = _YADAL_DASH_RE.sub("", val)
+    val = _YADAL_FEAT_RE.sub("", val)
+    cleaned = "".join(ch if ch.isalnum() else " " for ch in val.casefold())
     return " ".join(cleaned.split())
+
+
+_YADAL_LOCK_LOCAL = threading.local()
+_YADAL_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_YADAL_THREAD_LOCKS_GUARD = threading.Lock()
 
 
 def _user_enc_session_path(username: str) -> Path:
     return get_user_state_dir(username) / "yadal_session.enc"
+
+
+@contextlib.contextmanager
+def _yadal_session_lock(username: str):
+    """Reentrant per-user lock (thread RLock + cross-process flock) for yadal_session.enc."""
+    depths = getattr(_YADAL_LOCK_LOCAL, "depths", None)
+    if depths is None:
+        depths = {}
+        _YADAL_LOCK_LOCAL.depths = depths
+    if depths.get(username, 0) > 0:
+        depths[username] += 1
+        try:
+            yield
+        finally:
+            depths[username] -= 1
+        return
+    with _YADAL_THREAD_LOCKS_GUARD:
+        tlock = _YADAL_THREAD_LOCKS.setdefault(username, threading.RLock())
+    with tlock:
+        lock_path = get_user_state_dir(username) / ".yadal_session.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            depths[username] = 1
+            try:
+                yield
+            finally:
+                depths[username] = 0
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                fh.close()
 
 
 def get_user_session_files(username: str) -> list[str]:
@@ -101,11 +155,23 @@ def _refresh_tidal_session(path: Path, data: dict, username: str) -> str:
     data["session"] = sess
     with contextlib.suppress(OSError):
         if path.suffix == ".enc":
-            write_encrypted_json(path, data, username=username)
+            with _yadal_session_lock(username):
+                write_encrypted_json(path, data, username=username)
         else:
-            tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".yadal_sess_", dir=str(path.parent))
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as tfh:
+                    tfh.write(payload)
+                    tfh.flush()
+                    os.fsync(tfh.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
     return new_access
 
 
@@ -277,8 +343,9 @@ class YadalProvider(BaseProvider):
             return
         p = Path(session_file)
         if p.suffix == ".enc":
-            with ephemeral_decrypted_file(p, username, "session.json", write_back=True) as tmp_p:
-                yield str(tmp_p)
+            with _yadal_session_lock(username):
+                with ephemeral_decrypted_file(p, username, "session.json", write_back=True) as tmp_p:
+                    yield str(tmp_p)
         else:
             yield session_file
 
@@ -324,44 +391,50 @@ class YadalProvider(BaseProvider):
         return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
 
     def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
-        dest = (outdir / re.sub(r'[\\/:*?"<>|]+', " ", folder_name).strip(" .")) if folder_name.strip() else outdir
+        clean_folder = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', " ", folder_name).strip(" .") if folder_name.strip() else ""
+        dest = (outdir / clean_folder) if clean_folder else outdir
         dest.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".yadal_stage_", dir=str(dest)))
         session_file = self._pick_session(username)
         bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
-
-        started_at = time.time()
-        before = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
         try:
-            with self._session_ctx(session_file, username) as sess_arg:
-                cmd = [bin_path, "download"] + (["--session-file", sess_arg] if sess_arg else []) + ["--output", str(dest), url]
-                rc, output, timed_out = run_streaming_command(
-                    cmd,
-                    cwd=dest,
-                    env=self._build_env(target_mode),
-                    timeout=900,
-                    username=username,
-                )
-        except OSError as exc:
-            return False, str(exc)
+            try:
+                with self._session_ctx(session_file, username) as sess_arg:
+                    cmd = [bin_path, "download"] + (["--session-file", sess_arg] if sess_arg else []) + ["--output", str(stage), url]
+                    rc, _, timed_out = run_streaming_command(
+                        cmd,
+                        cwd=stage,
+                        env=self._build_env(target_mode),
+                        timeout=900,
+                        username=username,
+                    )
+            except OSError:
+                return False, "yadal execution error"
 
-        if timed_out:
-            return False, "timeout (900s)"
-        if rc != 0:
-            return False, output.strip() or f"rc={rc}"
+            if timed_out:
+                return False, "timeout (900s)"
+            if rc != 0:
+                return False, f"rc={rc}"
 
-        after = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
-        new_files = after - before
-        fresh_existing = [p for p in after if p.stat().st_mtime >= started_at - 2.0]
-        if not new_files and not (target_mode != "zip" and fresh_existing):
-            return False, "No audio files were downloaded"
-        return True, "ok"
+            staged_audio = [p for p in sorted(stage.rglob("*")) if is_valid_audio_file(p)]
+            if not staged_audio:
+                return False, "No audio files were downloaded"
+            for src in sorted(stage.rglob("*")):
+                if src.is_file() and src.name != "dl_logs.txt":
+                    rel = src.relative_to(stage)
+                    move_file_unique_atomic(src, dest / rel.parent, src.stem, src.suffix)
+            return True, "ok"
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def start_pty_auth(username: str) -> dict:
-    shm_root = Path("/dev/shm")
-    base_dir = str(shm_root) if (shm_root.is_dir() and os.access(shm_root, os.W_OK)) else None
-    tmp_dir = Path(tempfile.mkdtemp(prefix="dd_yadal_auth_", dir=base_dir))
-    os.chmod(tmp_dir, 0o700)
+    with _PTY_LOCK:
+        old_st = _PTY_SESSIONS.pop(username, None)
+    if old_st and not old_st.get("done"):
+        with contextlib.suppress(OSError):
+            old_st["proc"].kill()
+    tmp_dir = create_ephemeral_dir("dd_yadal_auth_")
     tmp_out = tmp_dir / "probe"
     tmp_out.mkdir(parents=True, exist_ok=True)
     session_tmp = tmp_dir / "session.json"
@@ -374,22 +447,40 @@ def start_pty_auth(username: str) -> dict:
     env["XDG_DATA_HOME"] = str(tmp_dir)
     env["XDG_CACHE_HOME"] = str(tmp_dir / ".cache")
 
-    master_fd, slave_fd = pty.openpty()
-    proc = subprocess.Popen(
-        [bin_path, "download", "--session-file", str(session_tmp), "--output", str(tmp_out), "https://tidal.com/track/437468401"],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        env=env,
-        close_fds=True,
-    )
+    master_fd = -1
+    slave_fd = -1
+    try:
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            [bin_path, "download", "--session-file", str(session_tmp), "--output", str(tmp_out), "https://tidal.com/track/437468401"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+        )
+    except OSError as exc:
+        if master_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(master_fd)
+        if slave_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(slave_fd)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"active": False, "done": True, "ok": False, "url": "", "output": f"Failed to start auth process: {exc}"}
     os.close(slave_fd)
 
     state = {"proc": proc, "fd": master_fd, "output": "", "done": False, "ok": False, "url": ""}
 
     def reader() -> None:
+        deadline = time.monotonic() + 600
         try:
             while True:
+                if time.monotonic() >= deadline:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    state["output"] += "\n[AUTH TIMEOUT]\n"
+                    break
                 r, _, _ = select.select([master_fd], [], [], 0.5)
                 if r:
                     try:
@@ -410,7 +501,8 @@ def start_pty_auth(username: str) -> dict:
             alt_sess = tmp_dir / "yadal" / "session.json"
             src_sess = session_tmp if session_tmp.is_file() else (alt_sess if alt_sess.is_file() else None)
             if src_sess and src_sess.stat().st_size > 10:
-                write_encrypted_bytes(enc_target, src_sess.read_bytes(), username=username)
+                with _yadal_session_lock(username):
+                    write_encrypted_bytes(enc_target, src_sess.read_bytes(), username=username)
                 state["ok"] = True
             else:
                 state["ok"] = ("logged in as:" in state["output"]) or ("using token from session file" in state["output"])

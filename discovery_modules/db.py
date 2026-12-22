@@ -24,7 +24,6 @@ def get_conn() -> sqlite3.Connection:
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_FILE), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=15000;")
@@ -49,6 +48,7 @@ def db_tx() -> Iterator[sqlite3.Connection]:
 def init_db() -> None:
     conn = get_conn()
     try:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS app_settings (
@@ -83,6 +83,7 @@ def init_db() -> None:
                 various_albums_dir TEXT NOT NULL DEFAULT '',
                 nextcloud_enabled INTEGER NOT NULL DEFAULT 0,
                 nc_occ_cmd TEXT NOT NULL DEFAULT '',
+                nc_occ_profile TEXT NOT NULL DEFAULT '',
                 nc_path_music TEXT NOT NULL DEFAULT '',
                 nc_path_discovery TEXT NOT NULL DEFAULT '',
                 nc_path_various TEXT NOT NULL DEFAULT '',
@@ -167,6 +168,9 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN ui_lang TEXT NOT NULL DEFAULT '';")
         if "ui_theme" not in u_cols:
             conn.execute("ALTER TABLE users ADD COLUMN ui_theme TEXT NOT NULL DEFAULT '';")
+        us_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_storage)").fetchall()}
+        if "nc_occ_profile" not in us_cols:
+            conn.execute("ALTER TABLE user_storage ADD COLUMN nc_occ_profile TEXT NOT NULL DEFAULT '';")
     finally:
         conn.close()
 
@@ -199,6 +203,7 @@ def ensure_user(
     sso_enabled: bool | None = None,
     nd_token: str | None = None,
     nd_salt: str | None = None,
+    clear_nd_creds: bool = False,
     conn: sqlite3.Connection | None = None,
 ) -> dict:
     now = time.time()
@@ -241,12 +246,18 @@ def ensure_user(
             if sso_enabled is not None:
                 updates.append("sso_enabled=?")
                 params.append(1 if sso_enabled else 0)
-            if nd_token is not None:
+            if clear_nd_creds:
                 updates.append("nd_token_enc=?")
-                params.append(encrypt_secret(nd_token, username))
-            if nd_salt is not None:
+                params.append("")
                 updates.append("nd_salt_enc=?")
-                params.append(encrypt_secret(nd_salt, username))
+                params.append("")
+            else:
+                if nd_token is not None:
+                    updates.append("nd_token_enc=?")
+                    params.append(encrypt_secret(nd_token, username))
+                if nd_salt is not None:
+                    updates.append("nd_salt_enc=?")
+                    params.append(encrypt_secret(nd_salt, username))
             if updates:
                 params.append(username)
                 c.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
@@ -370,7 +381,7 @@ def get_user_storage(username: str) -> dict:
 def upsert_user_storage(username: str, *, conn: sqlite3.Connection | None = None, **fields: object) -> None:
     allowed = {
         "music_root", "discovery_dir", "various_dir", "various_albums_dir",
-        "nextcloud_enabled", "nc_occ_cmd", "nc_path_music", "nc_path_discovery",
+        "nextcloud_enabled", "nc_occ_cmd", "nc_occ_profile", "nc_path_music", "nc_path_discovery",
         "nc_path_various", "nc_path_various_albums", "dirs_confirmed",
     }
     clean = {k: v for k, v in fields.items() if k in allowed}
@@ -678,17 +689,26 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
         jdir_str = str(res.get("job_dir") or "").strip()
         jdir = Path(jdir_str) if jdir_str else (zip_root / job_id if zip_root else None)
 
-        if st == "ready":
+        safe_jdir: Path | None = None
+        if jdir is not None and zip_root is not None:
+            with contextlib.suppress(Exception):
+                zr = zip_root.resolve()
+                jr = jdir.resolve()
+                jr.relative_to(zr)
+                if jr != zr:
+                    safe_jdir = jr
+
+        if st in ("ready", "downloading"):
             exp = float(res.get("ticket_exp") or 0.0)
             zp = str(res.get("zip_path") or "").strip()
             missing_file = bool(zp) and not Path(zp).is_file()
             if (exp and now > exp) or missing_file:
-                if jdir and jdir.exists():
-                    shutil.rmtree(jdir, ignore_errors=True)
+                if safe_jdir and safe_jdir.exists():
+                    shutil.rmtree(safe_jdir, ignore_errors=True)
                 finish_job(job_id, "expired", result={"status": "expired"}, error="ZIP expired")
         else:
-            if jdir and jdir.exists():
-                shutil.rmtree(jdir, ignore_errors=True)
+            if safe_jdir and safe_jdir.exists():
+                shutil.rmtree(safe_jdir, ignore_errors=True)
             if jdir_str or res.get("zip_path") or res.get("ticket"):
                 cleaned = dict(res)
                 cleaned.pop("job_dir", None)
@@ -861,7 +881,7 @@ def _migrate_plaintext_sessions(admin_user: str, *, force_overwrite: bool = Fals
 
 
 def sync_admin_from_env(admin_username: str = "") -> None:
-    """Explicitly syncs admin settings from .env into SQLite (called by install.sh --install/--reconfigure)."""
+    """Syncs admin settings from .env into SQLite; verifies storage & OCC before setting dirs_confirmed=1."""
     init_db()
     admin_user = admin_username or env_str("ND_USER", "admin")
     ensure_user(
@@ -871,20 +891,52 @@ def sync_admin_from_env(admin_username: str = "") -> None:
         nd_token=env_str("ND_TOKEN", "") or None,
         nd_salt=env_str("ND_SALT", "") or None,
     )
-    upsert_user_storage(
+    mr = env_str("MUSIC_ROOT", "/srv/music")
+    dd = env_str("DISCOVERY_DIR", "/srv/music/DailyDiscovery")
+    vd = env_str("VARIOUS_DIR", "/srv/music/Various")
+    vad = env_str("VARIOUS_ALBUMS_DIR", "/srv/music/Various Albums")
+    nc_en = env_str("NEXTCLOUD_ENABLED", "0") == "1"
+    nc_cmd = env_str("NEXTCLOUD_OCC_CMD", "")
+    nc_m = env_str("NC_PATH_MUSIC", "")
+    nc_d = env_str("NC_PATH_DISCOVERY", "")
+    nc_v = env_str("NC_PATH_VARIOUS", "")
+    nc_va = env_str("NC_PATH_VARIOUS_ALBUMS", "")
+
+    if nc_cmd:
+        set_setting("global_nc_enabled", "1" if nc_en else "0")
+        set_setting("global_nc_occ_cmd", nc_cmd)
+
+    from discovery_modules.storage import confirm_and_setup_user_storage
+
+    ok, msg = confirm_and_setup_user_storage(
         admin_user,
-        music_root=env_str("MUSIC_ROOT", "/srv/music"),
-        discovery_dir=env_str("DISCOVERY_DIR", "/srv/music/DailyDiscovery"),
-        various_dir=env_str("VARIOUS_DIR", "/srv/music/Various"),
-        various_albums_dir=env_str("VARIOUS_ALBUMS_DIR", "/srv/music/Various Albums"),
-        nextcloud_enabled=1 if env_str("NEXTCLOUD_ENABLED", "0") == "1" else 0,
-        nc_occ_cmd=env_str("NEXTCLOUD_OCC_CMD", ""),
-        nc_path_music=env_str("NC_PATH_MUSIC", ""),
-        nc_path_discovery=env_str("NC_PATH_DISCOVERY", ""),
-        nc_path_various=env_str("NC_PATH_VARIOUS", ""),
-        nc_path_various_albums=env_str("NC_PATH_VARIOUS_ALBUMS", ""),
-        dirs_confirmed=1,
+        music_root=mr,
+        discovery_dir=dd,
+        various_dir=vd,
+        various_albums_dir=vad,
+        nextcloud_enabled=nc_en,
+        nc_occ_profile="",
+        nc_path_music=nc_m,
+        nc_path_discovery=nc_d,
+        nc_path_various=nc_v,
+        nc_path_various_albums=nc_va,
     )
+    if not ok:
+        log_msg(f"Admin storage verification failed during sync (dirs_confirmed=0): {msg}", level="WARN", user=admin_user)
+        upsert_user_storage(
+            admin_user,
+            music_root=mr,
+            discovery_dir=dd,
+            various_dir=vd,
+            various_albums_dir=vad,
+            nextcloud_enabled=1 if nc_en else 0,
+            nc_occ_profile="",
+            nc_path_music=nc_m,
+            nc_path_discovery=nc_d,
+            nc_path_various=nc_v,
+            nc_path_various_albums=nc_va,
+            dirs_confirmed=0,
+        )
     if env_str("LISTENBRAINZ_USER"):
         update_user_profile(
             admin_user,

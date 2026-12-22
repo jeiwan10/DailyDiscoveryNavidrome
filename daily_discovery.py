@@ -10,7 +10,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from discovery_modules.config import DB_FILE, LOCK_FILE, env_bool, env_float, env_int, env_str
 from discovery_modules.db import (
@@ -20,6 +20,7 @@ from discovery_modules.db import (
     get_playlist_state,
     get_user,
     get_user_storage,
+    list_managed_files_fifo,
     list_users,
     migrate_legacy_json_if_needed,
     normalize_managed_path,
@@ -43,6 +44,15 @@ PLAYLIST_SLOTS = [
     "Daily Discovery 2",
     "Daily Discovery 3",
 ]
+
+_VERSION_KEYWORD_RE = (
+    r"(?:feat\.?|ft\.?|featuring|remaster(?:ed)?|mix|remix|version|edit|live|"
+    r"acoustic|instrumental|deluxe|radio|mono|stereo|explicit|clean|demo|dub|extended|single|album)"
+)
+_PAREN_VERSION_RE = re.compile(rf"[\(\[][^\)\]]*\b{_VERSION_KEYWORD_RE}\b[^\)\]]*[\)\]]", re.IGNORECASE)
+_TRAILING_DASH_VERSION_RE = re.compile(rf"\s+-\s+.*\b{_VERSION_KEYWORD_RE}\b.*$", re.IGNORECASE)
+_TRAILING_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\b.*$", re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(r"\s*(?:,|&|/|\bx\b|\band\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*", re.IGNORECASE)
 
 
 @contextlib.contextmanager
@@ -81,12 +91,57 @@ def managed_lock(lock_path: Path, wait_timeout_sec: int = 300, poll_interval: fl
             fh.close()
 
 
-def normalize(text: str) -> str:
-    text = text.casefold()
-    text = re.sub(r"\(.*?\)|\[.*?\]", "", text)
-    text = re.sub(r"\b(feat\.?|ft\.?|remaster(ed)?|mix|version|edit|live)\b.*", "", text)
-    cleaned = "".join(ch if ch.isalnum() else " " for ch in text)
+def _clean_alnum(text: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() else " " for ch in text.casefold())
     return " ".join(cleaned.split())
+
+
+def normalize_artist(artist: str) -> str:
+    text = (artist or "").strip()
+    if not text:
+        return ""
+    text = _PAREN_VERSION_RE.sub("", text)
+    text = _TRAILING_FEAT_RE.sub("", text)
+    return _clean_alnum(text)
+
+
+def normalize_title(title: str) -> str:
+    text = (title or "").strip()
+    if not text:
+        return ""
+    text = _PAREN_VERSION_RE.sub("", text)
+    text = _TRAILING_DASH_VERSION_RE.sub("", text)
+    text = _TRAILING_FEAT_RE.sub("", text)
+    return _clean_alnum(text)
+
+
+def normalize_track(artist: str, title: str) -> str:
+    a = normalize_artist(artist)
+    t = normalize_title(title)
+    if a and t:
+        return f"{a} {t}"
+    return a or t
+
+
+def normalize(text: str) -> str:
+    """General-purpose normalization preserving meaningful words like 'Live' in titles/artists."""
+    val = (text or "").strip()
+    if not val:
+        return ""
+    val = _PAREN_VERSION_RE.sub("", val)
+    val = _TRAILING_DASH_VERSION_RE.sub("", val)
+    val = _TRAILING_FEAT_RE.sub("", val)
+    return _clean_alnum(val)
+
+
+def split_artists(artist: str) -> set[str]:
+    parts = _ARTIST_SPLIT_RE.split((artist or "").strip())
+    out = set()
+    for p in parts:
+        cleaned = _clean_alnum(p)
+        if cleaned:
+            out.add(cleaned)
+    return out
 
 
 def subsonic_req(
@@ -122,7 +177,7 @@ def _song_record(s: dict) -> dict:
     sid = str(s.get("id"))
     artist = (s.get("artist") or "").strip()
     title = (s.get("title") or "").strip()
-    norm = normalize(f"{artist} {title}") or f"id:{sid}"
+    norm = normalize_track(artist, title) or f"id:{sid}"
     return {
         "id": sid,
         "artist": artist,
@@ -130,7 +185,8 @@ def _song_record(s: dict) -> dict:
         "path": (s.get("path") or "").replace("\\", "/"),
         "starred": bool(s.get("starred")),
         "norm": norm,
-        "artist_norm": normalize(artist),
+        "artist_norm": normalize_artist(artist),
+        "title_norm": normalize_title(title),
     }
 
 
@@ -178,7 +234,7 @@ def get_currently_playing_songs(creds: dict, max_minutes: int = 15) -> tuple[set
             ids.add(str(e["id"]))
             if e.get("path"):
                 paths.add((e["path"] or "").replace("\\", "/"))
-            n = normalize(f"{e.get('artist') or ''} {e.get('title') or ''}")
+            n = normalize_track(e.get("artist") or "", e.get("title") or "")
             if n:
                 norms.add(n)
     return ids, paths, norms
@@ -203,7 +259,7 @@ def _resolve_active_ids_via_getsong(
             p = (s.get("path") or "").replace("\\", "/").lstrip("/")
             if p and music_root:
                 extra_paths.add(normalize_managed_path(music_root / p))
-            n = normalize(f"{s.get('artist') or ''} {s.get('title') or ''}")
+            n = normalize_track(s.get("artist") or "", s.get("title") or "")
             if n:
                 extra_norms.add(n)
         except Exception as exc:
@@ -330,7 +386,10 @@ def get_all_discovery_songs(creds: dict, music_root: Path, discovery_dir: Path) 
             if not batch:
                 break
             page_ids = {str(s.get("id")) for s in batch if s.get("id")}
-            if page_ids and page_ids == prev_page_ids:
+            if offset > 0 and page_ids and page_ids == prev_page_ids:
+                if len(batch) >= page_size:
+                    incomplete_scan = True
+                    log_msg(f"search3 repeated a full page at offset={offset} (query={query!r}); marking scan incomplete", level="WARN", user=creds["nd_user"])
                 break
             prev_page_ids = page_ids
             for s in batch:
@@ -350,11 +409,24 @@ def get_all_discovery_songs(creds: dict, music_root: Path, discovery_dir: Path) 
 
 
 def trigger_admin_scan_if_allowed(is_admin: bool, creds: dict) -> None:
-    if not is_admin:
-        log_debug("Skipping startScan for non-admin user (relying on Navidrome auto-scan)", user=creds["nd_user"])
-        return
     wait_sec = env_int("SCAN_WAIT_SEC", 10)
-    subsonic_req("startScan", **creds)
+    if is_admin:
+        subsonic_req("startScan", **creds)
+    elif env_bool("ALLOW_SYSTEM_STARTSCAN", True):
+        sys_u = env_str("ND_USER", "")
+        sys_t = env_str("ND_TOKEN", "")
+        sys_s = env_str("ND_SALT", "")
+        if not (sys_u and sys_t and sys_s):
+            log_debug("Skipping startScan for non-admin user (system ND_TOKEN not configured)", user=creds["nd_user"])
+            return
+        try:
+            subsonic_req("startScan", nd_user=sys_u, nd_token=sys_t, nd_salt=sys_s)
+        except Exception as exc:
+            log_msg(f"System startScan failed: {exc}", level="WARN", user=creds["nd_user"])
+            return
+    else:
+        log_debug("Skipping startScan for non-admin user (ALLOW_SYSTEM_STARTSCAN=0)", user=creds["nd_user"])
+        return
     if wait_sec > 0:
         time.sleep(wait_sec)
 
@@ -387,6 +459,10 @@ def process_discovery_feedback(
     if incomplete_scan:
         log_msg(tr("incomplete_scan_warn"), level="WARN", user=username)
 
+    managed_created_at = {
+        str(row["file_path"]): float(row.get("created_at") or 0.0)
+        for row in list_managed_files_fifo(username)
+    }
     changed = False
     for song in songs:
         full_path = music_root / song["path"]
@@ -401,8 +477,8 @@ def process_discovery_feedback(
                 changed = True
             continue
         if not incomplete_scan and retention_days > 0 and (full_path.exists() or full_path.is_symlink()):
-            ctime = full_path.lstat().st_ctime
-            if (now - ctime) >= retention_sec:
+            age_ts = managed_created_at.get(mpath) or full_path.lstat().st_ctime
+            if (now - age_ts) >= retention_sec:
                 log_msg(tr("del_old", days=retention_days, name=full_path.name), user=username)
                 if not dry_run and safe_handle_managed_file(username, full_path, discovery_dir, various_dir, action="delete"):
                     changed = True
@@ -428,7 +504,7 @@ def get_recommendations_listenbrainz(username: str, lb_user: str, lb_token: str,
     if not lb_user:
         log_msg(tr("lb_no_user"), user=username)
         return []
-    url = f"https://api.listenbrainz.org/1/cf/recommendation/user/{lb_user}/recording?count={limit}"
+    url = f"https://api.listenbrainz.org/1/cf/recommendation/user/{quote(lb_user, safe='')}/recording?count={limit}"
     ua = env_str("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)")
     headers = {"User-Agent": ua, "Accept": "application/json"}
     if lb_token:
@@ -459,18 +535,30 @@ def get_recommendations_listenbrainz(username: str, lb_user: str, lb_token: str,
         return []
 
 
+def _artists_match_strict(target_artist: str, cand_artist: str) -> bool:
+    ta = normalize_artist(target_artist)
+    ca = normalize_artist(cand_artist)
+    if not ta or not ca:
+        return False
+    if ta == ca:
+        return True
+    t_parts = split_artists(target_artist)
+    c_parts = split_artists(cand_artist)
+    return bool(t_parts and c_parts and (t_parts & c_parts))
+
+
 def _search_navidrome_track(artist: str, title: str, creds: dict, cache: dict[str, str | None]) -> tuple[str | None, bool]:
     """
     Targeted Navidrome search3 lookup for a specific artist+title.
     Returns (song_id_or_None, api_error_occurred).
     """
-    target_norm = normalize(f"{artist} {title}")
-    if not target_norm:
+    target_norm = normalize_track(artist, title)
+    tt = normalize_title(title)
+    if not target_norm or not tt or not normalize_artist(artist):
         return None, False
     if target_norm in cache:
         return cache[target_norm], False
 
-    ta, tt = normalize(artist), normalize(title)
     for query in (f"{artist} {title}".strip(), title.strip()):
         if not query:
             continue
@@ -489,10 +577,12 @@ def _search_navidrome_track(artist: str, title: str, creds: dict, cache: dict[st
             batch = [batch]
         for s in batch:
             rec = _song_record(s)
+            if not rec["artist_norm"] or not rec["title_norm"]:
+                continue
             if rec["norm"] == target_norm:
                 cache[target_norm] = rec["id"]
                 return rec["id"], False
-            if tt and tt == normalize(rec["title"]) and ta and (ta in rec["artist_norm"] or rec["artist_norm"] in ta):
+            if rec["title_norm"] == tt and _artists_match_strict(artist, rec["artist"]):
                 cache[target_norm] = rec["id"]
                 return rec["id"], False
 
@@ -516,7 +606,7 @@ def sync_listenbrainz_weekly(
     headers = {"User-Agent": ua, "Accept": "application/json"}
     if lb_token:
         headers["Authorization"] = f"Token {lb_token}"
-    url = f"https://api.listenbrainz.org/1/user/{lb_user}/playlists/createdfor?count=10"
+    url = f"https://api.listenbrainz.org/1/user/{quote(lb_user, safe='')}/playlists/createdfor?count=10"
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -567,8 +657,8 @@ def sync_listenbrainz_weekly(
         for trk in tracks:
             artist = (trk.get("creator") or "").strip()
             t_title = (trk.get("title") or "").strip()
-            norm_key = normalize(f"{artist} {t_title}")
-            sid = local_by_norm.get(norm_key)
+            norm_key = normalize_track(artist, t_title)
+            sid = local_by_norm.get(norm_key) if norm_key else None
             if not sid:
                 sid, had_api_err = _search_navidrome_track(artist, t_title, creds, search_cache)
                 if had_api_err:
@@ -585,6 +675,9 @@ def sync_listenbrainz_weekly(
 
         if not dry_run:
             active_now, _, _ = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
+            if active_now is None:
+                log_msg(tr("dd_api_error", endpoint="getNowPlaying", err="skipping weekly sync"), level="WARN", user=username)
+                continue
             if is_playlist_currently_playing(existing_map.get(slot_name), active_now, creds):
                 log_msg(tr("pl_busy", name=slot_name), user=username)
                 continue
@@ -657,8 +750,8 @@ def build_playlist_tracks(
             log_msg(tr("budget"), user=username)
             break
 
-        norm = normalize(f"{rec['artist']} {rec['title']}")
-        a_norm = normalize(rec["artist"])
+        norm = normalize_track(rec["artist"], rec["title"])
+        a_norm = normalize_artist(rec["artist"])
         if not norm or norm in picked_norms:
             continue
 
@@ -786,7 +879,7 @@ def choose_targets_for_update(username: str, existing_map: dict[str, str], activ
 
 
 def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = False, no_download: bool = False) -> str:
-    """Returns 'ok', 'skipped', or 'error'."""
+    """Returns 'ok', 'partial_error', 'skipped_busy', 'no_tracks', 'empty_library', 'skipped', or 'error'."""
     if not DB_FILE.is_file():
         log_msg("Database is not initialized yet.", level="ERROR", user=username)
         return "error"
@@ -834,7 +927,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             active_norms.update(extra_norms)
 
             quota_val = user_obj.get("quota_gb")
-            quota_gb = float(quota_val) if quota_val is not None else 5.0
+            quota_gb = max(0.0, float(quota_val)) if quota_val is not None else 5.0
             if not incomplete_scan:
                 quota_changed = enforce_user_quota(
                     username,
@@ -864,7 +957,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             log_msg(tr("lib_empty"), level="WARN", user=username)
             if not dry_run:
                 update_user_profile(username, last_run_at=time.time(), last_run_status="empty_library")
-            return "skipped"
+            return "empty_library"
 
         if dirs_ok and not dry_run:
             index_library_songs(local_pool, music_root)
@@ -875,7 +968,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         if not targets:
             if not dry_run:
                 update_user_profile(username, last_run_at=time.time(), last_run_status="skipped_busy")
-            return "skipped"
+            return "skipped_busy"
 
         recs = get_recommendations_listenbrainz(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", limit=max(env_int("LISTENBRAINZ_LIMIT", 150), env_int("TOTAL_TRACKS", 150)))
         blacklist = get_blacklist(username)
@@ -886,6 +979,10 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
 
         updated_count = 0
         sync_errors = 0
+        api_errors = 0
+        busy_skips = 0
+        empty_tracks = 0
+
         for pl_name in targets:
             track_ids, _ = build_playlist_tracks(
                 username, user_obj, storage, creds, local_pool, recs,
@@ -893,9 +990,15 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 dry_run=dry_run, no_download=no_download,
             )
             if not track_ids:
+                empty_tracks += 1
                 continue
             active_now, _, _ = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
+            if active_now is None:
+                api_errors += 1
+                log_msg(tr("dd_api_error", endpoint="getNowPlaying", err=f"skipping sync of {pl_name}"), level="ERROR", user=username)
+                continue
             if is_playlist_currently_playing(existing_map.get(pl_name), active_now, creds):
+                busy_skips += 1
                 log_msg(tr("pl_busy", name=pl_name), user=username)
                 continue
             if dry_run:
@@ -915,15 +1018,21 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         if new_bl and not dry_run:
             add_blacklist(username, new_bl)
 
-        if updated_count == 0:
-            final_status = "error" if sync_errors > 0 else "skipped_busy"
-            if not dry_run:
-                update_user_profile(username, last_run_at=time.time(), last_run_status=final_status)
-            return "error" if sync_errors > 0 else "skipped"
+        total_errors = sync_errors + api_errors
+        if updated_count > 0:
+            res_status = "partial_error" if total_errors > 0 else "ok"
+        elif total_errors > 0:
+            res_status = "error"
+        elif busy_skips > 0:
+            res_status = "skipped_busy"
+        elif empty_tracks > 0:
+            res_status = "no_tracks"
+        else:
+            res_status = "skipped_busy"
 
         if not dry_run:
-            update_user_profile(username, last_run_at=time.time(), last_run_status="ok" if sync_errors == 0 else "partial_error")
-        return "ok"
+            update_user_profile(username, last_run_at=time.time(), last_run_status=res_status)
+        return res_status
 
 
 def main() -> None:
@@ -951,14 +1060,22 @@ def main() -> None:
 
     with managed_lock(LOCK_FILE) as ok_lock:
         if not ok_lock:
-            return
+            sys.exit(3)
         if not dry_run:
             migrate_legacy_json_if_needed()
 
         if args.user:
             status = run_for_user(args.user.strip(), force_init=args.init, dry_run=dry_run, no_download=args.no_download)
-            if status == "error":
-                sys.exit(2)
+            exit_map = {
+                "ok": 0,
+                "error": 2,
+                "partial_error": 4,
+                "skipped_busy": 5,
+                "no_tracks": 6,
+                "empty_library": 6,
+                "skipped": 5,
+            }
+            sys.exit(exit_map.get(status, 2))
         else:
             if not DB_FILE.is_file():
                 log_msg("Database is not initialized yet.", level="ERROR")
@@ -969,7 +1086,7 @@ def main() -> None:
                 if u.get("service_active") and st.get("dirs_confirmed"):
                     try:
                         res_status = run_for_user(u["username"], force_init=args.init, dry_run=dry_run, no_download=args.no_download)
-                        if res_status == "error":
+                        if res_status in ("error", "partial_error"):
                             any_error = True
                     except Exception as exc:
                         any_error = True

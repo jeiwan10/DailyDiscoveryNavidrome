@@ -189,7 +189,7 @@
               <div class="form-row"><label>various_albums_dir:</label><input type="text" id="st-varalb" name="various_albums_dir" class="input-retro" required></div>
               <div class="form-row"><label>Nextcloud occ:</label><input type="checkbox" id="st-nc" name="nextcloud_enabled" value="1" class="switch-input"></div>
               <div id="st-nc-fields">
-                <div class="form-row"><label>NC occ cmd:</label><input type="text" id="st-nc-cmd" name="nc_occ_cmd" class="input-retro" placeholder="php /var/www/nextcloud/occ"></div>
+                <div class="form-row"><label>NC occ preset:</label><select id="st-nc-profile" name="nc_occ_profile" class="select-retro"><option value="" data-i18n="opt_occ_global">Global default</option></select></div>
                 <div class="form-row"><label>NC music path:</label><input type="text" id="st-nc-m" name="nc_path_music" class="input-retro"></div>
                 <div class="form-row"><label>NC discovery path:</label><input type="text" id="st-nc-d" name="nc_path_discovery" class="input-retro"></div>
                 <div class="form-row"><label>NC various path:</label><input type="text" id="st-nc-v" name="nc_path_various" class="input-retro"></div>
@@ -228,14 +228,63 @@
           <fieldset>
             <legend>Apple Music (gamdl) — <a href="https://github.com/glomatico/gamdl" target="_blank" rel="noopener noreferrer">glomatico/gamdl</a></legend>
             <p id="gamdl-status-line" style="margin-bottom:6px;"></p>
-            <p class="status-meta" style="margin-bottom:6px;" data-i18n="gamdl_auth_desc">Processed directly by gamdl CLI (Kotone/Widevine DRM). Apple password is never stored.</p>
-            <div class="btn-row"><button type="button" class="btn-retro btn-primary" onclick="startGamdlAuth()" data-i18n="btn_start_gamdl">Start Apple Music Auth</button></div>
-            <div id="gamdl-pty-box-wrap">
-              <div id="gamdl-auth-box" style="display:none; margin-top:6px;">
-                <div class="form-row"><input type="password" id="gamdl-pty-input" class="input-retro" autocomplete="off" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro btn-tonal" onclick="sendGamdlInput()">Send</button></div>
-                <pre id="gamdl-pty-out" class="log-box" style="height:90px;"></pre>
+            <p class="status-meta" style="margin-bottom:6px;" data-i18n="gamdl_auth_desc">Processed via gamdl Python API (apple-auth + Kotone/Widevine DRM). Apple password and 2FA code are NEVER stored or logged.</p>
+            <div class="notice-box gamdl-warn-box" data-i18n="gamdl_security_warn">Transparency warning: Apple does not offer OAuth/PKCE for Apple Music lossless (ALAC/FairPlay). In Direct Sign-In, your Apple Account password/2FA pass through this server's RAM once to obtain apple-auth.json, which is then encrypted per user (HKDF-SHA256). Use the alternative local import below if you do not want credentials sent to this server.</div>
+
+            <form id="gamdlApiForm" method="post" action="javascript:void(0);" onsubmit="return false;" autocomplete="off">
+              <div class="form-row">
+                <label for="gamdl-email" data-i18n="gamdl_lbl_email">Apple Account email:</label>
+                <input type="text" id="gamdl-email" name="email" class="input-retro" autocomplete="off" placeholder="name@icloud.com">
+              </div>
+              <div class="form-row">
+                <label for="gamdl-password" data-i18n="gamdl_lbl_pass">Password:</label>
+                <input type="password" id="gamdl-password" name="password" class="input-retro" autocomplete="new-password" data-i18n-placeholder="reauth_pass_ph" placeholder="Password">
+              </div>
+              <div class="form-row">
+                <label for="gamdl-reset-device" data-i18n="gamdl_lbl_reset_dev">Reset device identity:</label>
+                <input type="checkbox" id="gamdl-reset-device" name="reset_device" value="1" class="switch-input">
+              </div>
+              <div class="btn-row">
+                <button type="submit" id="gamdl-api-submit" class="btn-retro btn-primary" disabled data-i18n="btn_start_gamdl">Sign in to Apple Music</button>
+                <button type="button" id="gamdl-api-cancel" class="btn-retro btn-danger" style="display:none;" onclick="cancelGamdlApiAuth()" data-i18n="btn_gamdl_cancel">Cancel</button>
+                <button type="button" id="gamdl-verify-btn" class="btn-retro btn-tonal" onclick="verifyGamdlSession()" data-i18n="btn_gamdl_verify">Verify session</button>
+              </div>
+            </form>
+
+            <div id="gamdl-2fa-box" style="display:none; margin-top:8px;">
+              <div class="form-row">
+                <label for="gamdl-2fa-code" data-i18n="gamdl_lbl_2fa">2FA verification code:</label>
+                <input type="text" id="gamdl-2fa-code" inputmode="numeric" class="input-retro" autocomplete="one-time-code" placeholder="123456">
+                <button type="button" class="btn-retro btn-primary" onclick="submitGamdl2fa()" data-i18n="btn_gamdl_send_2fa">Verify</button>
               </div>
             </div>
+            <div id="gamdl-api-status" class="status-meta" style="margin-top:6px;"></div>
+
+            <details class="gamdl-alt-details">
+              <summary data-i18n="gamdl_alt_import_title">Alternative: Import apple-auth.json (authenticate locally on your PC)</summary>
+              <p class="status-meta" style="margin:6px 0;" data-i18n="gamdl_alt_import_desc">Run gamdl auth on your own computer so your Apple password and 2FA never reach this server, then upload or pair apple-auth.json. Delete the local copy after importing.</p>
+              <div class="form-row">
+                <input type="file" id="gamdl-import-file" accept=".json,application/json" class="input-retro">
+                <button type="button" class="btn-retro btn-tonal" onclick="uploadGamdlAuthFile()" data-i18n="btn_gamdl_upload">Upload file</button>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn-retro btn-tonal" onclick="startGamdlPairing()" data-i18n="btn_gamdl_pair">Generate one-time upload command</button>
+                <button type="button" class="btn-retro btn-tonal" id="gamdl-pair-copy" style="display:none;" onclick="copyGamdlPairCmd()" data-i18n="btn_gamdl_copy_cmd">Copy command</button>
+              </div>
+              <pre id="gamdl-pair-cmd" class="log-box gamdl-cmd-box" style="display:none; margin-top:6px; height:auto; max-height:95px;"></pre>
+              <div id="gamdl-import-status" class="status-meta" style="margin-top:4px;"></div>
+            </details>
+
+            <details class="gamdl-alt-details">
+              <summary data-i18n="gamdl_legacy_pty_title">Legacy terminal / PTY auth (deprecated)</summary>
+              <div class="btn-row" style="margin-top:6px;"><button type="button" class="btn-retro btn-tonal" onclick="startGamdlAuth()" data-i18n="btn_start_gamdl_pty">Start legacy PTY auth</button></div>
+              <div id="gamdl-pty-box-wrap">
+                <div id="gamdl-auth-box" style="display:none; margin-top:6px;">
+                  <div class="form-row"><input type="password" id="gamdl-pty-input" class="input-retro" autocomplete="off" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro btn-tonal" onclick="sendGamdlInput()">Send</button></div>
+                  <pre id="gamdl-pty-out" class="log-box" style="height:90px;"></pre>
+                </div>
+              </div>
+            </details>
           </fieldset>
         </div>
 
@@ -250,6 +299,7 @@
             <form id="globalNcForm" method="post" action="javascript:void(0);" onsubmit="return false;">
               <div class="form-row"><label data-i18n="lbl_global_nc_en">Server Nextcloud OCC enabled:</label><input type="checkbox" id="glob-nc-en" name="enabled" value="1" class="switch-input"></div>
               <div class="form-row"><label for="glob-nc-cmd" data-i18n="lbl_global_nc_cmd">Default occ command:</label><input type="text" id="glob-nc-cmd" name="occ_cmd" class="input-retro" placeholder="php /var/www/nextcloud/occ"></div>
+              <div class="form-row"><label for="glob-nc-profiles" data-i18n="lbl_global_nc_profiles">Named OCC presets (name=command):</label><textarea id="glob-nc-profiles" class="input-retro" rows="2" placeholder="nc2=docker exec -u www-data nc2 php /var/www/html/occ"></textarea></div>
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_global_nc">Save Global OCC</button></div>
             </form>
           </fieldset>
@@ -267,7 +317,7 @@
               <div class="form-row"><label>various_dir:</label><input type="text" id="adm-vd" name="various_dir" class="input-retro"></div>
               <div class="form-row"><label>various_albums_dir:</label><input type="text" id="adm-vad" name="various_albums_dir" class="input-retro"></div>
               <div class="form-row"><label>Nextcloud OCC:</label><input type="checkbox" id="adm-nc" name="nextcloud_enabled" value="1" class="switch-input"></div>
-              <div class="form-row"><label>NC occ cmd:</label><input type="text" id="adm-nc-cmd" name="nc_occ_cmd" class="input-retro" placeholder="Leave blank to use global occ"></div>
+              <div class="form-row"><label>NC occ preset:</label><select id="adm-nc-profile" name="nc_occ_profile" class="select-retro"><option value="" data-i18n="opt_occ_global">Global default</option></select></div>
               <div class="form-row"><label>NC music path:</label><input type="text" id="adm-nc-m" name="nc_path_music" class="input-retro"></div>
               <div class="form-row"><label>NC discovery path:</label><input type="text" id="adm-nc-d" name="nc_path_discovery" class="input-retro"></div>
               <div class="form-row"><label>NC various path:</label><input type="text" id="adm-nc-v" name="nc_path_various" class="input-retro"></div>

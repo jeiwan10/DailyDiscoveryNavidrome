@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from pathlib import Path
 
 from discovery_modules.config import LOCK_FILE, env_float, env_int, env_str
@@ -62,7 +63,7 @@ def managed_lock(lock_path: Path):
 def fetch_listenbrainz_mbids(username: str, token: str, limit: int, ua: str) -> list[str]:
     if not username:
         return []
-    url = f"https://api.listenbrainz.org/1/cf/recommendation/user/{username}/recording?count={limit}"
+    url = f"https://api.listenbrainz.org/1/cf/recommendation/user/{quote(username, safe='')}/recording?count={limit}"
     headers = {"User-Agent": ua, "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Token {token}"
@@ -110,7 +111,7 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
                 wait_sec = (2 ** attempt) * 2.0
             if exc.code == 503 and exc.headers and exc.headers.get("x-ratelimit-who") == "global":
                 raise RuntimeError(f"GLOBAL_503:{wait_sec}")
-            if exc.code in (429, 503, 502, 504):
+            if exc.code in (429, 502, 503, 504) or 500 <= exc.code < 600:
                 if attempt < 2:
                     time.sleep(max(1.0, wait_sec) + random.uniform(0.2, 0.8))
                     continue
@@ -217,16 +218,22 @@ def main() -> None:
                     entry = None
                     break
                 except RuntimeError as exc:
-                    if not str(exc).startswith("GLOBAL_503:"):
+                    msg = str(exc)
+                    if not msg.startswith("GLOBAL_503:"):
                         raise
+                    try:
+                        parsed_wait = float(msg.split(":", 1)[1])
+                    except (IndexError, ValueError):
+                        parsed_wait = retry_gap
+                    wait_now = min(300.0, max(retry_gap, parsed_wait))
                     tries += 1
                     if tries < 3:
-                        log_msg(tr("pf_503_retry", mbid=mbid, n=tries, gap=retry_gap))
-                        time.sleep(retry_gap)
+                        log_msg(tr("pf_503_retry", mbid=mbid, n=tries, gap=round(wait_now, 1)))
+                        time.sleep(wait_now)
                         continue
                     streak = 1 if added > 0 else int(queue.get("retry_streak", 0)) + 1
                     delay_min = min(60, retry_delay_minutes * (2 ** (streak - 1)))
-                    remaining = deferred_transient + batch[idx:] + rest
+                    remaining = batch[idx:] + rest + deferred_transient
                     set_mb_retry_queue(remaining, time.time() + delay_min * 60, streak)
                     log_msg(tr("pf_503_defer", streak=streak, count=len(remaining), mins=delay_min))
                     hit_backoff = True
@@ -240,8 +247,8 @@ def main() -> None:
             if sleep_sec > 0:
                 time.sleep(sleep_sec)
         else:
-            next_queue = deferred_transient + rest
-            retry_at = (time.time() + retry_delay_minutes * 60) if deferred_transient else 0.0
+            next_queue = rest + deferred_transient
+            retry_at = (time.time() + retry_delay_minutes * 60) if (deferred_transient and not rest) else 0.0
             set_mb_retry_queue(next_queue, retry_at, 0)
 
         if new_entries:

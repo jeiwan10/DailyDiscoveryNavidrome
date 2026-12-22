@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -17,9 +18,10 @@ from discovery_modules.providers.base import (
     DownloadResult,
     TrackQuery,
     is_valid_audio_file,
+    move_file_unique_atomic,
     run_streaming_command,
 )
-from discovery_modules.security import decrypt_secret, encrypt_secret, get_user_state_dir
+from discovery_modules.security import decrypt_secret, get_user_state_dir, write_encrypted_bytes
 
 _YM_AUTH_FLOWS: dict[str, dict] = {}
 _YM_LOCK = threading.Lock()
@@ -38,10 +40,7 @@ def get_user_token(username: str) -> str:
 
 def save_user_token(username: str, token: str) -> None:
     tf = _token_file(username)
-    tf.parent.mkdir(parents=True, exist_ok=True)
-    tf.write_text(encrypt_secret(token.strip(), username=username), encoding="utf-8")
-    with contextlib.suppress(OSError):
-        tf.chmod(0o600)
+    write_encrypted_bytes(tf, token.strip().encode("utf-8"), username=username)
 
 
 def start_device_auth(username: str) -> dict:
@@ -86,7 +85,7 @@ def get_device_auth_status(username: str) -> dict:
 
 
 def _clean_part(val: str, fallback: str = "Unknown") -> str:
-    s = re.sub(r'[\\/:*?"<>|]+', " ", (val or "").strip())
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', " ", (val or "").strip())
     return re.sub(r"\s+", " ", s).strip(" .")[:140] or fallback
 
 
@@ -162,14 +161,7 @@ def _organize_yamdl_stage(stage_dir: Path, outdir: Path, target_mode: str, folde
             dst_dir = outdir / artist / f"{artist} - {album}"
             base_stem = f"{trk_prefix}{title}"
 
-        dst = _reserve_unique_destination(dst_dir, base_stem, src.suffix)
-        try:
-            shutil.move(str(src), str(dst))
-        except Exception:
-            with contextlib.suppress(OSError):
-                if dst.exists() and dst.stat().st_size == 0:
-                    dst.unlink()
-            raise
+        dst = move_file_unique_atomic(src, dst_dir, base_stem, src.suffix)
         if is_valid_audio_file(dst):
             moved.append(dst.resolve())
     return moved
@@ -229,8 +221,7 @@ class YamdlProvider(BaseProvider):
             log_msg(f"[DRY-RUN] yamdl: {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
             return DownloadResult(ok=False, provider=self.name)
 
-        stage = outdir / f".yamdl_stage_{int(time.time())}_{os.getpid()}"
-        stage.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".yamdl_stage_", dir=str(outdir)))
         try:
             cmd = [bin_path, "download", "--token", token, "--link", url, "--format", fmt, "--output", str(stage)]
             proxy = env_str("YAMDL_PROXY", "")
@@ -243,6 +234,7 @@ class YamdlProvider(BaseProvider):
                     cwd=stage,
                     timeout=env_int("YADAL_TIMEOUT_SEC", 120),
                     username=username,
+                    redact_secrets_list=[token, proxy] if proxy else [token],
                 )
             except OSError as exc:
                 return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
@@ -267,8 +259,7 @@ class YamdlProvider(BaseProvider):
         bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
         fmt = env_str("YAMDL_FORMAT", "flac")
         outdir.mkdir(parents=True, exist_ok=True)
-        stage = outdir / f".yamdl_stage_{int(time.time())}_{os.getpid()}"
-        stage.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".yamdl_stage_", dir=str(outdir)))
         try:
             cmd = [bin_path, "download", "--token", token, "--link", url, "--format", fmt, "--output", str(stage)]
             proxy = env_str("YAMDL_PROXY", "")
@@ -280,6 +271,7 @@ class YamdlProvider(BaseProvider):
                     cwd=stage,
                     timeout=900,
                     username=username,
+                    redact_secrets_list=[token, proxy] if proxy else [token],
                 )
             except OSError as exc:
                 return False, str(exc)
@@ -287,7 +279,7 @@ class YamdlProvider(BaseProvider):
             if timed_out:
                 return False, "timeout (900s)"
             if rc != 0:
-                return False, output.strip() or f"rc={rc}"
+                return False, f"rc={rc}"
 
             moved = _organize_yamdl_stage(stage, outdir, target_mode, folder_name=folder_name)
             if not moved:

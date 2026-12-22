@@ -305,6 +305,8 @@ create_snapshot_backup() {
     --exclude='./logs/*.gz' \
     --exclude='./state/daily_discovery.db*' \
     --exclude='./state/.master.key*' \
+    --exclude='./state/dailydiscoveryjobs' \
+    --exclude='./state/dailydiscoveryjobs/*' \
     -cf - . | tar -C "$snap_dir/app" -xf -
 
   master_key_path="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
@@ -317,8 +319,9 @@ create_snapshot_backup() {
   fi
 
   db_path="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
+  printf "%s\n" "$db_path" > "$snap_dir/db_file.path"
   if [[ -f "$db_path" ]]; then
-    python3 - "$db_path" "$snap_dir/app/state/daily_discovery.db" <<'PY'
+    python3 - "$db_path" "$snap_dir/db.sqlite" <<'PY'
 import sqlite3, sys
 from pathlib import Path
 src_p, dst_p = Path(sys.argv[1]), Path(sys.argv[2])
@@ -338,7 +341,20 @@ PY
   cp -a /etc/systemd/system/discovery-mb-prefetch.service "$snap_dir/systemd/" 2>/dev/null || true
   cp -a /etc/systemd/system/discovery-mb-prefetch.timer "$snap_dir/systemd/" 2>/dev/null || true
   if [[ -n "${SVC_USER:-}" ]] && command -v crontab >/dev/null 2>&1; then
-    crontab -u "$SVC_USER" -l > "$snap_dir/crontab.bak" 2>/dev/null || true
+    local cb_out cb_rc=0
+    set +e
+    cb_out="$(crontab -u "$SVC_USER" -l 2>&1)"
+    cb_rc=$?
+    set -e
+    if [[ "$cb_rc" -eq 0 ]]; then
+      printf "%s\n" "$cb_out" > "$snap_dir/crontab.bak"
+      printf "ok\n" > "$snap_dir/crontab.status"
+    elif printf "%s" "$cb_out" | grep -qi "no crontab"; then
+      : > "$snap_dir/crontab.bak"
+      printf "empty\n" > "$snap_dir/crontab.status"
+    else
+      printf "error\n" > "$snap_dir/crontab.status"
+    fi
   fi
   LAST_SNAPSHOT_DIR="$snap_dir"
   ok "$(t "Created consistent backup snapshot: $snap_dir" "Создан консистентный бэкап: $snap_dir")"
@@ -361,16 +377,24 @@ PY
 }
 
 restore_crontab_entry() {
-  local user="$1" snap_cron_file="$2"
-  [[ -s "$snap_cron_file" ]] || return 0
+  local user="$1" snap_cron_file="$2" snap_status_file="" snap_status="unknown"
+  snap_status_file="$(dirname "$snap_cron_file")/crontab.status"
+  [[ -f "$snap_status_file" ]] && snap_status="$(tr -d '[:space:]' < "$snap_status_file")"
   command -v crontab >/dev/null 2>&1 || return 0
   id "$user" >/dev/null 2>&1 || return 0
 
-  local snap_line
-  snap_line="$(grep -F "${APP_DIR}/daily_discovery.py" "$snap_cron_file" | head -n1 || true)"
-  [[ -n "$snap_line" ]] || return 0
+  if [[ "$snap_status" == "error" ]]; then
+    warn "$(t "Snapshot crontab capture had failed; leaving current crontab untouched" "При создании снимка crontab не прочитался; текущий crontab оставлен без изменений")"
+    return 0
+  fi
 
-  local old_cron rc=0
+  local snap_line=""
+  [[ -f "$snap_cron_file" ]] && snap_line="$(grep -F "${APP_DIR}/daily_discovery.py" "$snap_cron_file" | head -n1 || true)"
+  if [[ "$snap_status" == "unknown" && -z "$snap_line" ]]; then
+    return 0
+  fi
+
+  local old_cron rc=0 had_cron=0
   set +e
   old_cron="$(crontab -u "$user" -l 2>&1)"
   rc=$?
@@ -379,6 +403,7 @@ restore_crontab_entry() {
   local tmp_cron
   tmp_cron="$(mktemp)"
   if [[ "$rc" -eq 0 ]]; then
+    had_cron=1
     printf "%s\n" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
   elif printf "%s" "$old_cron" | grep -qi "no crontab"; then
     : > "$tmp_cron"
@@ -388,10 +413,19 @@ restore_crontab_entry() {
     return 1
   fi
 
-  printf "%s\n" "$snap_line" >> "$tmp_cron"
-  crontab -u "$user" "$tmp_cron"
+  if [[ -n "$snap_line" ]]; then
+    printf "%s\n" "$snap_line" >> "$tmp_cron"
+    crontab -u "$user" "$tmp_cron"
+    ok "$(t "Restored daily_discovery.py cron entry (preserved other jobs)" "Восстановлена строка cron для daily_discovery.py (остальные задания сохранены)")"
+  elif [[ "$had_cron" -eq 1 ]]; then
+    if [[ -s "$tmp_cron" ]]; then
+      crontab -u "$user" "$tmp_cron"
+    else
+      crontab -u "$user" -r 2>/dev/null || true
+    fi
+    ok "$(t "Removed daily_discovery.py cron entry absent in snapshot (preserved other jobs)" "Удалена строка cron daily_discovery.py, отсутствовавшая в снимке (остальные задания сохранены)")"
+  fi
   rm -f "$tmp_cron"
-  ok "$(t "Restored daily_discovery.py cron entry (preserved other jobs)" "Восстановлена строка cron для daily_discovery.py (остальные задания сохранены)")"
 }
 
 restore_from_snapshot() {
@@ -400,8 +434,14 @@ restore_from_snapshot() {
   [[ -d "$snap_dir/app" ]] || { err "Invalid snapshot: $snap_dir"; return 1; }
   log "$(t "Restoring from snapshot: $snap_dir" "Восстановление из бэкапа: $snap_dir")"
 
-  if [[ -f "$snap_dir/app/state/daily_discovery.db" ]]; then
-    python3 - "$snap_dir/app/state/daily_discovery.db" <<'PY'
+  local snap_db=""
+  if [[ -f "$snap_dir/db.sqlite" ]]; then
+    snap_db="$snap_dir/db.sqlite"
+  elif [[ -f "$snap_dir/app/state/daily_discovery.db" ]]; then
+    snap_db="$snap_dir/app/state/daily_discovery.db"
+  fi
+  if [[ -n "$snap_db" ]]; then
+    python3 - "$snap_db" <<'PY'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 res = c.execute("PRAGMA integrity_check;").fetchone()
@@ -413,6 +453,10 @@ PY
       err "$(t "Snapshot SQLite integrity check failed!" "Проверка целостности SQLite в бэкапе не пройдена!")"
       return 1
     fi
+  fi
+
+  if [[ -f "$APP_DIR/.env" ]]; then
+    ( load_env_safe "$APP_DIR/.env"; check_music_overlap_with_app_dir ) || return 1
   fi
 
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
@@ -446,6 +490,19 @@ PY
   detect_previous_service_user
   SVC_USER="${PREV_SVC_USER:-navidrome}"
   SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")}"
+
+  local target_db=""
+  [[ -s "$snap_dir/db_file.path" ]] && target_db="$(head -n1 "$snap_dir/db_file.path" | tr -d '\r\n')"
+  if [[ -z "$target_db" ]]; then
+    load_env_safe "$APP_DIR/.env"
+    target_db="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
+  fi
+  if [[ -n "$snap_db" && -n "$target_db" ]]; then
+    mkdir -p "$(dirname "$target_db")"
+    rm -f "${target_db}-wal" "${target_db}-shm"
+    install -m 0600 -o "$SVC_USER" -g "$SVC_GROUP" "$snap_db" "$target_db"
+    ok "$(t "Restored SQLite database to: $target_db" "База SQLite восстановлена в: $target_db")"
+  fi
 
   restore_crontab_entry "$SVC_USER" "$snap_dir/crontab.bak" || true
 
@@ -1276,7 +1333,7 @@ acquire_gamdl() {
     warn "$(t 'ffmpeg not found; installing ffmpeg...' 'ffmpeg не найден; устанавливаю...')"
     [[ "$PKG_MGR" == "apt" ]] && apt-get install -y ffmpeg || true
   fi
-  "$APP_DIR/venv/bin/pip" install --no-input -U "gamdl[widevine]" && GAMDL_ENABLED_VAL="1" && ok "Installed gamdl[widevine]"
+  "$APP_DIR/venv/bin/pip" install --no-input -U "gamdl[widevine]>=5,<6" && GAMDL_ENABLED_VAL="1" && ok "Installed gamdl[widevine] (>=5,<6)"
 }
 
 choose_yadal_quality() {
@@ -1408,8 +1465,17 @@ print_manual_nginx_instructions() {
 }
 
 configure_nginx_flow() {
-  local port="$1" footer_url
+  local port="$1" footer_url footer_js_url
   footer_url="$(normalize_dir_path "$SITE_URL_INPUT")/run/updatedailydiscovery/"
+  footer_js_url="$(python3 - "$footer_url" <<'PY'
+import json, sys
+u = sys.argv[1].strip()
+if not u.startswith(("https://", "http://")):
+    u = "https://example.com/run/updatedailydiscovery/"
+escaped = json.dumps(u)[1:-1].replace("'", "\\u0027").replace("<", "\\u003c").replace(">", "\\u003e")
+print(escaped)
+PY
+)"
   local ratelimit_snippet
   ratelimit_snippet="$(cat <<'EOF'
 # /etc/nginx/conf.d/discovery-ratelimit.conf
@@ -1423,7 +1489,7 @@ EOF
 # --- Daily Discovery BEGIN ---
 sub_filter_once on;
 sub_filter_types text/html;
-sub_filter '</body>' '<script>(function(){if(document.getElementById("dd-footer-link"))return;var a=document.createElement("a");a.id="dd-footer-link";a.href="${footer_url}";a.target="_blank";a.rel="noopener noreferrer";a.textContent="daily update";a.style.cssText="position:fixed;right:10px;bottom:6px;z-index:9999;font-size:11px;opacity:.65;color:inherit;text-decoration:underline;";document.body.appendChild(a);})();</script></body>';
+sub_filter '</body>' '<script>(function(){if(document.getElementById("dd-footer-link"))return;var a=document.createElement("a");a.id="dd-footer-link";a.href="${footer_js_url}";a.target="_blank";a.rel="noopener noreferrer";a.textContent="daily update";a.style.cssText="position:fixed;right:10px;bottom:6px;z-index:9999;font-size:11px;opacity:.65;color:inherit;text-decoration:underline;";document.body.appendChild(a);})();</script></body>';
 
 location = /run/updatedailydiscovery/api/auth/login {
     sub_filter off;
@@ -1446,6 +1512,7 @@ location = /run/updatedailydiscovery/api/auth/login {
 
 location ^~ /run/updatedailydiscovery/ {
     sub_filter off;
+    client_max_body_size 16m;
     limit_req zone=discovery_auth burst=60 nodelay;
     limit_conn discovery_conn 15;
     limit_req_status 429;
@@ -1832,6 +1899,9 @@ if [[ "$MODE" == "lang" ]]; then
   load_env_safe "$APP_DIR/.env"; UI_LANG="$UI_LANG_ARG"; ensure_system_locale "$UI_LANG"
   export UI_LANG LANG="$SYS_LOCALE" LC_ALL="$SYS_LOCALE"
   if [[ -f "$APP_DIR/.env" ]]; then write_env_file "$APP_DIR/.env" "1"; chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"; fi
+  if [[ -x "$APP_DIR/venv/bin/python" ]]; then
+    run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import init_db, set_setting; init_db(); set_setting('ui_lang', '${UI_LANG}')" || warn "Failed to sync ui_lang in SQLite"
+  fi
   systemctl restart discovery-web.service || { err "Failed to restart discovery-web.service"; exit 1; }
   ok "Language set to ${UI_LANG}"; exit 0
 fi

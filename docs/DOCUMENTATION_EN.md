@@ -54,7 +54,7 @@
 | `discovery_modules/providers/base.py` | `BaseProvider` ABC, `TrackQuery`, `DownloadResult` dataclasses, `AUDIO_EXTS`, `is_valid_audio_file()`, and `run_streaming_command()` (streams full raw downloader output to `[DL_RAW]`). |
 | `discovery_modules/providers/yadal.py` | TIDAL API ISRC+title search, OAuth token refresh, per-user encrypted `yadal_session.enc` decrypted in `/dev/shm` (admin-only system fallback), verified audio output checks, and `pty` interactive PKCE auth for Web UI. |
 | `discovery_modules/providers/yamdl.py` | `yandex-music-api` OAuth Device Flow (`start_device_auth`) + normalized track search, staging downloads via `yamdl --output`, `dl_logs.txt` removal, `ffprobe`-based file/folder organization with atomic `O_CREAT \| O_EXCL` collision-free naming, and verified audio output checks. |
-| `discovery_modules/providers/gamdl.py` | Apple Music `isrc:` + iTunes Search API fallback, `gamdl` template flags per target mode, per-user `gamdl_auth.enc` decrypted in `/dev/shm`, verified audio output checks, and `pty` interactive `gamdl auth` for Web UI. |
+| `discovery_modules/providers/gamdl.py` | Apple Music `isrc:` + iTunes Search API fallback, `--no-config --no-database` isolation, flat staging (`_flat` + atomic `O_CREAT \| O_EXCL` move), per-user `flock` around `gamdl_auth.enc` in `/dev/shm`, **Option B** Python API auth (`from_apple_auth`), **Option A** offline `apple-auth.json` validation/import + single-use pairing tokens, session verification, and legacy PTY fallback. |
 
 </details>
 
@@ -221,8 +221,8 @@ CREATE TABLE jobs_queue (
   - `various_albums` / `zip`: `Artist - Album/01 Title.ext`
   - `music`: `Artist/Artist - Album/01 Title.ext`
   - Custom `folder_name` (Web UI): `<outdir>/<folder_name>/...`
-- **`yamdl` Specifics:** Downloads to a temporary staging directory, removes `dl_logs.txt` (without logging it), reads embedded tags via `ffprobe`, and moves/renames tracks atomically (`O_CREAT | O_EXCL` with `_1`, `_2`, ... collision suffixes). Search uses `yandex-music-api` (`Client(token).search`) with normalized title+artist matching.
-- **`gamdl` Specifics:** Uses `isrc:<ISRC>` when available, or falls back to iTunes Search API (`https://itunes.apple.com/search`). Uses native `--album-folder-template` and `--single-disc-file-template` flags.
+- **`yamdl` Specifics:** Downloads to a temporary staging directory, removes `dl_logs.txt` (without logging it), reads embedded tags via `ffprobe`, and moves/renames tracks atomically (`O_CREAT | O_EXCL` with `_1`, `_2`, ... collision suffixes). Search uses `yandex-music-api` (`Client(token).search`) with normalized title+artist matching. Token is stored atomically (`0600`, encrypted), redacted from `[DL_RAW]`/tracebacks, and child processes are killed via `os.killpg` on timeout. **Runtime limitation:** upstream `yamdl download` only accepts `--token` via CLI argv (visible in `/proc/<pid>/cmdline`). *Optional OS-level recommendation (not applied by patches):* enable `hidepid=2` (or `hidepid=invisible`) on `/proc` on multi-user/multi-service hosts.
+- **`gamdl` Specifics:** Uses `isrc:<ISRC>` when available, or falls back to iTunes Search API (`https://itunes.apple.com/search`). Uses native `--album-folder-template` and `--single-disc-file-template` flags. Always passes `--no-config` (before `rip`) and `--no-database` (after `rip`) to avoid sharing `~/.gamdl/` across users, stages `various`/`single`/custom downloads under `_flat` (since `gamdl` 5.0 rejects empty `""` folder templates), and locks `gamdl_auth.enc` per user with `flock`. **Auth warning:** Apple offers no OAuth flow for ALAC/FairPlay; Direct Sign-In (Option B) passes credentials through server RAM once, while local `apple-auth.json` import (Option A) keeps password/2FA off the server.
 - **`yadal` Specifics:** Uses TIDAL API (`isrc` then `search/tracks` with `allowStreaming`/`streamReady`), refreshes OAuth tokens automatically, and isolates `yadal_session.enc` per user (system fallback allowed only for admins).
 - **Raw Console Logging:** `run_streaming_command()` streams all stdout/stderr lines from downloaders live with `[DL_RAW]`, shown in the Web UI Log Viewer **only to admins**.
 
@@ -344,6 +344,10 @@ CREATE TABLE jobs_queue (
 | `POST/GET /api/providers/yadal/auth/{start,input,status}` | User | Interactive `pty` TIDAL PKCE login flow. |
 | `POST/GET /api/providers/yamdl/auth/{start,status}` | User | Yandex Music OAuth Device Flow (`verification_url` + `user_code`). |
 | `POST/GET /api/providers/gamdl/auth/{start,input,status}` | User | Interactive `pty` Apple Music `gamdl auth` flow. |
+| `POST/GET /api/providers/gamdl/auth/session/{start,submit,cancel,status}` | User | Direct Python API Apple Music sign-in (Option B, separate email/password/2FA, reuses device identity). |
+| `POST /api/providers/gamdl/auth/pair/start` | User | Generates single-use `X-Pairing-Token` (10m TTL) and local `gamdl auth` + `curl` command (Option A). |
+| `POST /api/providers/gamdl/auth/import` | User or `X-Pairing-Token` | Validates uploaded `apple-auth.json` offline (`<= 16 MB`) and encrypts to `gamdl_auth.enc`. |
+| `POST /api/providers/gamdl/auth/verify` | User | Reopens saved `gamdl_auth.enc` without prompts to check storefront/subscription. |
 | `GET /api/logs` | User | Returns tailed logs (filtered by `mine`, `level`, and hiding `[DL_RAW]` from non-admins) + worker/queue/lock state. |
 | `POST /api/rebuild` | User | Enqueues bounded `discovery_run` (`init=0\|1`, `dry_run=0\|1`, `no_download=0\|1`); `HTTP 429` if queue full. |
 | `POST /api/nextcloud/scan` | User | Enqueues bounded `nextcloud_scan` (`scope=all\|music\|various\|various_albums\|discovery`); `HTTP 429` if queue full. |
@@ -393,3 +397,19 @@ sudo journalctl -u discovery-web -u discovery-mb-prefetch -n 100 --no-pager
   4. **Y2K / Aero (`y2k`)**: Translucent glossy acrylic panels, asymmetric radii, and Winamp LCD log styling.
 - **Storage Setup UX & Security:** Checking `Nextcloud occ:` auto-prefills NC paths from configured music directories; submitting displays a live multi-step progress bar across all 5 themes. Frontend suppresses `dd-footer-link`, avoids unsafe `innerHTML` (`DDN-01`), and rejects secrets in URL queries (`HTTP 400`).
 - **License:** Project code is under **PolyForm Noncommercial License 1.0.0**; `yadal` binary is **GPL-3.0** (`LICENSE-yadal-GPL3.txt`).
+
+## 8. Post-Audit Hardening & Behavioral Updates
+- **Auth, SSO & Rate Limits:** `check_auth` validates `exp` and verifies `userName`/`isAdmin` against Navidrome (`/api/user/{uid}` -> `/api/user` -> keepalive fallback with `is_admin=False`). `_sync_navidrome_users_into_db` accepts either `x-nd-token` or `Authorization: Bearer`. `POST /api/auth/login` rate-limits brute-force attempts (`HTTP 429`) and clears stale `nd_token_enc`/`nd_salt_enc` when `_ping_subsonic` fails.
+- **Unified Service Activation/Pause:** `_set_user_service_state()` backs `/api/user/activate`, `/api/user/deactivate`, and `/api/user/profile` (omitting `service_active` in profile save keeps the current state).
+- **Trusted OCC Presets & Strict Verification:** Admin manages global `NEXTCLOUD_OCC_CMD` and named `nc_occ_profiles` (`POST /api/admin/nextcloud/global`). `user_storage` selects `nc_occ_profile`; arbitrary `user_storage.nc_occ_cmd` is ignored. `run_nextcloud_scan_for_user()` returns `False` when enabled without a trusted command or non-empty scan paths. `sync_admin_from_env()` validates paths via `confirm_and_setup_user_storage()` instead of blindly setting `dirs_confirmed=1`.
+- **Safe Logs, Multi-ZIP & Resilient Worker:** `read_log_tail()` reads backwards in 64 KB chunks (up to 2 MB, returning `truncated_scan`) and filters before capping at `n`. Errors returned to job owners omit raw CLI output; `[DL_RAW]` is secret-masked and admin-only. `_worker_loop()` catches loop exceptions and `ensure_worker_started()` checks thread liveness. `GET /api/tidal/jobs` restores multiple active/ready ZIP jobs across reloads; download tickets stay valid during a 120s grace window after streaming starts, and `ZIP_ROOT` containment is enforced before deletion.
+- **Provider Isolation & Notes:** `yadal.download_url` and `gamdl.download_url` download into isolated staging dirs and move only their own files (no `mtime - 2s` heuristic). `yamdl` moves files atomically via `os.link` (no visible 0-byte placeholder). `gamdl` maps `target_mode="music"` to album layout (same as `yamdl`). `yamdl.start_device_auth` waits up to 5s before returning; clients poll `/status` if the code arrives later. `start_pty_auth()` in `yadal`/`gamdl` closes fds and cleans temp dirs on `OSError`.
+- **Rotation, Normalization, Weekly, Prefetch & Backup:**
+  - `normalize_artist()` / `normalize_title()` preserve meaningful words like `Live`, `Mix`, `Version` (removing only explicit version/feat suffixes).
+  - Weekly matching (`_artists_match_strict`) requires exact artist or split-collaborator token match (no short substring matches like `AB` in `ABBA`).
+  - Repeated full `search3` page at `offset > 0` sets `incomplete_scan=True`.
+  - `daily_discovery.py --user` exit codes: `0=ok`, `2=error`, `3=lock_busy`, `4=partial_error`, `5=skipped_busy`, `6=no_tracks/empty_library`, mapped faithfully by `worker.py`.
+  - `mb_prefetch.py` appends `deferred_transient` behind `rest` (setting retry delay only when `not rest`) and honors `Retry-After` on `GLOBAL_503`.
+  - `POST /api/settings/lang` validates raw codes before normalizing (`fr` -> `HTTP 400`), uses `{code}` in `lang_updated`, and `install.sh --lang` syncs `app_settings["ui_lang"]` in SQLite.
+  - `install.sh` backs up & restores the actual `$DB_FILE` (`db.sqlite` + `db_file.path`, clearing `-wal`/`-shm`) and tracks `crontab.status` (`ok`/`empty`/`error`) to remove `daily_discovery.py` on rollback if it was absent at snapshot time.
+  - `Metro Light` horizontal overflow on 390px viewports is fixed (`min-width: 0`, `overflow-x: clip`, responsive live tiles).

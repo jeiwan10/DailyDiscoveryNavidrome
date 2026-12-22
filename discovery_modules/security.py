@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 import base64
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Iterator
 
@@ -25,6 +27,9 @@ def get_master_key_file() -> Path:
 MASTER_KEY_FILE = get_master_key_file()
 
 
+_MASTER_KEY_LOCK = threading.Lock()
+
+
 def _ensure_master_key() -> bytes:
     key_file = get_master_key_file()
     key_file.parent.mkdir(parents=True, exist_ok=True)
@@ -32,18 +37,37 @@ def _ensure_master_key() -> bytes:
         raw = key_file.read_bytes().strip()
         if raw:
             return raw
-    key = Fernet.generate_key()
-    tmp_path = key_file.with_name(f".master.key.tmp.{os.getpid()}")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, key)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, key_file)
-    with contextlib.suppress(OSError):
-        os.chmod(key_file, 0o600)
-    return key
+    lock_path = key_file.with_name(f"{key_file.name}.lock")
+    with _MASTER_KEY_LOCK:
+        lf = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            if key_file.exists():
+                raw = key_file.read_bytes().strip()
+                if raw:
+                    return raw
+            key = Fernet.generate_key()
+            fd, tmp_name = tempfile.mkstemp(prefix=".master.key.", dir=str(key_file.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(key)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, key_file)
+                with contextlib.suppress(OSError):
+                    os.chmod(key_file, 0o600)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                raise
+            return key
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                lf.close()
 
 
 def _get_fernet(username: str = "") -> Fernet:
@@ -76,12 +100,18 @@ def decrypt_secret(ciphertext: str, username: str = "") -> str:
         try:
             return _get_fernet(username).decrypt(raw).decode("utf-8")
         except (InvalidToken, ValueError):
+            with contextlib.suppress(Exception):
+                from discovery_modules.logger import log_msg
+                log_msg("Failed to decrypt user secret (InvalidToken or corrupted ciphertext)", level="WARN", user=username)
             return ""
     if ciphertext.startswith("enc:"):
         raw = ciphertext[4:].encode("ascii")
         try:
             return _get_fernet("").decrypt(raw).decode("utf-8")
         except (InvalidToken, ValueError):
+            with contextlib.suppress(Exception):
+                from discovery_modules.logger import log_msg
+                log_msg("Failed to decrypt secret (InvalidToken or corrupted ciphertext)", level="WARN", user=username)
             return ""
     return ciphertext
 
@@ -101,16 +131,21 @@ def read_encrypted_bytes(path: Path, username: str = "") -> bytes:
 def write_encrypted_bytes(path: Path, data: bytes, username: str = "") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     enc = encrypt_secret(data.decode("utf-8", errors="replace"), username=username)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=".dd_enc_", dir=str(path.parent))
+    tmp = Path(tmp_name)
     try:
-        os.write(fd, enc.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(enc.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def read_encrypted_json(path: Path, username: str = "") -> dict:
@@ -129,6 +164,21 @@ def write_encrypted_json(path: Path, payload: dict, username: str = "") -> None:
     write_encrypted_bytes(path, raw, username=username)
 
 
+def create_ephemeral_dir(prefix: str = "dd_sess_") -> Path:
+    """Creates a 0700 directory in RAM (/dev/shm); warns on disk fallback or fails if DD_REQUIRE_SHM=1."""
+    shm_root = Path("/dev/shm")
+    if shm_root.is_dir() and os.access(shm_root, os.W_OK):
+        tmp_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=str(shm_root)))
+    else:
+        if os.getenv("DD_REQUIRE_SHM", "0").strip().lower() in ("1", "true", "yes", "on"):
+            raise RuntimeError("/dev/shm is unavailable and DD_REQUIRE_SHM=1 prevents disk fallback")
+        from discovery_modules.logger import log_msg
+        log_msg("/dev/shm is not writable; falling back to disk temp directory for ephemeral session", level="WARN")
+        tmp_dir = Path(tempfile.mkdtemp(prefix=prefix))
+    os.chmod(tmp_dir, 0o700)
+    return tmp_dir
+
+
 @contextlib.contextmanager
 def ephemeral_decrypted_file(
     enc_path: Path,
@@ -138,10 +188,7 @@ def ephemeral_decrypted_file(
     write_back: bool = True,
 ) -> Iterator[Path]:
     """Decrypts enc_path into RAM (/dev/shm) for CLI execution and re-encrypts if modified."""
-    shm_root = Path("/dev/shm")
-    base_dir = str(shm_root) if (shm_root.is_dir() and os.access(shm_root, os.W_OK)) else None
-    tmp_dir = Path(tempfile.mkdtemp(prefix="dd_sess_", dir=base_dir))
-    os.chmod(tmp_dir, 0o700)
+    tmp_dir = create_ephemeral_dir("dd_sess_")
     tmp_file = tmp_dir / filename
     orig_bytes = read_encrypted_bytes(enc_path, username=username)
     if orig_bytes:

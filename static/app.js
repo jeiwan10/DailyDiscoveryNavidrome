@@ -75,7 +75,9 @@ const I18N = {
     sec_admin_nc_global: "Global Server Nextcloud OCC",
     lbl_global_nc_en: "Server Nextcloud OCC enabled:",
     lbl_global_nc_cmd: "Default occ command:",
+    lbl_global_nc_profiles: "Named OCC presets (name=command):",
     btn_save_global_nc: "Save Global OCC",
+    opt_occ_global: "Global default",
     sec_admin_users: "Users, SSO, Quotas & Storage",
     sec_admin_jobs: "Worker Queue",
     status_ready: "Ready.",
@@ -86,6 +88,7 @@ const I18N = {
     lbl_mine_only: "My logs",
     lbl_autorefresh: "Auto",
     log_select_hint: "Selection and copying enabled",
+    log_truncated_hint: "scan cap reached",
     log_copied: "Log copied.",
     log_copy_err: "Copy failed.",
     log_interval: "Refresh: 2 sec",
@@ -93,12 +96,12 @@ const I18N = {
     tb_main: "📁 Daily Discovery",
     tb_logs: "📄 Log Viewer",
     zip_download: "Download ",
-    zip_error: "Download/packaging failed — check logs.",
-    zip_building: "Queued job ",
-    zip_expired: "ZIP expired or already downloaded.",
-    zip_interrupted: "Job was interrupted by service restart.",
-    zip_cancelled: "Job was cancelled.",
-    dl_done: "Download finished successfully.",
+    zip_error: "Download/packaging failed",
+    zip_building: "Processing...",
+    zip_expired: "ZIP expired or removed.",
+    zip_interrupted: "Interrupted by service restart.",
+    zip_cancelled: "Job cancelled.",
+    dl_done: "Download finished.",
     dl_scan_failed: "Files downloaded, but Nextcloud scan failed.",
     btn_retry_scan: "Retry Nextcloud Scan",
     job_started: "Queued job ",
@@ -118,7 +121,25 @@ const I18N = {
     act_active: "✔ Recommendations active",
     act_stopped: "⏸ Recommendations stopped (files kept)",
     act_ready: "Ready! Click below to activate Daily Discovery.",
-    act_need_setup: "To activate: 1) Save ListenBrainz user & token above, 2) Log in to at least one downloader."
+    act_need_setup: "To activate: 1) Save ListenBrainz user & token above, 2) Log in to at least one downloader.",
+    gamdl_security_warn: "Transparency warning: Apple does not offer OAuth/PKCE for lossless Apple Music (ALAC/FairPlay). In Direct Sign-In, your Apple Account password/2FA pass through this server's RAM once to obtain apple-auth.json, which is then encrypted per user (HKDF-SHA256). Use the alternative local import below if you do not want credentials sent to this server.",
+    gamdl_lbl_email: "Apple Account email:",
+    gamdl_lbl_pass: "Password:",
+    gamdl_lbl_reset_dev: "Reset device identity:",
+    gamdl_lbl_2fa: "2FA verification code:",
+    btn_gamdl_cancel: "Cancel",
+    btn_gamdl_verify: "Verify session",
+    btn_gamdl_send_2fa: "Verify",
+    gamdl_alt_import_title: "Alternative: Import apple-auth.json (authenticate locally on your PC)",
+    gamdl_alt_import_desc: "Run gamdl auth on your own computer so your Apple password and 2FA never reach this server, then upload or pair apple-auth.json. Delete the local copy after importing.",
+    btn_gamdl_upload: "Upload file",
+    btn_gamdl_pair: "Generate one-time upload command",
+    btn_gamdl_copy_cmd: "Copy command",
+    gamdl_legacy_pty_title: "Legacy terminal / PTY auth (deprecated)",
+    btn_start_gamdl_pty: "Start legacy PTY auth",
+    gamdl_cmd_copied: "Command copied (valid for 10 min, single use).",
+    gamdl_pick_file: "Select an apple-auth.json file first.",
+    gamdl_verifying: "Verifying saved session with Apple..."
   },
   ru: {
     title: "Daily Discovery – Веб-портал",
@@ -193,7 +214,9 @@ const I18N = {
     sec_admin_nc_global: "Глобальный Nextcloud OCC сервера",
     lbl_global_nc_en: "Включить Nextcloud OCC на сервере:",
     lbl_global_nc_cmd: "Команда occ по умолчанию:",
+    lbl_global_nc_profiles: "Именованные пресеты OCC (имя=команда):",
     btn_save_global_nc: "Сохранить глобальный OCC",
+    opt_occ_global: "По умолчанию (глобальная)",
     sec_admin_users: "Пользователи, SSO, квоты и папки",
     sec_admin_jobs: "Очередь задач",
     status_ready: "Готово.",
@@ -204,6 +227,7 @@ const I18N = {
     lbl_mine_only: "Мои логи",
     lbl_autorefresh: "Авто",
     log_select_hint: "Выделение и копирование включены",
+    log_truncated_hint: "достигнут лимит глубины скана",
     log_copied: "Лог скопирован.",
     log_copy_err: "Ошибка копирования.",
     log_interval: "Обновление: 2 сек",
@@ -211,12 +235,12 @@ const I18N = {
     tb_main: "📁 Daily Discovery",
     tb_logs: "📄 Журнал логов",
     zip_download: "Скачать ",
-    zip_error: "Ошибка загрузки/упаковки — смотрите логи.",
-    zip_building: "В очереди (job ",
-    zip_expired: "ZIP истёк или уже скачан.",
-    zip_interrupted: "Задача прервана перезапуском сервиса.",
+    zip_error: "Ошибка загрузки/упаковки",
+    zip_building: "В процессе...",
+    zip_expired: "ZIP истёк или удалён.",
+    zip_interrupted: "Прервано перезапуском сервиса.",
     zip_cancelled: "Задача отменена.",
-    dl_done: "Загрузка успешно завершена.",
+    dl_done: "Загрузка завершена.",
     dl_scan_failed: "Файлы скачаны, но сканирование Nextcloud завершилось с ошибкой.",
     btn_retry_scan: "Повторить скан Nextcloud",
     job_started: "Задача в очереди (job ",
@@ -236,7 +260,25 @@ const I18N = {
     act_active: "✔ Рекомендации активны",
     act_stopped: "⏸ Рекомендации остановлены (файлы сохранены)",
     act_ready: "Готово! Нажмите кнопку ниже для активации сервиса.",
-    act_need_setup: "Для активации: 1) Сохраните логин и токен ListenBrainz выше, 2) Авторизуйтесь хотя бы в одном загрузчике."
+    act_need_setup: "Для активации: 1) Сохраните логин и токен ListenBrainz выше, 2) Авторизуйтесь хотя бы в одном загрузчике.",
+    gamdl_security_warn: "Предупреждение: у Apple нет OAuth/PKCE для lossless Apple Music (ALAC/FairPlay). При прямом входе пароль Apple ID и код 2FA однократно проходят через RAM этого сервера для получения apple-auth.json (затем файл шифруется ключом HKDF-SHA256). Если не хотите вводить пароль здесь, используйте альтернативный локальный импорт ниже.",
+    gamdl_lbl_email: "Email Apple Account:",
+    gamdl_lbl_pass: "Пароль:",
+    gamdl_lbl_reset_dev: "Сбросить ID устройства:",
+    gamdl_lbl_2fa: "Код подтверждения 2FA:",
+    btn_gamdl_cancel: "Отмена",
+    btn_gamdl_verify: "Проверить сессию",
+    btn_gamdl_send_2fa: "Подтвердить",
+    gamdl_alt_import_title: "Альтернатива: импорт apple-auth.json (вход локально на вашем ПК)",
+    gamdl_alt_import_desc: "Выполните gamdl auth на своём компьютере (пароль Apple ID и 2FA не попадут на сервер), затем загрузите или привяжите apple-auth.json. После импорта удалите локальную копию.",
+    btn_gamdl_upload: "Загрузить файл",
+    btn_gamdl_pair: "Создать одноразовую команду",
+    btn_gamdl_copy_cmd: "Копировать команду",
+    gamdl_legacy_pty_title: "Устаревшая терминальная / PTY-авторизация (deprecated)",
+    btn_start_gamdl_pty: "Запустить legacy PTY",
+    gamdl_cmd_copied: "Команда скопирована (действует 10 мин, одноразовая).",
+    gamdl_pick_file: "Сначала выберите файл apple-auth.json.",
+    gamdl_verifying: "Проверка сохранённой сессии в Apple..."
   }
 };
 
@@ -249,7 +291,8 @@ let lastRunning = false;
 let lastTask = "idle";
 let lastStartedAt = null;
 let lastQueueLen = 0;
-let activeDownloadJob = null;
+let lastTruncatedScan = false;
+const activeDownloadJobs = new Map();
 let zTop = 105;
 let lastLogText = null;
 let isAuthed = false;
@@ -397,6 +440,16 @@ function updateLiveStatus() {
   el.textContent = parts.length ? parts.join(" • ") : t("status_ready");
 }
 
+function updateLogStatusBar() {
+  const el = document.getElementById("log-status");
+  if (!el) return;
+  let msg = t("log_select_hint") + " • " + browserTz;
+  if (lastTruncatedScan) {
+    msg += " • ⚠ " + t("log_truncated_hint");
+  }
+  el.textContent = msg;
+}
+
 function applyTranslations() {
   document.documentElement.lang = currentLang;
   document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -409,7 +462,8 @@ function applyTranslations() {
     el.title = t(el.getAttribute("data-i18n-title"));
   });
   updateLiveStatus();
-  document.getElementById("log-status").textContent = t("log_select_hint") + " • " + browserTz;
+  updateLogStatusBar();
+  renderDownloadJobsBox();
 }
 
 async function setLanguage(lang, persist = true) {
@@ -462,6 +516,20 @@ function toggleWindow(id) {
   }
 }
 
+async function restoreActiveDownloadJobs() {
+  try {
+    const res = await apiFetch("./api/tidal/jobs");
+    if (!res.ok) return;
+    const data = await res.json();
+    (data.jobs || []).forEach((j) => {
+      const prev = activeDownloadJobs.get(j.job_id);
+      if (prev && prev.dismissed) return;
+      activeDownloadJobs.set(j.job_id, Object.assign({}, j, { dismissed: false }));
+    });
+    renderDownloadJobsBox();
+  } catch (e) {}
+}
+
 async function checkAuthAndBoot() {
   try {
     const res = await apiFetch("./api/auth/me");
@@ -478,6 +546,7 @@ async function checkAuthAndBoot() {
     document.getElementById("user-badge").textContent = me.username + (isAdmin ? " (Admin)" : "") + " • SQLite";
     document.getElementById("btn-tab-admin").style.display = isAdmin ? "" : "none";
     await loadConfig();
+    await restoreActiveDownloadJobs();
     await refreshLogs(true);
   } catch (e) {}
 }
@@ -487,6 +556,23 @@ function makeBadge(text, isOk) {
   sp.className = isOk ? "badge-ok" : "badge-err";
   sp.textContent = text;
   return sp;
+}
+
+function populateOccProfileSelect(selectId, profileNames, currentVal) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return;
+  sel.replaceChildren();
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = t("opt_occ_global");
+  sel.appendChild(defOpt);
+  (profileNames || []).forEach((name) => {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  });
+  sel.value = (profileNames || []).includes(currentVal) ? currentVal : "";
 }
 
 function deriveNextcloudPath(localDir, savedVal) {
@@ -499,29 +585,24 @@ function deriveNextcloudPath(localDir, savedVal) {
   if (m) {
     return "/" + m[1];
   }
-  return raw;
+  return "";
 }
 
 function prefillNextcloudFieldsIfChecked() {
   const ncChecked = document.getElementById("st-nc").checked;
   if (!ncChecked) return;
-  const pairs = [
+  [
     ["st-nc-m", "st-music", "nc_path_music"],
     ["st-nc-d", "st-disc", "nc_path_discovery"],
     ["st-nc-v", "st-var", "nc_path_various"],
     ["st-nc-va", "st-varalb", "nc_path_various_albums"],
-  ];
-  pairs.forEach(([ncId, dirId, savedKey]) => {
+  ].forEach(([ncId, dirId, savedKey]) => {
     const ncEl = document.getElementById(ncId);
     const dirEl = document.getElementById(dirId);
     if (ncEl && !ncEl.value.trim()) {
       ncEl.value = deriveNextcloudPath(dirEl ? dirEl.value : "", savedStorageState[savedKey] || "");
     }
   });
-  const cmdEl = document.getElementById("st-nc-cmd");
-  if (cmdEl && !cmdEl.value.trim() && savedStorageState.nc_occ_cmd) {
-    cmdEl.value = savedStorageState.nc_occ_cmd;
-  }
 }
 
 document.getElementById("st-nc").addEventListener("change", prefillNextcloudFieldsIfChecked);
@@ -608,6 +689,7 @@ async function loadConfig() {
         ncLink.style.display = "none";
       }
     }
+
     document.getElementById("reauth-banner").style.display = cfg.subsonic_ok === false ? "block" : "none";
     if (cfg.nd_user) {
       document.getElementById("reauth-user").value = cfg.nd_user;
@@ -652,7 +734,7 @@ async function loadConfig() {
       document.getElementById("st-var").value = st.various_dir || "";
       document.getElementById("st-varalb").value = st.various_albums_dir || "";
       document.getElementById("st-nc").checked = Boolean(st.nextcloud_enabled);
-      document.getElementById("st-nc-cmd").value = st.nc_occ_cmd || "";
+      populateOccProfileSelect("st-nc-profile", cfg.occ_profile_names || [], st.nc_occ_profile || "");
       document.getElementById("st-nc-m").value = st.nc_path_music || "";
       document.getElementById("st-nc-d").value = st.nc_path_discovery || "";
       document.getElementById("st-nc-v").value = st.nc_path_various || "";
@@ -776,53 +858,116 @@ async function triggerScan(scope) {
   refreshLogs(true);
 }
 
-async function pollDownloadJob() {
-  if (!activeDownloadJob || !isAuthed) return;
-  const job = activeDownloadJob;
-  const res = await apiFetch("./api/tidal/status/" + encodeURIComponent(job.id));
+function renderDownloadJobsBox() {
   const box = document.getElementById("zipBox");
-  if (res.status === 404) {
-    box.textContent = t("zip_expired");
-    activeDownloadJob = null;
-    return;
+  if (!box) return;
+  box.replaceChildren();
+  activeDownloadJobs.forEach((job, jobId) => {
+    if (job.dismissed) return;
+    const row = document.createElement("div");
+    row.className = "dl-job-item";
+    row.style.cssText = "display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:6px;";
+
+    const st = job.status || "queued";
+    const label = document.createElement("span");
+    label.textContent = `[${jobId}${job.provider ? " • " + job.provider : ""}] `;
+    row.appendChild(label);
+
+    if (st === "ready" || st === "downloading") {
+      const qs = job.download_ticket ? ("?ticket=" + encodeURIComponent(job.download_ticket)) : "";
+      const link = document.createElement("a");
+      link.className = "btn-retro btn-primary";
+      link.href = `./api/tidal/zip/${encodeURIComponent(jobId)}${qs}`;
+      link.textContent = t("zip_download") + (job.zip_filename || "download.zip");
+      row.appendChild(link);
+    } else if (st === "queued" || st === "running") {
+      const span = document.createElement("span");
+      span.textContent = t("zip_building");
+      row.appendChild(span);
+    } else if (st === "done") {
+      const span = document.createElement("span");
+      span.textContent = t("dl_done");
+      row.appendChild(span);
+    } else if (st === "done_scan_failed") {
+      const warn = document.createElement("span");
+      warn.textContent = t("dl_scan_failed");
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn-retro btn-tonal";
+      retryBtn.textContent = t("btn_retry_scan");
+      retryBtn.addEventListener("click", () => triggerScan(job.scope || "all"));
+      row.appendChild(warn);
+      row.appendChild(retryBtn);
+    } else if (st === "error") {
+      const span = document.createElement("span");
+      span.textContent = t("zip_error") + (job.error ? ` (${job.error})` : "");
+      row.appendChild(span);
+    } else if (st === "interrupted") {
+      const span = document.createElement("span");
+      span.textContent = t("zip_interrupted");
+      row.appendChild(span);
+    } else if (st === "cancelled") {
+      const span = document.createElement("span");
+      span.textContent = t("zip_cancelled");
+      row.appendChild(span);
+    } else {
+      const span = document.createElement("span");
+      span.textContent = t("zip_expired");
+      row.appendChild(span);
+    }
+
+    if (st !== "queued" && st !== "running") {
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "btn-retro btn-tonal";
+      closeBtn.textContent = "✕";
+      closeBtn.style.padding = "2px 8px";
+      closeBtn.addEventListener("click", () => {
+        job.dismissed = true;
+        renderDownloadJobsBox();
+      });
+      row.appendChild(closeBtn);
+    }
+
+    box.appendChild(row);
+  });
+}
+
+async function pollDownloadJobs() {
+  if (!isAuthed || activeDownloadJobs.size === 0) return;
+  let changed = false;
+  for (const [jobId, job] of activeDownloadJobs.entries()) {
+    if (job.dismissed) continue;
+    if (!["queued", "running", "ready", "downloading"].includes(job.status)) continue;
+    try {
+      const res = await apiFetch("./api/tidal/status/" + encodeURIComponent(jobId));
+      if (res.status === 404) {
+        if (job.status !== "expired") {
+          job.status = "expired";
+          changed = true;
+        }
+        continue;
+      }
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (
+        data.status !== job.status ||
+        data.zip_filename !== job.zip_filename ||
+        data.download_ticket !== job.download_ticket ||
+        data.error !== job.error
+      ) {
+        job.status = data.status;
+        job.zip_filename = data.zip_filename;
+        job.download_ticket = data.download_ticket;
+        job.error = data.error || "";
+        job.scan_failed = Boolean(data.scan_failed);
+        job.scope = data.scope || "";
+        changed = true;
+      }
+    } catch (e) {}
   }
-  if (!res.ok) return;
-  const data = await res.json();
-  if (data.status === "ready") {
-    const qs = data.download_ticket ? ("?ticket=" + encodeURIComponent(data.download_ticket)) : "";
-    const link = document.createElement("a");
-    link.className = "btn-retro btn-primary";
-    link.href = `./api/tidal/zip/${encodeURIComponent(job.id)}${qs}`;
-    link.textContent = t("zip_download") + (data.zip_filename || "download.zip");
-    box.replaceChildren(link);
-    activeDownloadJob = null;
-  } else if (data.status === "done") {
-    box.textContent = t("dl_done");
-    activeDownloadJob = null;
-  } else if (data.status === "done_scan_failed") {
-    box.replaceChildren();
-    const warn = document.createElement("span");
-    warn.textContent = t("dl_scan_failed") + " ";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn-retro btn-tonal";
-    btn.textContent = t("btn_retry_scan");
-    btn.addEventListener("click", () => triggerScan(data.scope || "all"));
-    box.appendChild(warn);
-    box.appendChild(btn);
-    activeDownloadJob = null;
-  } else if (data.status === "error") {
-    box.textContent = t("zip_error") + (data.error ? ` (${data.error})` : "");
-    activeDownloadJob = null;
-  } else if (data.status === "interrupted") {
-    box.textContent = t("zip_interrupted");
-    activeDownloadJob = null;
-  } else if (data.status === "cancelled") {
-    box.textContent = t("zip_cancelled");
-    activeDownloadJob = null;
-  } else if (data.status === "expired" || data.status === "downloaded") {
-    box.textContent = t("zip_expired");
-    activeDownloadJob = null;
+  if (changed) {
+    renderDownloadJobsBox();
   }
 }
 
@@ -830,7 +975,7 @@ async function refreshLogs(force = false) {
   if (!isAuthed) return;
   const autoRefreshEl = document.getElementById("autoRefresh");
   if (!force && autoRefreshEl && !autoRefreshEl.checked) {
-    await pollDownloadJob();
+    await pollDownloadJobs();
     return;
   }
   try {
@@ -851,7 +996,9 @@ async function refreshLogs(force = false) {
     lastTask = data.task || "idle";
     lastStartedAt = data.started_at || null;
     lastQueueLen = Number(data.queue_len || 0);
+    lastTruncatedScan = Boolean(data.truncated_scan);
     updateLiveStatus();
+    updateLogStatusBar();
     if (!isSel) {
       const nextText = data.logs ? convertLogUtcToLocal(data.logs) : t("log_empty");
       if (nextText !== lastLogText) {
@@ -862,7 +1009,7 @@ async function refreshLogs(force = false) {
         pre.scrollTop = atBottom ? pre.scrollHeight : prevTop;
       }
     }
-    await pollDownloadJob();
+    await pollDownloadJobs();
   } catch (e) {}
 }
 
@@ -989,6 +1136,145 @@ async function sendGamdlInput() {
   document.getElementById("gamdl-pty-out").textContent = (await res.json()).output || "";
 }
 
+let gamdlApiPoll = null;
+
+function renderGamdlApiStatus(st) {
+  const statusEl = document.getElementById("gamdl-api-status");
+  const twoFaBox = document.getElementById("gamdl-2fa-box");
+  const cancelBtn = document.getElementById("gamdl-api-cancel");
+  const submitBtn = document.getElementById("gamdl-api-submit");
+  if (!statusEl || !twoFaBox) return;
+
+  const isActive = Boolean(st.active && !st.done);
+  if (cancelBtn) cancelBtn.style.display = isActive ? "" : "none";
+  if (submitBtn) submitBtn.disabled = isActive;
+  twoFaBox.style.display = (isActive && st.step === "two_factor") ? "block" : "none";
+  if (isActive && st.step === "two_factor") {
+    const codeInp = document.getElementById("gamdl-2fa-code");
+    if (codeInp) codeInp.focus();
+  }
+
+  statusEl.replaceChildren();
+  if (st.done && st.ok) {
+    statusEl.appendChild(makeBadge(st.message || "✔ Signed in", true));
+  } else if (st.error) {
+    statusEl.appendChild(makeBadge("✖ " + st.error, false));
+  } else if (st.message) {
+    statusEl.textContent = st.message;
+  }
+}
+
+async function pollGamdlApiAuth() {
+  clearInterval(gamdlApiPoll);
+  gamdlApiPoll = setInterval(async () => {
+    try {
+      const r = await apiFetch("./api/providers/gamdl/auth/session/status");
+      if (!r.ok) return;
+      const st = await r.json();
+      renderGamdlApiStatus(st);
+      if (st.done) {
+        clearInterval(gamdlApiPoll);
+        loadConfig();
+      }
+    } catch (_) {}
+  }, 1500);
+}
+
+async function submitGamdl2fa() {
+  const codeEl = document.getElementById("gamdl-2fa-code");
+  const fd = new FormData();
+  fd.append("code", codeEl.value);
+  codeEl.value = "";
+  const res = await apiFetch("./api/providers/gamdl/auth/session/submit", { method: "POST", body: fd });
+  renderGamdlApiStatus(await res.json().catch(() => ({})));
+}
+
+async function cancelGamdlApiAuth() {
+  const res = await apiFetch("./api/providers/gamdl/auth/session/cancel", { method: "POST" });
+  renderGamdlApiStatus(await res.json().catch(() => ({})));
+  clearInterval(gamdlApiPoll);
+}
+
+async function verifyGamdlSession() {
+  const statusEl = document.getElementById("gamdl-api-status");
+  if (statusEl) statusEl.textContent = t("gamdl_verifying");
+  const res = await apiFetch("./api/providers/gamdl/auth/verify", { method: "POST" });
+  const d = await res.json().catch(() => ({}));
+  if (statusEl) {
+    statusEl.replaceChildren();
+    if (res.ok && d.ok) {
+      const subTxt = d.active_subscription ? "active" : "not confirmed";
+      statusEl.appendChild(makeBadge(`✔ Session OK (storefront=${d.storefront || "?"}, subscription=${subTxt})`, true));
+    } else {
+      statusEl.appendChild(makeBadge("✖ " + (d.error || d.detail || "Verification failed"), false));
+    }
+  }
+}
+
+async function uploadGamdlAuthFile() {
+  const inp = document.getElementById("gamdl-import-file");
+  const statusEl = document.getElementById("gamdl-import-status");
+  if (!inp || !inp.files || !inp.files[0]) {
+    if (statusEl) statusEl.textContent = t("gamdl_pick_file");
+    return;
+  }
+  const fd = new FormData();
+  fd.append("file", inp.files[0]);
+  const res = await apiFetch("./api/providers/gamdl/auth/import", { method: "POST", body: fd });
+  const d = await res.json().catch(() => ({}));
+  inp.value = "";
+  if (statusEl) {
+    statusEl.replaceChildren();
+    if (res.ok && d.ok) {
+      statusEl.appendChild(makeBadge("✔ " + (d.message || "Imported"), true));
+      loadConfig();
+    } else {
+      statusEl.appendChild(makeBadge("✖ " + (d.error || d.detail || "Import failed"), false));
+    }
+  }
+}
+
+async function startGamdlPairing() {
+  const cmdEl = document.getElementById("gamdl-pair-cmd");
+  const copyBtn = document.getElementById("gamdl-pair-copy");
+  const statusEl = document.getElementById("gamdl-import-status");
+  const res = await apiFetch("./api/providers/gamdl/auth/pair/start", { method: "POST" });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    if (statusEl) {
+      statusEl.replaceChildren(makeBadge("✖ " + (d.detail || "Error"), false));
+    }
+    return;
+  }
+  if (cmdEl) {
+    cmdEl.style.display = "block";
+    cmdEl.textContent = d.command || "";
+  }
+  if (copyBtn) copyBtn.style.display = "";
+  if (statusEl) statusEl.textContent = "One-time token valid for 10 minutes. Run on your PC, then click Verify session.";
+}
+
+async function copyGamdlPairCmd() {
+  const cmdEl = document.getElementById("gamdl-pair-cmd");
+  const statusEl = document.getElementById("gamdl-import-status");
+  const text = cmdEl ? (cmdEl.textContent || "") : "";
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    if (statusEl) statusEl.textContent = t("gamdl_cmd_copied");
+  } catch (_) {}
+}
+
 function buildAdminTable(headers) {
   const tbl = document.createElement("table");
   tbl.className = "admin-tbl";
@@ -1006,10 +1292,20 @@ async function loadAdminOverview() {
   const res = await apiFetch("./api/admin/overview");
   if (!res.ok) return;
   const d = await res.json();
+  let occProfileNames = [];
   if (d.global_nextcloud) {
     document.getElementById("glob-nc-en").checked = Boolean(d.global_nextcloud.enabled);
     document.getElementById("glob-nc-cmd").value = d.global_nextcloud.occ_cmd || "";
+    const profMap = d.global_nextcloud.profiles || {};
+    occProfileNames = Object.keys(profMap).sort();
+    const lines = occProfileNames.map((k) => `${k}=${profMap[k]}`);
+    const profArea = document.getElementById("glob-nc-profiles");
+    if (profArea) {
+      profArea.value = lines.join("\n");
+    }
   }
+  populateOccProfileSelect("adm-nc-profile", occProfileNames, document.getElementById("adm-nc-profile")?.value || "");
+
   document.getElementById("admin-disk-info").textContent =
     `Disk: ${d.disk.free_gb || "?"} GB free / ${d.disk.total_gb || "?"} GB total | MB Cache: ${d.mb_cache_count}`;
 
@@ -1033,7 +1329,7 @@ async function loadAdminOverview() {
       td.textContent = val;
       tr.appendChild(td);
     });
-    tr.addEventListener("click", () => fillAdminUser(u, st));
+    tr.addEventListener("click", () => fillAdminUser(u, st, occProfileNames));
     uTbl.appendChild(tr);
   });
   usersWrap.replaceChildren(uTbl);
@@ -1054,11 +1350,6 @@ async function loadAdminOverview() {
 
 function prefillAdminUserNcIfChecked() {
   if (!document.getElementById("adm-nc").checked) return;
-  const globCmd = (document.getElementById("glob-nc-cmd").value || "").trim();
-  const cmdEl = document.getElementById("adm-nc-cmd");
-  if (cmdEl && !cmdEl.value.trim() && globCmd) {
-    cmdEl.value = globCmd;
-  }
   [
     ["adm-nc-m", "adm-mr"],
     ["adm-nc-d", "adm-dd"],
@@ -1075,7 +1366,7 @@ function prefillAdminUserNcIfChecked() {
 
 document.getElementById("adm-nc").addEventListener("change", prefillAdminUserNcIfChecked);
 
-function fillAdminUser(u, st) {
+function fillAdminUser(u, st, occProfileNames = []) {
   document.getElementById("adm-u").value = u.username;
   document.getElementById("adm-sso").checked = Boolean(u.sso_enabled);
   document.getElementById("adm-active").checked = Boolean(u.service_active);
@@ -1085,7 +1376,7 @@ function fillAdminUser(u, st) {
   document.getElementById("adm-vd").value = st.various_dir || "";
   document.getElementById("adm-vad").value = st.various_albums_dir || "";
   document.getElementById("adm-nc").checked = Boolean(st.nextcloud_enabled);
-  document.getElementById("adm-nc-cmd").value = st.nc_occ_cmd || "";
+  populateOccProfileSelect("adm-nc-profile", occProfileNames, st.nc_occ_profile || "");
   document.getElementById("adm-nc-m").value = st.nc_path_music || "";
   document.getElementById("adm-nc-d").value = st.nc_path_discovery || "";
   document.getElementById("adm-nc-v").value = st.nc_path_various || "";
@@ -1149,13 +1440,17 @@ document.getElementById("dlForm").addEventListener("submit", async (e) => {
     alert(data.message || data.detail || t("err_start"));
     return;
   }
-  const box = document.getElementById("zipBox");
-  activeDownloadJob = { id: data.job_id, target: data.target };
-  if (data.target === "zip") {
-    box.textContent = t("zip_building") + data.job_id + ")...";
-  } else {
-    box.textContent = t("job_started") + data.job_id + ` (${data.provider || ""}).`;
-  }
+  activeDownloadJobs.set(data.job_id, {
+    job_id: data.job_id,
+    target: data.target,
+    provider: data.provider || "",
+    status: "queued",
+    zip_filename: "",
+    download_ticket: null,
+    error: "",
+    dismissed: false,
+  });
+  renderDownloadJobsBox();
   refreshLogs(true);
 });
 
@@ -1234,6 +1529,17 @@ document.getElementById("globalNcForm").addEventListener("submit", async (e) => 
   if (!document.getElementById("glob-nc-en").checked) {
     fd.set("enabled", "0");
   }
+  const profObj = {};
+  const rawLines = (document.getElementById("glob-nc-profiles")?.value || "").split(/\r?\n/);
+  rawLines.forEach((ln) => {
+    const idx = ln.indexOf("=");
+    if (idx > 0) {
+      const k = ln.slice(0, idx).trim();
+      const v = ln.slice(idx + 1).trim();
+      if (k && v) profObj[k] = v;
+    }
+  });
+  fd.set("profiles_json", JSON.stringify(profObj));
   const res = await apiFetch("./api/admin/nextcloud/global", { method: "POST", body: fd });
   const data = await res.json().catch(() => ({}));
   alert(data.ok ? "Global Nextcloud OCC saved" : (data.detail || "Error"));
@@ -1269,6 +1575,31 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
 
 document.getElementById("login-submit-btn").disabled = false;
 document.getElementById("reauth-submit-btn").disabled = false;
+const _gamdlApiForm = document.getElementById("gamdlApiForm");
+if (_gamdlApiForm) {
+  _gamdlApiForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const passEl = document.getElementById("gamdl-password");
+    const fd = new FormData(e.target);
+    if (!document.getElementById("gamdl-reset-device").checked) {
+      fd.set("reset_device", "0");
+    }
+    passEl.value = "";
+    const res = await apiFetch("./api/providers/gamdl/auth/session/start", { method: "POST", body: fd });
+    const st = await res.json().catch(() => ({}));
+    renderGamdlApiStatus(st);
+    if (!st.done) {
+      pollGamdlApiAuth();
+    } else if (st.ok) {
+      loadConfig();
+    }
+  });
+  const _gamdlApiBtn = document.getElementById("gamdl-api-submit");
+  if (_gamdlApiBtn) _gamdlApiBtn.disabled = false;
+  document.getElementById("gamdl-2fa-code")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); submitGamdl2fa(); }
+  });
+}
 
 async function copyLogs() {
   const text = document.getElementById("logs").textContent || "";
@@ -1297,8 +1628,10 @@ function downloadLogs() {
   const a = document.createElement("a");
   a.href = url;
   a.download = "daily_discovery.log";
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const WIN_POS_KEY = "dd_win_pos";

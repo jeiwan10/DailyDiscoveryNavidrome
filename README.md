@@ -23,6 +23,7 @@
    - Five built-in responsive themes (desktop & mobile) saved **per user** in SQLite: **Retro XP** (floating windows), **Google Light**, **Google Dark** (Material You), **Metro Light** (light Windows 8 hub with animated live tiles), and **Y2K / Aero**.
    - Bilingual **EN / RU** switcher that updates both the UI and **new backend log output language** (`users.ui_lang` & global `ui_lang`).
    - Per-user HKDF-SHA256 encrypted tokens/sessions (`yadal_session.enc`, `yamdl_token.enc`, `gamdl_auth.enc`), decrypted only in RAM (`/dev/shm`) during execution.
+   - **Apple Music (`gamdl` 5.0) transparency:** Direct Python API login (no PTY/TUI glitches, password/2FA only in RAM, never stored) **plus** alternative local `apple-auth.json` import/one-time pairing so credentials never touch the server. Note: Apple provides no public OAuth flow for lossless ALAC/FairPlay; see [SECURITY.md](SECURITY.md) before enabling for untrusted multi-user deployments.
    - Real-time storage setup progress bar (`folders -> 1775 perms -> Nextcloud occ scan -> DB`) with Nextcloud path auto-prefill.
 4. **Server-Wide Deduplication & Two-Level Library Protection**:
    - Hardlinks (`os.link`, Nextcloud-compatible) on the same filesystem, symlinks/copies across mounts, sticky-bit `1775` + SQLite `managed_files` guard, and read-only `--dry-run` mode.
@@ -56,4 +57,5 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, see [LICENSE
 - **5 адаптивных тем интерфейса** (сохраняются для каждого пользователя в SQLite): **Retro XP** (плавающие окна), **Google Light**, **Google Dark** (Material You), **Metro Light** (светлый Metro с живыми плитками и логом слева) и **Y2K / Aero**.
 - **Переключатель языка (`EN / RU`)** меняет язык как интерфейса, так и новых записей в журнале логов. Админы видят полные сырые выводы загрузчиков (`[DL_RAW]`), обычные пользователи — только свои сокращённые логи.
 - **Шифрование сессий на диске (`HKDF-SHA256`)** и расшифровка только в RAM (`/dev/shm`), кнопки **Активировать / Остановить рекомендации** для любого пользователя и админа.
+- **Прозрачная авторизация Apple Music (`gamdl` 5.0):** прямой Python API (без багов PTY/TUI, пароль и 2FA только в RAM и не сохраняются) **+** альтернативный локальный импорт `apple-auth.json` по файлу или одноразовой команде с `X-Pairing-Token`. У Apple нет OAuth для lossless ALAC/FairPlay — см. предупреждения в [SECURITY.md](SECURITY.md).
 - **Подробная документация:** [DOCUMENTATION_RU.md](docs/DOCUMENTATION_RU.md) | [SECURITY.md](SECURITY.md).
