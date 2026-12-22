@@ -28,6 +28,9 @@ from discovery_modules.providers.base import (
     is_valid_audio_file,
     move_file_unique_atomic,
     run_streaming_command,
+    sanitize_filename_stem,
+    sanitize_path_component,
+    sanitize_relative_dir,
 )
 from discovery_modules.security import (
     create_ephemeral_dir,
@@ -394,7 +397,7 @@ class YadalProvider(BaseProvider):
         return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
 
     def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
-        clean_folder = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', " ", folder_name).strip(" .") if folder_name.strip() else ""
+        clean_folder = sanitize_path_component(folder_name, fallback="") if folder_name.strip() else ""
         dest = (outdir / clean_folder) if clean_folder else outdir
         dest.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".yadal_stage_", dir=str(dest)))
@@ -425,7 +428,9 @@ class YadalProvider(BaseProvider):
             for src in sorted(stage.rglob("*")):
                 if src.is_file() and src.name != "dl_logs.txt":
                     rel = src.relative_to(stage)
-                    dst = move_file_unique_atomic(src, dest / rel.parent, src.stem, src.suffix)
+                    safe_rel_dir = sanitize_relative_dir(rel.parent)
+                    safe_stem = sanitize_filename_stem(src.stem, fallback="track")
+                    dst = move_file_unique_atomic(src, dest / safe_rel_dir, safe_stem, src.suffix)
                     ensure_media_permissions(dst)
             return True, "ok"
         finally:

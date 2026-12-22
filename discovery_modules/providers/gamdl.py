@@ -30,6 +30,7 @@ from discovery_modules.providers.base import (
     ensure_media_permissions,
     is_valid_audio_file,
     run_streaming_command,
+    sanitize_path_component,
 )
 from discovery_modules.security import (
     ephemeral_decrypted_file,
@@ -89,8 +90,7 @@ def _make_ram_tempdir(prefix: str) -> Path:
 
 
 def _clean_part(val: str, fallback: str = "Unknown") -> str:
-    s = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', " ", (val or "").strip())
-    return re.sub(r"\s+", " ", s).strip(" .")[:140] or fallback
+    return sanitize_path_component(val, fallback=fallback)
 
 
 def _reserve_unique_destination(dst_dir: Path, base_stem: str, suffix: str) -> Path:
@@ -590,7 +590,7 @@ class GamdlProvider(BaseProvider):
         users sharing SVC_USER never share ~/.gamdl/config.yml or media.sqlite3.
         Avoids empty template strings (gamdl 5.0 raises ValueError on "").
         """
-        custom = re.sub(r'[\\/:*?"<>|]+', " ", (folder_name or "").strip()).strip(" .")
+        custom = sanitize_path_component(folder_name, fallback="") if (folder_name or "").strip() else ""
         dest = (outdir / custom) if custom else outdir
         dest.mkdir(parents=True, exist_ok=True)
         use_flat_staging = bool(custom or target_mode in ("various", "single"))
@@ -738,8 +738,32 @@ class GamdlProvider(BaseProvider):
             fresh_existing = [p for p in after if p.stat().st_mtime >= started_at - 2.0]
             if not new_files and not (target_mode != "zip" and fresh_existing):
                 return False, "No audio files were downloaded"
-            for fp in (after_all - before_all) | set(fresh_existing):
+            new_items = (after_all - before_all) | set(fresh_existing)
+            for fp in new_items:
                 ensure_media_permissions(fp)
+            # Ensure Windows-safe filenames/folders on newly created entries only
+            created_dirs: set[Path] = set()
+            for fp in sorted(new_items):
+                try:
+                    rel = fp.relative_to(dest)
+                except ValueError:
+                    continue
+                safe_stem = sanitize_path_component(fp.stem, fallback="track")
+                if safe_stem != fp.stem and not fp.is_symlink() and fp.is_file():
+                    dst = _reserve_unique_destination(fp.parent, safe_stem, fp.suffix)
+                    shutil.move(str(fp), str(dst))
+                    ensure_media_permissions(dst)
+                for parent in rel.parents:
+                    if parent != Path("."):
+                        created_dirs.add(dest / parent)
+            for d in sorted(created_dirs, key=lambda x: len(x.parts), reverse=True):
+                if d.is_dir() and not d.is_symlink():
+                    safe_name = sanitize_path_component(d.name, fallback="_")
+                    if safe_name != d.name:
+                        target_d = d.with_name(safe_name)
+                        if not target_d.exists():
+                            with contextlib.suppress(OSError):
+                                d.rename(target_d)
             return True, "ok"
         except OSError as exc:
             return False, str(exc)

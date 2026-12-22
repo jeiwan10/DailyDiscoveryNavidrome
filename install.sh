@@ -1433,16 +1433,16 @@ naming_menu() {
   local single="$APP_DIR/config_single/yadal/config.toml"
   local album="$APP_DIR/config_album/yadal/config.toml"
   local music="$APP_DIR/config/yadal/config.toml"
-  local tpl_single_def='{{ album.artists[0] }} - {{ album.title }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  local tpl_album_def='{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  local tpl_music_def='{{ album.artists[0] }}/{{ album.artists[0] }} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local tpl_single_def='{% if track.artists %}{{ track.artists | join(", ") }}{% elif album.artists %}{{ album.artists | join(", ") }}{% else %}Unknown Artist{% endif %} - {{ album.title }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local tpl_album_def='{% if album.artists %}{{ album.artists | join(", ") }}{% elif track.artists %}{{ track.artists | join(", ") }}{% else %}Unknown Artist{% endif %} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local tpl_music_def='{% if album.artists %}{{ album.artists | join(", ") }}{% elif track.artists %}{{ track.artists | join(", ") }}{% else %}Unknown Artist{% endif %}/{% if album.artists %}{{ album.artists | join(", ") }}{% elif track.artists %}{{ track.artists | join(", ") }}{% else %}Unknown Artist{% endif %} - {{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
   local old_s old_a old_m
   old_s="$(read_yadal_template_from_toml "$single")"
   old_a="$(read_yadal_template_from_toml "$album")"
   old_m="$(read_yadal_template_from_toml "$music")"
   local tpl_single="${old_s:-$tpl_single_def}" tpl_album="${old_a:-$tpl_album_def}" tpl_music="${old_m:-$tpl_music_def}"
-  local alt_single='{{ album.artists[0] }} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
-  local alt_music='{{ album.artists[0] }}/{{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local alt_single='{% if track.artists %}{{ track.artists | join(", ") }}{% elif album.artists %}{{ album.artists | join(", ") }}{% else %}Unknown Artist{% endif %} - {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
+  local alt_music='{% if album.artists %}{{ album.artists | join(", ") }}{% elif track.artists %}{{ track.artists | join(", ") }}{% else %}Unknown Artist{% endif %}/{{ album.title }}{% if album.version %} ({{ album.version }}){% endif %}/{{ "%02d"|format(track.number) }} {{ track.title }}{% if track.version %} ({{ track.version }}){% endif %}{% if track.explicit %} (Explicit){% endif %}.{{ track.extension }}'
   explain "Filename templates control how yadal names files and folders in DailyDiscovery, Various, and music." "Шаблоны имён определяют структуру файлов и папок при загрузке через yadal."
   if ask_yn "$(t "Choose file naming patterns?" "Настроить шаблоны имён файлов yadal?")" "n"; then
     tpl_single="$(choose_template "$(t "Singles (DailyDiscovery / Various)" "Синглы (DailyDiscovery / Various)")" "$tpl_single" "$tpl_single_def" "Muse - Origin - Bliss.flac" "$alt_single" "Muse - Bliss.flac")"

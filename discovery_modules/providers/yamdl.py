@@ -18,9 +18,12 @@ from discovery_modules.providers.base import (
     DownloadResult,
     TrackQuery,
     ensure_media_permissions,
+    format_artists,
     is_valid_audio_file,
     move_file_unique_atomic,
+    resolve_album_artist,
     run_streaming_command,
+    sanitize_path_component,
 )
 from discovery_modules.security import decrypt_secret, get_user_state_dir, write_encrypted_bytes
 
@@ -86,19 +89,26 @@ def get_device_auth_status(username: str) -> dict:
 
 
 def _clean_part(val: str, fallback: str = "Unknown") -> str:
-    s = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', " ", (val or "").strip())
-    return re.sub(r"\s+", " ", s).strip(" .")[:140] or fallback
+    return sanitize_path_component(val, fallback=fallback)
 
 
 def _probe_tags(fp: Path) -> dict:
     try:
         r = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(fp)],
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(fp)],
             capture_output=True, text=True, timeout=10,
         )
         if r.returncode == 0 and r.stdout.strip():
-            tags = (json.loads(r.stdout).get("format") or {}).get("tags") or {}
-            return {k.lower(): str(v).strip() for k, v in tags.items() if v}
+            doc = json.loads(r.stdout)
+            merged: dict[str, str] = {}
+            for s in (doc.get("streams") or []):
+                for k, v in ((s.get("tags") or {}).items()):
+                    if v and str(v).strip():
+                        merged.setdefault(k.lower(), str(v).strip())
+            for k, v in (((doc.get("format") or {}).get("tags") or {}).items()):
+                if v and str(v).strip():
+                    merged[k.lower()] = str(v).strip()
+            return merged
     except Exception:
         pass
     return {}
@@ -141,26 +151,36 @@ def _organize_yamdl_stage(stage_dir: Path, outdir: Path, target_mode: str, folde
     moved: list[Path] = []
     custom_dir = _clean_part(folder_name, "") if folder_name.strip() else ""
 
-    for src in files:
-        tags = _probe_tags(src)
-        artist = _clean_part(tags.get("album_artist") or tags.get("artist") or "", "Unknown Artist")
+    entries: list[tuple[Path, dict]] = [(src, _probe_tags(src)) for src in files]
+    album_track_artists: dict[str, list[str]] = {}
+    for _, tags in entries:
+        alb_key = _clean_part(tags.get("album") or "", "Unknown Album").casefold()
+        t_art = tags.get("artists") or tags.get("artist") or ""
+        if t_art:
+            album_track_artists.setdefault(alb_key, []).append(t_art)
+
+    for src, tags in entries:
         album = _clean_part(tags.get("album") or "", "Unknown Album")
+        raw_aa = tags.get("album_artists") or tags.get("album_artist") or tags.get("albumartist") or ""
+        raw_ta = tags.get("artists") or tags.get("artist") or ""
+        folder_artist = resolve_album_artist(raw_aa, album_track_artists.get(album.casefold(), []), default="Unknown Artist")
+        track_artist = format_artists(raw_ta or raw_aa, fallback="Unknown Artist")
         title = _clean_part(tags.get("title") or src.stem, src.stem)
         trk_raw = (tags.get("track") or "").split("/")[0].strip()
         trk_prefix = f"{int(trk_raw):02d} " if trk_raw.isdigit() else ""
 
         if custom_dir:
             dst_dir = outdir / custom_dir
-            base_stem = f"{trk_prefix}{artist} - {title}"
+            base_stem = _clean_part(f"{trk_prefix}{track_artist} - {title}", src.stem)
         elif target_mode in ("various", "single"):
             dst_dir = outdir
-            base_stem = f"{artist} - {title}"
+            base_stem = _clean_part(f"{track_artist} - {title}", src.stem)
         elif target_mode in ("various_albums", "zip", "album"):
-            dst_dir = outdir / f"{artist} - {album}"
-            base_stem = f"{trk_prefix}{title}"
+            dst_dir = outdir / _clean_part(f"{folder_artist} - {album}", album)
+            base_stem = _clean_part(f"{trk_prefix}{title}", src.stem)
         else:
-            dst_dir = outdir / artist / f"{artist} - {album}"
-            base_stem = f"{trk_prefix}{title}"
+            dst_dir = outdir / folder_artist / _clean_part(f"{folder_artist} - {album}", album)
+            base_stem = _clean_part(f"{trk_prefix}{title}", src.stem)
 
         dst = move_file_unique_atomic(src, dst_dir, base_stem, src.suffix)
         ensure_media_permissions(dst)

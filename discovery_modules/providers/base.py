@@ -26,6 +26,119 @@ def ensure_media_permissions(path: Path, mode: int = MEDIA_FILE_MODE) -> None:
             os.chmod(path, mode)
     except OSError:
         pass
+
+_WIN_INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
+_WIN_RESERVED_NAME_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$", re.I)
+_MULTI_TAG_SPLIT_RE = re.compile(r"[\x00\r\n;]+|\s+/\s+|\s+\\\s+")
+_ARTIST_PART_SPLIT_RE = re.compile(r"[\x00\r\n;]+|\s*(?:&|,|\band\b|\bx\b|\u00d7|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*|\s+/\s+", re.I)
+
+
+def sanitize_path_component(
+    val: str,
+    fallback: str = "Unknown",
+    *,
+    max_len: int = 140,
+    max_bytes: int = 200,
+) -> str:
+    """Windows- and POSIX-safe folder/file component cleaner."""
+    s = _WIN_INVALID_CHARS_RE.sub(" ", str(val or ""))
+    s = re.sub(r"\s+", " ", s).strip(" ")
+    if s.startswith("."):
+        s = "_" + s[1:]
+    s = s.rstrip(" .")
+    if max_len > 0 and len(s) > max_len:
+        s = s[:max_len]
+    if max_bytes > 0:
+        while len(s.encode("utf-8")) > max_bytes:
+            s = s[:-1]
+    s = s.rstrip(" .")
+    if s.startswith("."):
+        s = "_" + s[1:]
+    if not s or s in (".", ".."):
+        return fallback
+    head, dot, tail = s.partition(".")
+    if _WIN_RESERVED_NAME_RE.fullmatch(head):
+        s = f"{head}_{dot}{tail}"
+    return s
+
+
+def sanitize_filename_stem(stem: str, fallback: str = "track") -> str:
+    return sanitize_path_component(stem, fallback=fallback, max_len=140, max_bytes=200)
+
+
+def sanitize_relative_dir(rel_dir: Path) -> Path:
+    parts = [
+        sanitize_path_component(part, fallback="_")
+        for part in rel_dir.parts
+        if part not in ("", ".", "..", "/")
+    ]
+    return Path(*parts) if parts else Path(".")
+
+
+def format_artists(
+    value: str | list[str] | tuple[str, ...] | None,
+    *,
+    fallback: str = "Unknown Artist",
+    separator: str = ", ",
+) -> str:
+    """Normalize single or multi-artist metadata without breaking natural commas/ampersands.
+
+    Preserves strings like 'Avith Ortega & Akira Yamaoka', 'Avith Ortega, Akira Yamaoka',
+    'Tyler, The Creator', and 'Earth, Wind & Fire'. Splits technical multi-value delimiters
+    (';','\\x00','\\n',' / '), deduplicates case-insensitively, and sanitizes for Windows.
+    """
+    if value is None:
+        return fallback
+    raw_items = list(value) if isinstance(value, (list, tuple)) else [str(value)]
+    parts: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for chunk in _MULTI_TAG_SPLIT_RE.split(str(item or "")):
+            cleaned = re.sub(r"\s+", " ", chunk).strip()
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key not in seen:
+                seen.add(key)
+                parts.append(cleaned)
+    joined = separator.join(parts) if parts else ""
+    return sanitize_path_component(joined, fallback=fallback)
+
+
+def _artist_tokens_lower(value: str) -> set[str]:
+    return {
+        re.sub(r"\s+", " ", part).strip().casefold()
+        for part in _ARTIST_PART_SPLIT_RE.split(str(value or ""))
+        if part and part.strip()
+    }
+
+
+def resolve_album_artist(
+    album_artist: str,
+    track_artists: list[str],
+    *,
+    default: str = "Unknown Artist",
+) -> str:
+    """Keep full multi-artist album folder names when album_artist only lists the first artist."""
+    norm_aa = format_artists(album_artist, fallback="") if (album_artist or "").strip() else ""
+    norm_tracks = [format_artists(a, fallback="") for a in track_artists if (a or "").strip()]
+    norm_tracks = [a for a in norm_tracks if a]
+
+    if not norm_aa:
+        if norm_tracks and len({t.casefold() for t in norm_tracks}) == 1:
+            return norm_tracks[0]
+        return "Various Artists" if len({t.casefold() for t in norm_tracks}) > 1 else default
+
+    if norm_aa.casefold() == "various artists":
+        return norm_aa
+
+    if norm_tracks and len({t.casefold() for t in norm_tracks}) == 1:
+        shared = norm_tracks[0]
+        aa_tokens = _artist_tokens_lower(norm_aa)
+        sh_tokens = _artist_tokens_lower(shared)
+        if aa_tokens and aa_tokens < sh_tokens:
+            return shared
+    return norm_aa
 _MASK_RE = re.compile(
     r"((?:--token|Authorization:|Token|Bearer|password|lb_token|nd_token)[\s:=]+)([^\s\x22\x27&]+)",
     re.IGNORECASE,
