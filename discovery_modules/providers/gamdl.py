@@ -16,7 +16,13 @@ from urllib.parse import urlencode
 
 from discovery_modules.config import SCRIPT_DIR, env_int, env_str
 from discovery_modules.logger import log_msg
-from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery
+from discovery_modules.providers.base import (
+    BaseProvider,
+    DownloadResult,
+    TrackQuery,
+    is_valid_audio_file,
+    run_streaming_command,
+)
 from discovery_modules.security import ephemeral_decrypted_file, get_user_state_dir, write_encrypted_bytes
 
 _GAMDL_PTY: dict[str, dict] = {}
@@ -49,7 +55,7 @@ class GamdlProvider(BaseProvider):
         ok = ap.is_file() and ap.stat().st_size > 10
         return {"authenticated": ok, "expired": False, "detail": "apple-auth encrypted" if ok else "Not signed in"}
 
-    def _base_cmd(self, auth_file: Path, outdir: Path, *, target_mode: str = "various", folder_name: str = "") -> list[str]:
+    def _base_cmd(self, auth_file: Path, outdir: Path, *, target_mode: str = "various", folder_name: str = "") -> tuple[list[str], Path]:
         custom = re.sub(r'[\\/:*?"<>|]+', " ", (folder_name or "").strip()).strip(" .")
         dest = (outdir / custom) if custom else outdir
         dest.mkdir(parents=True, exist_ok=True)
@@ -84,7 +90,7 @@ class GamdlProvider(BaseProvider):
         prd = env_str("GAMDL_PLAYREADY_DEVICE", "")
         if prd:
             cmd.extend(["--playready-device-path", prd])
-        return cmd
+        return cmd, dest
 
     def _itunes_fallback_url(self, artist: str, title: str) -> str | None:
         from discovery_modules.providers.yadal import normalize
@@ -113,26 +119,31 @@ class GamdlProvider(BaseProvider):
             log_msg(f"[DRY-RUN] gamdl: {query.artist} - {query.title} ({target_arg}) -> {outdir}", user=username)
             return DownloadResult(ok=False, provider=self.name)
 
-        before = {p.resolve() for p in outdir.rglob("*") if p.is_file()}
+        before = {p.resolve() for p in outdir.rglob("*") if is_valid_audio_file(p)}
         log_msg(f"gamdl: {query.artist} - {query.title} ({target_arg}) -> {outdir}", user=username)
         try:
             with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=True) as auth_tmp:
-                cmd = self._base_cmd(auth_tmp, outdir, target_mode="various") + [target_arg]
-                proc = subprocess.run(cmd, cwd=str(outdir), capture_output=True, text=True, timeout=env_int("YADAL_TIMEOUT_SEC", 120))
-        except subprocess.TimeoutExpired:
-            return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
+                base_cmd, _ = self._base_cmd(auth_tmp, outdir, target_mode="various")
+                cmd = base_cmd + [target_arg]
+                rc, _, timed_out = run_streaming_command(
+                    cmd,
+                    cwd=outdir,
+                    timeout=env_int("YADAL_TIMEOUT_SEC", 120),
+                    username=username,
+                )
         except OSError as exc:
             return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
 
-        for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
-            if line.strip():
-                log_msg(line.strip(), level="DL_RAW", user=username)
-        if proc.returncode != 0:
-            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={proc.returncode}")
-        after = {p.resolve() for p in outdir.rglob("*") if p.is_file()}
+        if timed_out:
+            return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
+        if rc != 0:
+            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={rc}")
+
+        after = {p.resolve() for p in outdir.rglob("*") if is_valid_audio_file(p)}
         new_files = sorted(after - before)
         if not new_files:
-            return DownloadResult(ok=False, not_found=True, provider=self.name)
+            log_msg(f"[gamdl] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
+            return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
         return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
 
     def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
@@ -140,18 +151,31 @@ class GamdlProvider(BaseProvider):
         if not enc_p.is_file():
             return False, "Apple Music session not configured for this user"
         outdir.mkdir(parents=True, exist_ok=True)
+        started_at = time.time()
         try:
             with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=True) as auth_tmp:
-                cmd = self._base_cmd(auth_tmp, outdir, target_mode=target_mode, folder_name=folder_name) + [url]
-                proc = subprocess.run(cmd, cwd=str(outdir), capture_output=True, text=True, timeout=900)
-        except (subprocess.TimeoutExpired, OSError) as exc:
+                base_cmd, dest = self._base_cmd(auth_tmp, outdir, target_mode=target_mode, folder_name=folder_name)
+                before = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
+                cmd = base_cmd + [url]
+                rc, output, timed_out = run_streaming_command(
+                    cmd,
+                    cwd=dest,
+                    timeout=900,
+                    username=username,
+                )
+        except OSError as exc:
             return False, str(exc)
 
-        for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
-            if line.strip():
-                log_msg(line.strip(), level="DL_RAW", user=username)
-        if proc.returncode != 0:
-            return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        if timed_out:
+            return False, "timeout (900s)"
+        if rc != 0:
+            return False, output.strip() or f"rc={rc}"
+
+        after = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
+        new_files = after - before
+        fresh_existing = [p for p in after if p.stat().st_mtime >= started_at - 2.0]
+        if not new_files and not (target_mode != "zip" and fresh_existing):
+            return False, "No audio files were downloaded"
         return True, "ok"
 
 

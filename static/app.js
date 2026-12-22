@@ -1,5 +1,5 @@
 const SUPPORTED_LANGS = ["en", "ru"];
-const SUPPORTED_THEMES = ["retro", "light", "dark"];
+const SUPPORTED_THEMES = ["retro", "light", "dark", "metro", "y2k"];
 
 const I18N = {
   en: {
@@ -12,8 +12,10 @@ const I18N = {
     lang_label: "Page language:",
     theme_label: "Theme:",
     theme_retro: "Retro XP",
-    theme_light: "Modern Light",
-    theme_dark: "Modern Dark",
+    theme_light: "Google Light",
+    theme_dark: "Google Dark",
+    theme_metro: "Metro Light",
+    theme_y2k: "Y2K / Aero",
     tab_control: "Control",
     tab_profile: "Profile & Activation",
     tab_providers: "Downloaders Auth",
@@ -53,6 +55,14 @@ const I18N = {
     sec_storage: "Storage Folders & Confirmation (Admin)",
     storage_notice: "Folders DailyDiscovery, Various, and Various Albums are created ONLY after confirmation (1775). On error, permissions roll back; pre-existing folders are NEVER deleted.",
     btn_confirm_storage: "Confirm & Setup Folders (1775)",
+    st_step_validating: "Validate paths",
+    st_step_creating_dirs: "Create folders",
+    st_step_setting_perms: "Permissions (1775)",
+    st_step_scanning_nc: "Nextcloud scan",
+    st_step_saving_db: "Save to DB",
+    st_status_running: "Configuring storage...",
+    st_status_done: "Storage configured & verified!",
+    st_status_err: "Setup failed: ",
     privacy_notice: "Security & Privacy: All tokens/sessions are encrypted per user in state/users/<user>/ and decrypted only in RAM (/dev/shm). Passwords are NEVER saved. See SECURITY.md.",
     yadal_auth_desc: "Processed locally by yadal via official TIDAL PKCE OAuth.",
     btn_start_yadal: "Start TIDAL PKCE Auth",
@@ -62,6 +72,10 @@ const I18N = {
     btn_start_gamdl: "Start Apple Music Auth",
     sec_debug: "Diagnostics & Debug Mode",
     btn_diag: "Run System Diagnostics",
+    sec_admin_nc_global: "Global Server Nextcloud OCC",
+    lbl_global_nc_en: "Server Nextcloud OCC enabled:",
+    lbl_global_nc_cmd: "Default occ command:",
+    btn_save_global_nc: "Save Global OCC",
     sec_admin_users: "Users, SSO, Quotas & Storage",
     sec_admin_jobs: "Worker Queue",
     status_ready: "Ready.",
@@ -80,8 +94,13 @@ const I18N = {
     tb_logs: "📄 Log Viewer",
     zip_download: "Download ",
     zip_error: "Download/packaging failed — check logs.",
-    zip_building: "Queued ZIP job ",
+    zip_building: "Queued job ",
     zip_expired: "ZIP expired or already downloaded.",
+    zip_interrupted: "Job was interrupted by service restart.",
+    zip_cancelled: "Job was cancelled.",
+    dl_done: "Download finished successfully.",
+    dl_scan_failed: "Files downloaded, but Nextcloud scan failed.",
+    btn_retry_scan: "Retry Nextcloud Scan",
     job_started: "Queued job ",
     err_start: "Failed to start",
     login_title: "🔐 Navidrome SSO Login",
@@ -111,8 +130,10 @@ const I18N = {
     lang_label: "Язык страницы:",
     theme_label: "Тема:",
     theme_retro: "Retro XP",
-    theme_light: "Светлая",
-    theme_dark: "Тёмная",
+    theme_light: "Google Light",
+    theme_dark: "Google Dark",
+    theme_metro: "Metro Light",
+    theme_y2k: "Y2K / Aero",
     tab_control: "Управление",
     tab_profile: "Профиль и активация",
     tab_providers: "Загрузчики",
@@ -152,6 +173,14 @@ const I18N = {
     sec_storage: "Папки хранения и подтверждение (Админ)",
     storage_notice: "Папки DailyDiscovery, Various и Various Albums создаются ТОЛЬКО после подтверждения (1775). При ошибке права откатываются, ранее существовавшие папки НЕ удаляются.",
     btn_confirm_storage: "Подтвердить и настроить папки (1775)",
+    st_step_validating: "Проверка путей",
+    st_step_creating_dirs: "Создание папок",
+    st_step_setting_perms: "Назначение прав 1775",
+    st_step_scanning_nc: "Сканирование Nextcloud",
+    st_step_saving_db: "Сохранение в БД",
+    st_status_running: "Настройка папок и прав...",
+    st_status_done: "Папки, права и сканирование успешно выполнены!",
+    st_status_err: "Ошибка настройки: ",
     privacy_notice: "Безопасность: все токены и сессии зашифрованы в state/users/<user>/ и расшифровываются только в RAM (/dev/shm). Пароли НИКОГДА не сохраняются. Подробнее — в SECURITY.md.",
     yadal_auth_desc: "Обрабатывается локально бинарником yadal через официальный PKCE OAuth TIDAL.",
     btn_start_yadal: "Авторизация TIDAL (PKCE)",
@@ -161,6 +190,10 @@ const I18N = {
     btn_start_gamdl: "Авторизация Apple Music",
     sec_debug: "Диагностика и режим отладки",
     btn_diag: "Запустить диагностику",
+    sec_admin_nc_global: "Глобальный Nextcloud OCC сервера",
+    lbl_global_nc_en: "Включить Nextcloud OCC на сервере:",
+    lbl_global_nc_cmd: "Команда occ по умолчанию:",
+    btn_save_global_nc: "Сохранить глобальный OCC",
     sec_admin_users: "Пользователи, SSO, квоты и папки",
     sec_admin_jobs: "Очередь задач",
     status_ready: "Готово.",
@@ -179,8 +212,13 @@ const I18N = {
     tb_logs: "📄 Журнал логов",
     zip_download: "Скачать ",
     zip_error: "Ошибка загрузки/упаковки — смотрите логи.",
-    zip_building: "В очереди ZIP (job ",
+    zip_building: "В очереди (job ",
     zip_expired: "ZIP истёк или уже скачан.",
+    zip_interrupted: "Задача прервана перезапуском сервиса.",
+    zip_cancelled: "Задача отменена.",
+    dl_done: "Загрузка успешно завершена.",
+    dl_scan_failed: "Файлы скачаны, но сканирование Nextcloud завершилось с ошибкой.",
+    btn_retry_scan: "Повторить скан Nextcloud",
     job_started: "Задача в очереди (job ",
     err_start: "Ошибка запуска",
     login_title: "🔐 Вход через Navidrome SSO",
@@ -203,13 +241,15 @@ const I18N = {
 };
 
 let currentLang = "en";
+let currentTheme = "retro";
 let hasExplicitLang = false;
+let hasExplicitThemeInSession = false;
 let nextcloudEnabled = false;
 let lastRunning = false;
 let lastTask = "idle";
 let lastStartedAt = null;
 let lastQueueLen = 0;
-let activeZipJob = null;
+let activeDownloadJob = null;
 let zTop = 105;
 let lastLogText = null;
 let isAuthed = false;
@@ -218,7 +258,16 @@ let debugMode = false;
 let yadalPoll = null;
 let yamdlPoll = null;
 let gamdlPoll = null;
+let savedStorageState = {};
 const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
+
+(function sanitizeLocationUrl() {
+  try {
+    if (window.location.search && /(?:username|password|token|lb_token|secret)=/i.test(window.location.search)) {
+      window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
+    }
+  } catch (e) {}
+})();
 
 function getNdToken() {
   try {
@@ -237,10 +286,19 @@ function apiFetch(url, opts = {}) {
   return fetch(url, Object.assign({}, opts, { headers }));
 }
 
+function isSafeHttpUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""), window.location.origin);
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch (e) {
+    return false;
+  }
+}
+
 function showLogin(show) {
   document.body.classList.toggle("authed", !show);
   document.getElementById("login-overlay").style.display = show ? "flex" : "none";
-  if (!show) {
+  if (!show && currentTheme === "retro") {
     restoreWindowPositions();
   }
 }
@@ -262,19 +320,40 @@ function detectLanguage() {
   return SUPPORTED_LANGS.includes(nav) ? nav : "en";
 }
 
-function setTheme(theme, persist = true) {
+async function setTheme(theme, persist = true) {
   const th = SUPPORTED_THEMES.includes(theme) ? theme : "retro";
-  document.body.classList.remove("theme-light", "theme-dark");
-  if (th === "light") {
-    document.body.classList.add("theme-light");
+  if (persist) {
+    hasExplicitThemeInSession = true;
   }
-  if (th === "dark") {
-    document.body.classList.add("theme-dark");
+  currentTheme = th;
+  SUPPORTED_THEMES.forEach((name) => document.body.classList.remove("theme-" + name));
+  document.body.classList.add("theme-" + th);
+
+  const mainWin = document.getElementById("main-window");
+  const logsWin = document.getElementById("logs-window");
+  if (th !== "retro") {
+    [mainWin, logsWin].forEach((el) => {
+      if (!el) return;
+      el.style.left = "";
+      el.style.top = "";
+      el.style.zIndex = "";
+      el.style.display = "";
+    });
+  } else {
+    restoreWindowPositions();
   }
+
   document.getElementById("theme-select").value = th;
   if (persist) {
     try {
       localStorage.setItem("dd_theme", th);
+    } catch (e) {}
+  }
+  if (persist && isAuthed) {
+    try {
+      const fd = new FormData();
+      fd.append("theme", th);
+      await apiFetch("./api/settings/theme", { method: "POST", body: fd });
     } catch (e) {}
   }
 }
@@ -333,7 +412,7 @@ function applyTranslations() {
   document.getElementById("log-status").textContent = t("log_select_hint") + " • " + browserTz;
 }
 
-function setLanguage(lang, persist = true) {
+async function setLanguage(lang, persist = true) {
   currentLang = SUPPORTED_LANGS.includes(lang) ? lang : "en";
   if (persist) {
     hasExplicitLang = true;
@@ -343,12 +422,21 @@ function setLanguage(lang, persist = true) {
   }
   document.getElementById("lang-select").value = currentLang;
   applyTranslations();
+  if (persist && isAuthed) {
+    try {
+      const fd = new FormData();
+      fd.append("lang", currentLang);
+      await apiFetch("./api/settings/lang", { method: "POST", body: fd });
+    } catch (e) {}
+  }
   if (isAuthed) {
     loadConfig();
+    refreshLogs(true);
   }
 }
 
 function focusWindow(id) {
+  if (currentTheme !== "retro") return;
   const el = document.getElementById(id);
   if (el) {
     el.style.zIndex = ++zTop;
@@ -356,11 +444,13 @@ function focusWindow(id) {
 }
 
 function minimizeWindow(id) {
+  if (currentTheme !== "retro") return;
   document.getElementById(id).style.display = "none";
   document.getElementById("tb-" + id).classList.remove("active");
 }
 
 function toggleWindow(id) {
+  if (currentTheme !== "retro") return;
   const el = document.getElementById(id);
   const tb = document.getElementById("tb-" + id);
   if (el.style.display === "none") {
@@ -392,6 +482,99 @@ async function checkAuthAndBoot() {
   } catch (e) {}
 }
 
+function makeBadge(text, isOk) {
+  const sp = document.createElement("span");
+  sp.className = isOk ? "badge-ok" : "badge-err";
+  sp.textContent = text;
+  return sp;
+}
+
+function deriveNextcloudPath(localDir, savedVal) {
+  if (savedVal && savedVal.trim()) {
+    return savedVal.trim();
+  }
+  const raw = (localDir || "").trim();
+  if (!raw) return "";
+  const m = raw.match(/\/([^/]+\/files(?:\/.*)?)$/);
+  if (m) {
+    return "/" + m[1];
+  }
+  return raw;
+}
+
+function prefillNextcloudFieldsIfChecked() {
+  const ncChecked = document.getElementById("st-nc").checked;
+  if (!ncChecked) return;
+  const pairs = [
+    ["st-nc-m", "st-music", "nc_path_music"],
+    ["st-nc-d", "st-disc", "nc_path_discovery"],
+    ["st-nc-v", "st-var", "nc_path_various"],
+    ["st-nc-va", "st-varalb", "nc_path_various_albums"],
+  ];
+  pairs.forEach(([ncId, dirId, savedKey]) => {
+    const ncEl = document.getElementById(ncId);
+    const dirEl = document.getElementById(dirId);
+    if (ncEl && !ncEl.value.trim()) {
+      ncEl.value = deriveNextcloudPath(dirEl ? dirEl.value : "", savedStorageState[savedKey] || "");
+    }
+  });
+  const cmdEl = document.getElementById("st-nc-cmd");
+  if (cmdEl && !cmdEl.value.trim() && savedStorageState.nc_occ_cmd) {
+    cmdEl.value = savedStorageState.nc_occ_cmd;
+  }
+}
+
+document.getElementById("st-nc").addEventListener("change", prefillNextcloudFieldsIfChecked);
+
+function renderStorageProgress(state, ncEnabled) {
+  const box = document.getElementById("storage-progress-box");
+  const bar = document.getElementById("storage-progress-bar");
+  const txt = document.getElementById("storage-progress-text");
+  const list = document.getElementById("storage-steps-list");
+  if (!box) return;
+
+  box.style.display = "block";
+  const pct = Math.max(0, Math.min(100, Number(state.percent || 0)));
+  bar.style.width = pct + "%";
+
+  if (state.status === "done") {
+    txt.textContent = "✔ " + t("st_status_done");
+  } else if (state.status === "error") {
+    txt.textContent = "✖ " + t("st_status_err") + (state.detail || "");
+  } else {
+    txt.textContent = t("st_status_running") + ` (${pct}%)`;
+  }
+
+  const allSteps = ["validating", "creating_dirs", "setting_perms"];
+  if (ncEnabled) {
+    allSteps.push("scanning_nc");
+  }
+  allSteps.push("saving_db");
+
+  const doneSet = new Set(state.completed || []);
+  list.replaceChildren();
+  allSteps.forEach((stepKey) => {
+    const li = document.createElement("li");
+    let cls = "";
+    let icon = "•";
+    if (state.status === "done" || doneSet.has(stepKey)) {
+      cls = "done";
+      icon = "✔";
+    } else if (state.status === "error" && state.step === stepKey) {
+      cls = "error";
+      icon = "✖";
+    } else if (state.step === stepKey) {
+      cls = "active";
+      icon = "⏳";
+    }
+    if (cls) {
+      li.className = cls;
+    }
+    li.textContent = `${icon} ${t("st_step_" + stepKey)}`;
+    list.appendChild(li);
+  });
+}
+
 async function loadConfig() {
   try {
     const res = await apiFetch("./api/config");
@@ -404,6 +587,27 @@ async function loadConfig() {
     document.querySelectorAll(".nc-only").forEach((el) => {
       el.style.display = nextcloudEnabled ? "" : "none";
     });
+    const ndLink = document.getElementById("nd-desktop-link");
+    if (ndLink) {
+      let ndHref = "/";
+      const p = window.location.pathname || "";
+      if (p.includes("/run/updatedailydiscovery")) {
+        ndHref = window.location.origin + (p.split("/run/updatedailydiscovery")[0] || "") + "/";
+      } else if (cfg.navidrome_public_url && isSafeHttpUrl(cfg.navidrome_public_url)) {
+        ndHref = cfg.navidrome_public_url;
+      }
+      ndLink.href = ndHref;
+    }
+    const ncLink = document.getElementById("nc-desktop-link");
+    if (ncLink) {
+      if (nextcloudEnabled && cfg.nextcloud_public_url && isSafeHttpUrl(cfg.nextcloud_public_url)) {
+        ncLink.href = cfg.nextcloud_public_url;
+        ncLink.style.display = "";
+      } else {
+        ncLink.removeAttribute("href");
+        ncLink.style.display = "none";
+      }
+    }
     document.getElementById("reauth-banner").style.display = cfg.subsonic_ok === false ? "block" : "none";
     if (cfg.nd_user) {
       document.getElementById("reauth-user").value = cfg.nd_user;
@@ -441,6 +645,7 @@ async function loadConfig() {
 
     document.getElementById("admin-storage-fieldset").style.display = isAdmin ? "" : "none";
     const st = prof.storage || {};
+    savedStorageState = st;
     if (isAdmin) {
       document.getElementById("st-music").value = st.music_root || "";
       document.getElementById("st-disc").value = st.discovery_dir || "";
@@ -452,35 +657,46 @@ async function loadConfig() {
       document.getElementById("st-nc-d").value = st.nc_path_discovery || "";
       document.getElementById("st-nc-v").value = st.nc_path_various || "";
       document.getElementById("st-nc-va").value = st.nc_path_various_albums || "";
+      if (st.nextcloud_enabled) {
+        prefillNextcloudFieldsIfChecked();
+      }
       const libs = cfg.suggested_libraries || [];
       document.getElementById("suggested-libs").textContent = libs.length
         ? "Navidrome DB libraries: " + libs.map((l) => `${l.name} (${l.path})`).join(", ")
         : "";
     }
 
-    const alerts = [];
-    const overviewBadges = [
-      `<span class="${cfg.subsonic_ok ? "badge-ok" : "badge-err"}">Navidrome API: ${cfg.subsonic_ok ? "OK" : "ERROR"}</span>`
-    ];
+    const overviewEl = document.getElementById("auth-overview-badges");
+    const alertsEl = document.getElementById("token-alerts");
+    overviewEl.replaceChildren();
+    alertsEl.replaceChildren();
+
+    overviewEl.appendChild(makeBadge(`Navidrome API: ${cfg.subsonic_ok ? "OK" : "ERROR"}`, Boolean(cfg.subsonic_ok)));
+
     let anyProvAuth = false;
     (cfg.providers || []).forEach((p) => {
-      const lineEl = document.getElementById(p.name + "-status-line");
       if (p.authenticated) {
         anyProvAuth = true;
       }
-      const badge = p.authenticated
-        ? `<span class="badge-ok">${t("auth_ok")}</span>`
-        : `<span class="badge-err">${t("auth_no")}</span>`;
-      overviewBadges.push(`<span class="${p.authenticated ? "badge-ok" : "badge-err"}">${p.name}: ${p.authenticated ? "OK" : "NO"}</span>`);
+      overviewEl.appendChild(makeBadge(`${p.name}: ${p.authenticated ? "OK" : "NO"}`, Boolean(p.authenticated)));
+
+      const lineEl = document.getElementById(p.name + "-status-line");
       if (lineEl) {
-        lineEl.innerHTML = `${badge} &nbsp; Binary: <b>${p.available ? "OK" : "missing"}</b> (${p.detail})`;
+        lineEl.replaceChildren();
+        lineEl.appendChild(makeBadge(p.authenticated ? t("auth_ok") : t("auth_no"), Boolean(p.authenticated)));
+        lineEl.appendChild(document.createTextNode("  Binary: "));
+        const b = document.createElement("b");
+        b.textContent = p.available ? "OK" : "missing";
+        lineEl.appendChild(b);
+        lineEl.appendChild(document.createTextNode(` (${p.detail || ""})`));
       }
       if (p.expired) {
-        alerts.push(`<div class="notice-box">⚠ ${p.display_name} token expired! Re-authenticate in Downloaders Auth tab.</div>`);
+        const box = document.createElement("div");
+        box.className = "notice-box";
+        box.textContent = `⚠ ${p.display_name} token expired! Re-authenticate in Downloaders Auth tab.`;
+        alertsEl.appendChild(box);
       }
     });
-    document.getElementById("auth-overview-badges").innerHTML = overviewBadges.join("");
-    document.getElementById("token-alerts").innerHTML = alerts.join("");
 
     const uAct = document.getElementById("user-activate-fieldset");
     if (uAct) {
@@ -490,19 +706,33 @@ async function loadConfig() {
       document.getElementById("btn-activate-svc").style.display = isRunningForUser ? "none" : "";
       document.getElementById("btn-activate-svc").disabled = !canAct;
       document.getElementById("btn-deactivate-svc").style.display = isRunningForUser ? "" : "none";
-      document.getElementById("user-activate-hint").innerHTML = isRunningForUser
-        ? `<span class="badge-ok">${t("act_active")}</span>`
-        : (!prof.service_active
-            ? `<span class="badge-err">${t("act_stopped")}</span>`
-            : (canAct
-                ? `<span style="color:#008800;">${t("act_ready")}</span>`
-                : `<span style="color:#cc0000;">${t("act_need_setup")}</span>`));
+
+      const hintEl = document.getElementById("user-activate-hint");
+      hintEl.replaceChildren();
+      if (isRunningForUser) {
+        hintEl.appendChild(makeBadge(t("act_active"), true));
+      } else if (!prof.service_active) {
+        hintEl.appendChild(makeBadge(t("act_stopped"), false));
+      } else {
+        const sp = document.createElement("span");
+        sp.style.color = canAct ? "#008800" : "#cc0000";
+        sp.textContent = canAct ? t("act_ready") : t("act_need_setup");
+        hintEl.appendChild(sp);
+      }
     }
 
     if (!hasExplicitLang && cfg.default_lang && SUPPORTED_LANGS.includes(cfg.default_lang)) {
       currentLang = cfg.default_lang;
       document.getElementById("lang-select").value = currentLang;
       applyTranslations();
+    }
+    if (!hasExplicitThemeInSession && prof.ui_theme && SUPPORTED_THEMES.includes(prof.ui_theme)) {
+      if (prof.ui_theme !== currentTheme) {
+        await setTheme(prof.ui_theme, false);
+      }
+      try {
+        localStorage.setItem("dd_theme", prof.ui_theme);
+      } catch (e) {}
     }
   } catch (e) {
     document.getElementById("status-summary").textContent = "UI Error: " + e;
@@ -546,27 +776,53 @@ async function triggerScan(scope) {
   refreshLogs(true);
 }
 
-async function pollZipJob() {
-  if (!activeZipJob || !isAuthed) return;
-  const res = await apiFetch("./api/tidal/status/" + encodeURIComponent(activeZipJob));
+async function pollDownloadJob() {
+  if (!activeDownloadJob || !isAuthed) return;
+  const job = activeDownloadJob;
+  const res = await apiFetch("./api/tidal/status/" + encodeURIComponent(job.id));
   const box = document.getElementById("zipBox");
   if (res.status === 404) {
     box.textContent = t("zip_expired");
-    activeZipJob = null;
+    activeDownloadJob = null;
     return;
   }
   if (!res.ok) return;
   const data = await res.json();
   if (data.status === "ready") {
     const qs = data.download_ticket ? ("?ticket=" + encodeURIComponent(data.download_ticket)) : "";
-    box.innerHTML = `<a class="btn-retro" href="./api/tidal/zip/${encodeURIComponent(activeZipJob)}${qs}">${t("zip_download")}${data.zip_filename || "download.zip"}</a>`;
-    activeZipJob = null;
+    const link = document.createElement("a");
+    link.className = "btn-retro btn-primary";
+    link.href = `./api/tidal/zip/${encodeURIComponent(job.id)}${qs}`;
+    link.textContent = t("zip_download") + (data.zip_filename || "download.zip");
+    box.replaceChildren(link);
+    activeDownloadJob = null;
+  } else if (data.status === "done") {
+    box.textContent = t("dl_done");
+    activeDownloadJob = null;
+  } else if (data.status === "done_scan_failed") {
+    box.replaceChildren();
+    const warn = document.createElement("span");
+    warn.textContent = t("dl_scan_failed") + " ";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-retro btn-tonal";
+    btn.textContent = t("btn_retry_scan");
+    btn.addEventListener("click", () => triggerScan(data.scope || "all"));
+    box.appendChild(warn);
+    box.appendChild(btn);
+    activeDownloadJob = null;
   } else if (data.status === "error") {
-    box.textContent = t("zip_error");
-    activeZipJob = null;
+    box.textContent = t("zip_error") + (data.error ? ` (${data.error})` : "");
+    activeDownloadJob = null;
+  } else if (data.status === "interrupted") {
+    box.textContent = t("zip_interrupted");
+    activeDownloadJob = null;
+  } else if (data.status === "cancelled") {
+    box.textContent = t("zip_cancelled");
+    activeDownloadJob = null;
   } else if (data.status === "expired" || data.status === "downloaded") {
     box.textContent = t("zip_expired");
-    activeZipJob = null;
+    activeDownloadJob = null;
   }
 }
 
@@ -574,7 +830,7 @@ async function refreshLogs(force = false) {
   if (!isAuthed) return;
   const autoRefreshEl = document.getElementById("autoRefresh");
   if (!force && autoRefreshEl && !autoRefreshEl.checked) {
-    await pollZipJob();
+    await pollDownloadJob();
     return;
   }
   try {
@@ -606,7 +862,7 @@ async function refreshLogs(force = false) {
         pre.scrollTop = atBottom ? pre.scrollHeight : prevTop;
       }
     }
-    await pollZipJob();
+    await pollDownloadJob();
   } catch (e) {}
 }
 
@@ -627,10 +883,17 @@ async function startYadalAuth() {
 }
 
 function updateYadalBox(d) {
+  const linkBox = document.getElementById("yadal-auth-link");
+  linkBox.replaceChildren();
   if (d.done && d.ok) {
-    document.getElementById("yadal-auth-link").innerHTML = '<span class="badge-ok">✔ TIDAL auth succeeded!</span>';
-  } else if (d.url) {
-    document.getElementById("yadal-auth-link").innerHTML = `<a href="${d.url}" target="_blank" rel="noopener noreferrer">${d.url}</a>`;
+    linkBox.appendChild(makeBadge("✔ TIDAL auth succeeded!", true));
+  } else if (d.url && isSafeHttpUrl(d.url)) {
+    const a = document.createElement("a");
+    a.href = d.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = d.url;
+    linkBox.appendChild(a);
   }
   document.getElementById("yadal-pty-out").textContent = d.output || "";
 }
@@ -659,14 +922,43 @@ async function startYamdlAuth() {
 
 function updateYamdlBox(d) {
   const box = document.getElementById("yamdl-auth-box");
+  box.replaceChildren();
   if (d.ok) {
-    box.innerHTML = '<span class="badge-ok">✔ Yandex Music token saved!</span>';
+    box.appendChild(makeBadge("✔ Yandex Music token saved!", true));
   } else if (d.user_code) {
-    box.innerHTML = `<div style="border:2px solid #0a246a; background:#fff; color:#000; padding:10px; text-align:center; margin-top:6px; border-radius:6px;">
-      <div style="margin-bottom:6px;">1) Open: <a href="${d.verification_url}" target="_blank" rel="noopener noreferrer">${d.verification_url}</a></div>
-      <div style="font-size:24px; font-family:Consolas,monospace; font-weight:bold; letter-spacing:4px; color:#0a246a; margin:8px 0;">${d.user_code}</div>
-      <button type="button" class="btn-retro" onclick="navigator.clipboard && navigator.clipboard.writeText('${d.user_code}')">Copy code</button>
-    </div>`;
+    const card = document.createElement("div");
+    card.style.cssText = "border:2px solid #0a246a; background:#fff; color:#000; padding:10px; text-align:center; margin-top:6px; border-radius:6px;";
+
+    const row1 = document.createElement("div");
+    row1.style.marginBottom = "6px";
+    row1.appendChild(document.createTextNode("1) Open: "));
+    if (isSafeHttpUrl(d.verification_url)) {
+      const a = document.createElement("a");
+      a.href = d.verification_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = d.verification_url;
+      row1.appendChild(a);
+    }
+
+    const codeDiv = document.createElement("div");
+    codeDiv.style.cssText = "font-size:24px; font-family:Consolas,monospace; font-weight:bold; letter-spacing:4px; color:#0a246a; margin:8px 0;";
+    codeDiv.textContent = String(d.user_code);
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn-retro btn-primary";
+    copyBtn.textContent = "Copy code";
+    copyBtn.addEventListener("click", () => {
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(String(d.user_code));
+      }
+    });
+
+    card.appendChild(row1);
+    card.appendChild(codeDiv);
+    card.appendChild(copyBtn);
+    box.appendChild(card);
   } else if (d.error) {
     box.textContent = "Error: " + d.error;
   }
@@ -697,37 +989,107 @@ async function sendGamdlInput() {
   document.getElementById("gamdl-pty-out").textContent = (await res.json()).output || "";
 }
 
+function buildAdminTable(headers) {
+  const tbl = document.createElement("table");
+  tbl.className = "admin-tbl";
+  const theadRow = document.createElement("tr");
+  headers.forEach((h) => {
+    const th = document.createElement("th");
+    th.textContent = h;
+    theadRow.appendChild(th);
+  });
+  tbl.appendChild(theadRow);
+  return tbl;
+}
+
 async function loadAdminOverview() {
   const res = await apiFetch("./api/admin/overview");
   if (!res.ok) return;
   const d = await res.json();
-  document.getElementById("admin-disk-info").textContent = `Disk: ${d.disk.free_gb || "?"} GB free / ${d.disk.total_gb || "?"} GB total | MB Cache: ${d.mb_cache_count}`;
-  let uHtml = '<table class="admin-tbl"><tr><th>User</th><th>SSO</th><th>Active</th><th>Quota</th><th>Status</th><th>Root</th></tr>';
+  if (d.global_nextcloud) {
+    document.getElementById("glob-nc-en").checked = Boolean(d.global_nextcloud.enabled);
+    document.getElementById("glob-nc-cmd").value = d.global_nextcloud.occ_cmd || "";
+  }
+  document.getElementById("admin-disk-info").textContent =
+    `Disk: ${d.disk.free_gb || "?"} GB free / ${d.disk.total_gb || "?"} GB total | MB Cache: ${d.mb_cache_count}`;
+
+  const usersWrap = document.getElementById("admin-users-wrap");
+  const uTbl = buildAdminTable(["User", "SSO", "Active", "Dirs", "OCC", "Quota", "Status", "Root"]);
   (d.users || []).forEach((u) => {
-    const mr = (u.storage.music_root || "").replace(/'/g, "");
-    const dd = (u.storage.discovery_dir || "").replace(/'/g, "");
-    const vd = (u.storage.various_dir || "").replace(/'/g, "");
-    const vad = (u.storage.various_albums_dir || "").replace(/'/g, "");
-    uHtml += `<tr onclick="fillAdminUser('${u.username}',${u.sso_enabled},${u.service_active},${u.quota_gb},'${mr}','${dd}','${vd}','${vad}')" style="cursor:pointer;">
-      <td>${u.username}${u.is_admin ? " (A)" : ""}</td><td>${u.sso_enabled ? "ON" : "OFF"}</td><td>${u.service_active ? "ON" : "OFF"}</td><td>${u.quota_gb}G</td><td>${u.last_run_status || "-"}</td><td>${u.storage.music_root || "-"}</td></tr>`;
+    const st = u.storage || {};
+    const tr = document.createElement("tr");
+    tr.style.cursor = "pointer";
+    [
+      u.username + (u.is_admin ? " (A)" : ""),
+      u.sso_enabled ? "ON" : "OFF",
+      u.service_active ? "ON" : "OFF",
+      st.dirs_confirmed ? "OK" : "NO",
+      st.nextcloud_enabled ? "ON" : "OFF",
+      String(u.quota_gb) + "G",
+      u.last_run_status || "-",
+      st.music_root || "-",
+    ].forEach((val) => {
+      const td = document.createElement("td");
+      td.textContent = val;
+      tr.appendChild(td);
+    });
+    tr.addEventListener("click", () => fillAdminUser(u, st));
+    uTbl.appendChild(tr);
   });
-  document.getElementById("admin-users-wrap").innerHTML = uHtml + "</table>";
-  let jHtml = '<table class="admin-tbl"><tr><th>ID</th><th>User</th><th>Type</th><th>Status</th></tr>';
-  (d.jobs || []).slice(0, 10).forEach((j) => {
-    jHtml += `<tr><td>${j.job_id}</td><td>${j.username}</td><td>${j.job_type}</td><td>${j.status}</td></tr>`;
+  usersWrap.replaceChildren(uTbl);
+
+  const jobsWrap = document.getElementById("admin-jobs-wrap");
+  const jTbl = buildAdminTable(["ID", "User", "Type", "Status"]);
+  (d.jobs || []).slice(0, 15).forEach((j) => {
+    const tr = document.createElement("tr");
+    [j.job_id, j.username, j.job_type, j.status].forEach((val) => {
+      const td = document.createElement("td");
+      td.textContent = String(val || "");
+      tr.appendChild(td);
+    });
+    jTbl.appendChild(tr);
   });
-  document.getElementById("admin-jobs-wrap").innerHTML = jHtml + "</table>";
+  jobsWrap.replaceChildren(jTbl);
 }
 
-function fillAdminUser(u, sso, act, q, mr, dd, vd, vad) {
-  document.getElementById("adm-u").value = u;
-  document.getElementById("adm-sso").checked = Boolean(sso);
-  document.getElementById("adm-active").checked = Boolean(act);
-  document.getElementById("adm-quota").value = q;
-  document.getElementById("adm-mr").value = mr;
-  document.getElementById("adm-dd").value = dd;
-  document.getElementById("adm-vd").value = vd;
-  document.getElementById("adm-vad").value = vad;
+function prefillAdminUserNcIfChecked() {
+  if (!document.getElementById("adm-nc").checked) return;
+  const globCmd = (document.getElementById("glob-nc-cmd").value || "").trim();
+  const cmdEl = document.getElementById("adm-nc-cmd");
+  if (cmdEl && !cmdEl.value.trim() && globCmd) {
+    cmdEl.value = globCmd;
+  }
+  [
+    ["adm-nc-m", "adm-mr"],
+    ["adm-nc-d", "adm-dd"],
+    ["adm-nc-v", "adm-vd"],
+    ["adm-nc-va", "adm-vad"],
+  ].forEach(([ncId, dirId]) => {
+    const ncEl = document.getElementById(ncId);
+    const dirEl = document.getElementById(dirId);
+    if (ncEl && !ncEl.value.trim() && dirEl && dirEl.value.trim()) {
+      ncEl.value = deriveNextcloudPath(dirEl.value, "");
+    }
+  });
+}
+
+document.getElementById("adm-nc").addEventListener("change", prefillAdminUserNcIfChecked);
+
+function fillAdminUser(u, st) {
+  document.getElementById("adm-u").value = u.username;
+  document.getElementById("adm-sso").checked = Boolean(u.sso_enabled);
+  document.getElementById("adm-active").checked = Boolean(u.service_active);
+  document.getElementById("adm-quota").value = u.quota_gb;
+  document.getElementById("adm-mr").value = st.music_root || "";
+  document.getElementById("adm-dd").value = st.discovery_dir || "";
+  document.getElementById("adm-vd").value = st.various_dir || "";
+  document.getElementById("adm-vad").value = st.various_albums_dir || "";
+  document.getElementById("adm-nc").checked = Boolean(st.nextcloud_enabled);
+  document.getElementById("adm-nc-cmd").value = st.nc_occ_cmd || "";
+  document.getElementById("adm-nc-m").value = st.nc_path_music || "";
+  document.getElementById("adm-nc-d").value = st.nc_path_discovery || "";
+  document.getElementById("adm-nc-v").value = st.nc_path_various || "";
+  document.getElementById("adm-nc-va").value = st.nc_path_various_albums || "";
 }
 
 async function toggleDebugMode() {
@@ -749,8 +1111,11 @@ async function runDiagnostics() {
 document.getElementById("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errEl = document.getElementById("login-err");
+  const passEl = document.getElementById("nd-pass");
   errEl.textContent = "";
-  const res = await fetch("./api/auth/login", { method: "POST", body: new FormData(e.target) });
+  const fd = new FormData(e.target);
+  passEl.value = "";
+  const res = await fetch("./api/auth/login", { method: "POST", body: fd });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.token) {
     errEl.textContent = data.detail || t("login_failed");
@@ -764,13 +1129,14 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
 
 document.getElementById("reauthForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const res = await apiFetch("./api/navidrome/reauth", { method: "POST", body: new FormData(e.target) });
+  const fd = new FormData(e.target);
+  document.getElementById("reauth-pass").value = "";
+  const res = await apiFetch("./api/navidrome/reauth", { method: "POST", body: fd });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
     alert(data.detail || t("login_failed"));
     return;
   }
-  document.getElementById("reauth-pass").value = "";
   document.getElementById("reauth-banner").style.display = "none";
   loadConfig();
 });
@@ -784,8 +1150,8 @@ document.getElementById("dlForm").addEventListener("submit", async (e) => {
     return;
   }
   const box = document.getElementById("zipBox");
+  activeDownloadJob = { id: data.job_id, target: data.target };
   if (data.target === "zip") {
-    activeZipJob = data.job_id;
     box.textContent = t("zip_building") + data.job_id + ")...";
   } else {
     box.textContent = t("job_started") + data.job_id + ` (${data.provider || ""}).`;
@@ -802,6 +1168,7 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
   if (!document.getElementById("prof-weekly").checked) {
     fd.set("weekly_playlists_enabled", "0");
   }
+  document.getElementById("prof-lb-token").value = "";
   const res = await apiFetch("./api/user/profile", { method: "POST", body: fd });
   const data = await res.json().catch(() => ({}));
   alert(data.ok ? "Profile saved" : (data.detail || "Error"));
@@ -811,24 +1178,83 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
 document.getElementById("storageForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!confirm("Confirm creating/configuring DailyDiscovery, Various, Various Albums (1775)?")) return;
+  const ncChecked = document.getElementById("st-nc").checked;
+  if (ncChecked) {
+    prefillNextcloudFieldsIfChecked();
+  }
   const fd = new FormData(e.target);
-  if (!document.getElementById("st-nc").checked) {
+  if (!ncChecked) {
     fd.set("nextcloud_enabled", "0");
   }
-  const res = await apiFetch("./api/user/storage/confirm", { method: "POST", body: fd });
+  const submitBtn = document.getElementById("btn-confirm-storage");
+  submitBtn.disabled = true;
+  renderStorageProgress({ status: "running", step: "validating", percent: 12, completed: [] }, ncChecked);
+
+  const pollTimer = setInterval(async () => {
+    try {
+      const pr = await apiFetch("./api/user/storage/progress");
+      if (pr.ok) {
+        const pst = await pr.json();
+        if (pst.status && pst.status !== "idle") {
+          renderStorageProgress(pst, ncChecked);
+        }
+      }
+    } catch (_) {}
+  }, 250);
+
+  try {
+    const res = await apiFetch("./api/user/storage/confirm", { method: "POST", body: fd });
+    const data = await res.json().catch(() => ({}));
+    clearInterval(pollTimer);
+    if (res.ok && data.ok) {
+      const doneSteps = ["validating", "creating_dirs", "setting_perms"];
+      if (ncChecked) doneSteps.push("scanning_nc");
+      doneSteps.push("saving_db");
+      renderStorageProgress({ status: "done", step: "done", percent: 100, completed: doneSteps, detail: data.message || "" }, ncChecked);
+      loadConfig();
+    } else {
+      const prFinal = await apiFetch("./api/user/storage/progress").then((r) => r.json()).catch(() => ({}));
+      renderStorageProgress({
+        status: "error",
+        step: prFinal.step || "validating",
+        percent: 100,
+        completed: prFinal.completed || [],
+        detail: data.detail || data.message || "Error",
+      }, ncChecked);
+    }
+  } finally {
+    clearInterval(pollTimer);
+    submitBtn.disabled = false;
+  }
+});
+
+document.getElementById("globalNcForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  if (!document.getElementById("glob-nc-en").checked) {
+    fd.set("enabled", "0");
+  }
+  const res = await apiFetch("./api/admin/nextcloud/global", { method: "POST", body: fd });
   const data = await res.json().catch(() => ({}));
-  alert(data.message || data.detail || (data.ok ? "OK" : "Error"));
+  alert(data.ok ? "Global Nextcloud OCC saved" : (data.detail || "Error"));
   loadConfig();
+  loadAdminOverview();
 });
 
 document.getElementById("adminUserForm").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (document.getElementById("adm-nc").checked) {
+    prefillAdminUserNcIfChecked();
+  }
   const fd = new FormData(e.target);
   if (!document.getElementById("adm-sso").checked) {
     fd.set("sso_enabled", "0");
   }
   if (!document.getElementById("adm-active").checked) {
     fd.set("service_active", "0");
+  }
+  if (!document.getElementById("adm-nc").checked) {
+    fd.set("nextcloud_enabled", "0");
   }
   ["music_root", "discovery_dir", "various_dir", "various_albums_dir"].forEach((k) => {
     if (!String(fd.get(k) || "").trim()) {
@@ -840,6 +1266,9 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
   alert(data.ok ? "User updated" : (data.detail || "Error"));
   loadAdminOverview();
 });
+
+document.getElementById("login-submit-btn").disabled = false;
+document.getElementById("reauth-submit-btn").disabled = false;
 
 async function copyLogs() {
   const text = document.getElementById("logs").textContent || "";
@@ -875,6 +1304,7 @@ function downloadLogs() {
 const WIN_POS_KEY = "dd_win_pos";
 
 function saveWindowPositions() {
+  if (currentTheme !== "retro") return;
   const pos = {};
   ["main-window", "logs-window"].forEach((id) => {
     const el = document.getElementById(id);
@@ -888,7 +1318,7 @@ function saveWindowPositions() {
 }
 
 function restoreWindowPositions() {
-  if (window.innerWidth <= 720) return;
+  if (currentTheme !== "retro" || window.innerWidth <= 720) return;
   let pos = {};
   try {
     pos = JSON.parse(localStorage.getItem(WIN_POS_KEY) || "{}");
@@ -910,7 +1340,7 @@ let dragOffsetY = 0;
 
 document.querySelectorAll(".window-header").forEach((header) => {
   header.addEventListener("mousedown", (e) => {
-    if (e.target.classList.contains("win-btn") || window.innerWidth <= 720) return;
+    if (currentTheme !== "retro" || e.target.classList.contains("win-btn") || window.innerWidth <= 720) return;
     const winId = header.getAttribute("data-target");
     const win = document.getElementById(winId);
     if (!win) return;
@@ -923,7 +1353,7 @@ document.querySelectorAll(".window-header").forEach((header) => {
 });
 
 document.addEventListener("mousemove", (e) => {
-  if (!activeDrag) return;
+  if (!activeDrag || currentTheme !== "retro") return;
   const maxX = Math.max(0, window.innerWidth - activeDrag.offsetWidth);
   const maxY = Math.max(0, window.innerHeight - activeDrag.offsetHeight - 30);
   activeDrag.style.left = Math.max(0, Math.min(e.clientX - dragOffsetX, maxX)) + "px";

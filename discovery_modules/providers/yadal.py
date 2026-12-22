@@ -18,8 +18,14 @@ from urllib.parse import urlencode
 from discovery_modules.config import SCRIPT_DIR, env_int, env_str
 from discovery_modules.db import get_setting, get_user, set_setting
 from discovery_modules.i18n import tr
-from discovery_modules.logger import log_debug, log_msg
-from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery
+from discovery_modules.logger import log_msg
+from discovery_modules.providers.base import (
+    BaseProvider,
+    DownloadResult,
+    TrackQuery,
+    is_valid_audio_file,
+    run_streaming_command,
+)
 from discovery_modules.security import (
     ephemeral_decrypted_file,
     get_user_state_dir,
@@ -290,51 +296,64 @@ class YadalProvider(BaseProvider):
             log_msg(tr("dry_run", artist=query.artist, title=query.title, cmd=f"{bin_path} download --output {outdir} {tidal_url}", sess=""), user=username)
             return DownloadResult(ok=False, failed=False, not_found=False, provider=self.name)
 
-        before = {p.resolve() for p in outdir.rglob("*") if p.is_file()}
+        before = {p.resolve() for p in outdir.rglob("*") if is_valid_audio_file(p)}
         log_msg(tr("yadal_dl", artist=query.artist, title=query.title, url=tidal_url, sess="", outdir=outdir), user=username)
         try:
             with self._session_ctx(session_file, username) as sess_arg:
                 cmd = [bin_path, "download"] + (["--session-file", sess_arg] if sess_arg else []) + ["--output", str(outdir), tidal_url]
-                proc = subprocess.run(
+                rc, _, timed_out = run_streaming_command(
                     cmd,
-                    cwd=str(outdir),
+                    cwd=outdir,
                     env=self._build_env("single"),
-                    capture_output=True,
-                    text=True,
                     timeout=env_int("YADAL_TIMEOUT_SEC", 120),
+                    username=username,
                 )
-        except subprocess.TimeoutExpired:
-            return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
         except OSError as exc:
             return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
 
-        for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
-            if line.strip():
-                log_msg(line.strip(), level="DL_RAW", user=username)
+        if timed_out:
+            return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
+        if rc != 0:
+            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={rc}")
 
-        if proc.returncode != 0:
-            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={proc.returncode}")
-
-        after = {p.resolve() for p in outdir.rglob("*") if p.is_file()}
-        return DownloadResult(ok=True, provider=self.name, downloaded_files=sorted(after - before))
+        after = {p.resolve() for p in outdir.rglob("*") if is_valid_audio_file(p)}
+        new_files = sorted(after - before)
+        if not new_files:
+            log_msg(f"[yadal] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
+            return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
+        return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
 
     def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
         dest = (outdir / re.sub(r'[\\/:*?"<>|]+', " ", folder_name).strip(" .")) if folder_name.strip() else outdir
         dest.mkdir(parents=True, exist_ok=True)
         session_file = self._pick_session(username)
         bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+
+        started_at = time.time()
+        before = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
         try:
             with self._session_ctx(session_file, username) as sess_arg:
                 cmd = [bin_path, "download"] + (["--session-file", sess_arg] if sess_arg else []) + ["--output", str(dest), url]
-                proc = subprocess.run(cmd, cwd=str(dest), env=self._build_env(target_mode), capture_output=True, text=True, timeout=900)
-        except (subprocess.TimeoutExpired, OSError) as exc:
+                rc, output, timed_out = run_streaming_command(
+                    cmd,
+                    cwd=dest,
+                    env=self._build_env(target_mode),
+                    timeout=900,
+                    username=username,
+                )
+        except OSError as exc:
             return False, str(exc)
 
-        for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
-            if line.strip():
-                log_msg(line.strip(), level="DL_RAW", user=username)
-        if proc.returncode != 0:
-            return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        if timed_out:
+            return False, "timeout (900s)"
+        if rc != 0:
+            return False, output.strip() or f"rc={rc}"
+
+        after = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
+        new_files = after - before
+        fresh_existing = [p for p in after if p.stat().st_mtime >= started_at - 2.0]
+        if not new_files and not (target_mode != "zip" and fresh_existing):
+            return False, "No audio files were downloaded"
         return True, "ok"
 
 

@@ -9,23 +9,25 @@ import sys
 import threading
 import time
 import urllib.request
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
-import zipfile
 
 from discovery_modules.config import SCRIPT_DIR, STATE_DIR, env_str
 from discovery_modules.db import (
     claim_next_job,
     cleanup_expired_zip_jobs,
+    cleanup_old_jobs,
     finish_job,
+    get_conn,
     get_user,
     get_user_storage,
     init_db,
     mark_interrupted_jobs,
 )
-from discovery_modules.i18n import tr
-from discovery_modules.logger import log_debug, log_msg
+from discovery_modules.i18n import lang_context, tr
+from discovery_modules.logger import log_msg
 from discovery_modules.providers import get_provider
 from discovery_modules.storage import AUDIO_EXTS, run_nextcloud_scan_for_user
 
@@ -99,6 +101,22 @@ def _admin_start_scan() -> None:
         urllib.request.urlopen(f"{nd_url}/rest/startScan?{params}", timeout=15).read()
 
 
+def _cleanup_orphan_zip_dirs() -> None:
+    if not ZIP_ROOT.is_dir():
+        return
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT job_id, status FROM jobs_queue").fetchall()
+        active_ids = {str(r["job_id"]) for r in rows if r["status"] in ("queued", "running", "ready", "downloading")}
+    finally:
+        conn.close()
+    for p in ZIP_ROOT.iterdir():
+        if p.is_dir() and p.name not in active_ids:
+            with contextlib.suppress(OSError):
+                if (time.time() - p.stat().st_mtime) > 120:
+                    shutil.rmtree(p, ignore_errors=True)
+
+
 def _exec_discovery_job(job: dict, payload: dict) -> dict:
     username = job["username"]
     is_init = bool(payload.get("init"))
@@ -115,11 +133,13 @@ def _exec_discovery_job(job: dict, payload: dict) -> dict:
     log_msg(tr("web_dd_start", label="daily_discovery --init" if is_init else "daily_discovery", user=username), user=username)
     proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), capture_output=True, text=True, timeout=3600)
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
-        log_debug(f"daily_discovery subprocess output: {err}", user=username)
-        raise RuntimeError(f"daily_discovery exited with code {proc.returncode}: {err[-300:]}")
+        full_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        for line in full_err.splitlines():
+            if line.strip():
+                log_msg(line.strip(), level="DL_RAW", user=username)
+        raise RuntimeError(f"daily_discovery exited with code {proc.returncode}")
     log_msg(tr("web_dd_done", label="daily_discovery --init" if is_init else "daily_discovery", user=username), user=username)
-    return {"ok": True}
+    return {"status": "done", "ok": True}
 
 
 def _exec_provider_download(job: dict, payload: dict) -> dict:
@@ -179,12 +199,22 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 "ticket_exp": time.time() + 600,
             }
 
+        scan_ok = True
         if storage.get("nextcloud_enabled") and nc_rel:
-            run_nextcloud_scan_for_user(storage, [nc_rel], tag=f"DL {job_id}", username=username)
+            scan_ok = run_nextcloud_scan_for_user(storage, [nc_rel], tag=f"DL {job_id}", username=username)
 
         u = get_user(username)
         if u and u.get("is_admin"):
             _admin_start_scan()
+
+        if not scan_ok:
+            log_msg(tr("dl_scan_failed"), level="WARN", user=username)
+            return {
+                "status": "done_scan_failed",
+                "scan_failed": True,
+                "scope": target,
+                "nc_paths": [nc_rel],
+            }
 
         log_msg(tr("web_yadal_done", job=job_id), user=username)
         return {"status": "done"}
@@ -225,7 +255,9 @@ def _worker_loop() -> None:
     last_cleanup = 0.0
     while True:
         if time.time() - last_cleanup > 60.0:
-            cleanup_expired_zip_jobs()
+            cleanup_expired_zip_jobs(ZIP_ROOT)
+            cleanup_old_jobs()
+            _cleanup_orphan_zip_dirs()
             last_cleanup = time.time()
 
         job = claim_next_job()
@@ -238,6 +270,8 @@ def _worker_loop() -> None:
         username = job["username"]
         job_type = job["job_type"]
         payload = json.loads(job.get("payload_json") or "{}")
+        user_obj = get_user(username) or {}
+        user_lang = user_obj.get("ui_lang") or None
 
         with _CURRENT_JOB_LOCK:
             _CURRENT_JOB.update({
@@ -248,17 +282,19 @@ def _worker_loop() -> None:
                 "started_at": time.time(),
             })
         try:
-            if job_type == "discovery_run":
-                res = _exec_discovery_job(job, payload)
-            elif job_type == "provider_download":
-                res = _exec_provider_download(job, payload)
-            elif job_type == "nextcloud_scan":
-                res = _exec_nextcloud_scan(job, payload)
-            else:
-                raise RuntimeError(f"Unknown job_type: {job_type}")
-            finish_job(job_id, res.get("status", "done"), result=res)
+            with lang_context(user_lang):
+                if job_type == "discovery_run":
+                    res = _exec_discovery_job(job, payload)
+                elif job_type == "provider_download":
+                    res = _exec_provider_download(job, payload)
+                elif job_type == "nextcloud_scan":
+                    res = _exec_nextcloud_scan(job, payload)
+                else:
+                    raise RuntimeError(f"Unknown job_type: {job_type}")
+                finish_job(job_id, res.get("status", "done"), result=res)
         except Exception as exc:
-            log_msg(f"[JOB {job_id}] Failed: {exc}", level="ERROR", user=username, exc=exc)
+            with lang_context(user_lang):
+                log_msg(f"[JOB {job_id}] Failed: {exc}", level="ERROR", user=username, exc=exc)
             finish_job(job_id, "error", error=str(exc))
         finally:
             with _CURRENT_JOB_LOCK:
@@ -277,6 +313,8 @@ def ensure_worker_started() -> None:
         if not _WORKER_STARTED:
             init_db()
             mark_interrupted_jobs()
+            cleanup_expired_zip_jobs(ZIP_ROOT)
+            _cleanup_orphan_zip_dirs()
             threading.Thread(target=_worker_loop, daemon=True, name="dd-worker").start()
             _WORKER_STARTED = True
 

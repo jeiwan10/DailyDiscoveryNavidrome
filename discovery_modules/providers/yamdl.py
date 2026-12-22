@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import contextlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -10,7 +11,14 @@ from pathlib import Path
 
 from discovery_modules.config import env_int, env_str
 from discovery_modules.logger import log_msg
-from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery
+from discovery_modules.providers.base import (
+    AUDIO_EXTS,
+    BaseProvider,
+    DownloadResult,
+    TrackQuery,
+    is_valid_audio_file,
+    run_streaming_command,
+)
 from discovery_modules.security import decrypt_secret, encrypt_secret, get_user_state_dir
 
 _YM_AUTH_FLOWS: dict[str, dict] = {}
@@ -96,14 +104,43 @@ def _probe_tags(fp: Path) -> dict:
     return {}
 
 
+def _reserve_unique_destination(dst_dir: Path, base_stem: str, suffix: str) -> Path:
+    """
+    Atomically reserves a non-existing target file path using O_CREAT | O_EXCL
+    so concurrent or same-second files with identical tags never overwrite each other.
+    """
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    candidates = [dst_dir / f"{base_stem}{suffix}"]
+    for idx in range(1, 10000):
+        candidates.append(dst_dir / f"{base_stem}_{idx}{suffix}")
+
+    for cand in candidates:
+        try:
+            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
+            os.close(fd)
+            return cand
+        except FileExistsError:
+            continue
+
+    while True:
+        cand = dst_dir / f"{base_stem}_{int(time.time())}_{os.urandom(3).hex()}{suffix}"
+        try:
+            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
+            os.close(fd)
+            return cand
+        except FileExistsError:
+            continue
+
+
 def _organize_yamdl_stage(stage_dir: Path, outdir: Path, target_mode: str, folder_name: str = "") -> list[Path]:
     for junk in stage_dir.rglob("dl_logs.txt"):
         with contextlib.suppress(OSError):
             junk.unlink()
-    audio_exts = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
-    files = [p for p in stage_dir.rglob("*") if p.is_file() and p.suffix.lower() in audio_exts]
+
+    files = [p for p in sorted(stage_dir.rglob("*")) if p.is_file() and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size > 0]
     moved: list[Path] = []
     custom_dir = _clean_part(folder_name, "") if folder_name.strip() else ""
+
     for src in files:
         tags = _probe_tags(src)
         artist = _clean_part(tags.get("album_artist") or tags.get("artist") or "", "Unknown Artist")
@@ -114,23 +151,27 @@ def _organize_yamdl_stage(stage_dir: Path, outdir: Path, target_mode: str, folde
 
         if custom_dir:
             dst_dir = outdir / custom_dir
-            dst_name = f"{trk_prefix}{artist} - {title}{src.suffix}"
+            base_stem = f"{trk_prefix}{artist} - {title}"
         elif target_mode in ("various", "single"):
             dst_dir = outdir
-            dst_name = f"{artist} - {title}{src.suffix}"
+            base_stem = f"{artist} - {title}"
         elif target_mode in ("various_albums", "zip", "album"):
             dst_dir = outdir / f"{artist} - {album}"
-            dst_name = f"{trk_prefix}{title}{src.suffix}"
+            base_stem = f"{trk_prefix}{title}"
         else:
             dst_dir = outdir / artist / f"{artist} - {album}"
-            dst_name = f"{trk_prefix}{title}{src.suffix}"
+            base_stem = f"{trk_prefix}{title}"
 
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        dst = dst_dir / dst_name
-        if dst.exists():
-            dst = dst_dir / f"{dst.stem}_{int(time.time())}{src.suffix}"
-        shutil.move(str(src), str(dst))
-        moved.append(dst.resolve())
+        dst = _reserve_unique_destination(dst_dir, base_stem, src.suffix)
+        try:
+            shutil.move(str(src), str(dst))
+        except Exception:
+            with contextlib.suppress(OSError):
+                if dst.exists() and dst.stat().st_size == 0:
+                    dst.unlink()
+            raise
+        if is_valid_audio_file(dst):
+            moved.append(dst.resolve())
     return moved
 
 
@@ -188,7 +229,7 @@ class YamdlProvider(BaseProvider):
             log_msg(f"[DRY-RUN] yamdl: {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
             return DownloadResult(ok=False, provider=self.name)
 
-        stage = outdir / f".yamdl_stage_{int(time.time())}"
+        stage = outdir / f".yamdl_stage_{int(time.time())}_{os.getpid()}"
         stage.mkdir(parents=True, exist_ok=True)
         try:
             cmd = [bin_path, "download", "--token", token, "--link", url, "--format", fmt, "--output", str(stage)]
@@ -197,18 +238,24 @@ class YamdlProvider(BaseProvider):
                 cmd.extend(["--proxy", proxy])
             log_msg(f"yamdl: {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
             try:
-                proc = subprocess.run(cmd, cwd=str(stage), capture_output=True, text=True, timeout=env_int("YADAL_TIMEOUT_SEC", 120))
-            except subprocess.TimeoutExpired:
-                return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
+                rc, _, timed_out = run_streaming_command(
+                    cmd,
+                    cwd=stage,
+                    timeout=env_int("YADAL_TIMEOUT_SEC", 120),
+                    username=username,
+                )
             except OSError as exc:
                 return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
 
-            for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
-                if line.strip():
-                    log_msg(line.strip(), level="DL_RAW", user=username)
-            if proc.returncode != 0:
-                return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={proc.returncode}")
+            if timed_out:
+                return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
+            if rc != 0:
+                return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={rc}")
+
             moved = _organize_yamdl_stage(stage, outdir, "various")
+            if not moved:
+                log_msg(f"[yamdl] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
+                return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
             return DownloadResult(ok=True, provider=self.name, downloaded_files=moved)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -220,7 +267,7 @@ class YamdlProvider(BaseProvider):
         bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
         fmt = env_str("YAMDL_FORMAT", "flac")
         outdir.mkdir(parents=True, exist_ok=True)
-        stage = outdir / f".yamdl_stage_{int(time.time())}"
+        stage = outdir / f".yamdl_stage_{int(time.time())}_{os.getpid()}"
         stage.mkdir(parents=True, exist_ok=True)
         try:
             cmd = [bin_path, "download", "--token", token, "--link", url, "--format", fmt, "--output", str(stage)]
@@ -228,16 +275,23 @@ class YamdlProvider(BaseProvider):
             if proxy:
                 cmd.extend(["--proxy", proxy])
             try:
-                proc = subprocess.run(cmd, cwd=str(stage), capture_output=True, text=True, timeout=900)
-            except (subprocess.TimeoutExpired, OSError) as exc:
+                rc, output, timed_out = run_streaming_command(
+                    cmd,
+                    cwd=stage,
+                    timeout=900,
+                    username=username,
+                )
+            except OSError as exc:
                 return False, str(exc)
 
-            for line in ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines():
-                if line.strip():
-                    log_msg(line.strip(), level="DL_RAW", user=username)
-            if proc.returncode != 0:
-                return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
-            _organize_yamdl_stage(stage, outdir, target_mode, folder_name=folder_name)
+            if timed_out:
+                return False, "timeout (900s)"
+            if rc != 0:
+                return False, output.strip() or f"rc={rc}"
+
+            moved = _organize_yamdl_stage(stage, outdir, target_mode, folder_name=folder_name)
+            if not moved:
+                return False, "No audio files were downloaded"
             return True, "ok"
         finally:
             shutil.rmtree(stage, ignore_errors=True)

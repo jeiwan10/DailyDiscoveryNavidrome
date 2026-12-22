@@ -2,19 +2,20 @@
 import contextlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
-from discovery_modules.config import DB_FILE, SCRIPT_DIR, STATE_DIR, env_float, env_str
+from discovery_modules.config import DB_FILE, SCRIPT_DIR, STATE_DIR, env_float, env_int, env_str
+from discovery_modules.logger import log_msg
 from discovery_modules.security import (
     decrypt_secret,
     encrypt_secret,
     get_user_state_dir,
     legacy_safe_username,
-    safe_username,
     write_encrypted_bytes,
 )
 
@@ -67,6 +68,8 @@ def init_db() -> None:
                 quota_gb REAL NOT NULL DEFAULT 5.0,
                 provider_priority_json TEXT NOT NULL DEFAULT '["yadal","yamdl","gamdl"]',
                 weekly_playlists_enabled INTEGER NOT NULL DEFAULT 1,
+                ui_lang TEXT NOT NULL DEFAULT '',
+                ui_theme TEXT NOT NULL DEFAULT '',
                 last_run_at REAL NOT NULL DEFAULT 0.0,
                 last_run_status TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL DEFAULT 0.0
@@ -156,9 +159,14 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs_queue(status, created_at);
             """
         )
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(managed_files)").fetchall()}
-        if "target_path" not in cols:
+        mf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(managed_files)").fetchall()}
+        if "target_path" not in mf_cols:
             conn.execute("ALTER TABLE managed_files ADD COLUMN target_path TEXT NOT NULL DEFAULT '';")
+        u_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "ui_lang" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN ui_lang TEXT NOT NULL DEFAULT '';")
+        if "ui_theme" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN ui_theme TEXT NOT NULL DEFAULT '';")
     finally:
         conn.close()
 
@@ -172,13 +180,16 @@ def get_setting(key: str, default: str = "") -> str:
         conn.close()
 
 
-def set_setting(key: str, value: str) -> None:
-    with db_tx() as conn:
-        conn.execute(
-            "INSERT INTO app_settings(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, value),
-        )
+def set_setting(key: str, value: str, *, conn: sqlite3.Connection | None = None) -> None:
+    sql = (
+        "INSERT INTO app_settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    )
+    if conn is not None:
+        conn.execute(sql, (key, value))
+        return
+    with db_tx() as tx_conn:
+        tx_conn.execute(sql, (key, value))
 
 
 def ensure_user(
@@ -188,20 +199,22 @@ def ensure_user(
     sso_enabled: bool | None = None,
     nd_token: str | None = None,
     nd_salt: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict:
     now = time.time()
     default_quota = env_float("DEFAULT_USER_QUOTA_GB", 5.0)
     default_prio = json.dumps([p.strip() for p in env_str("PROVIDER_PRIORITY", "yadal,yamdl,gamdl").split(",") if p.strip()])
-    with db_tx() as conn:
-        row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+
+    def _run(c: sqlite3.Connection) -> dict:
+        row = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
         if not row:
-            conn.execute(
+            c.execute(
                 """
                 INSERT INTO users(
                     username, is_admin, sso_enabled, service_active,
                     lb_user, lb_token_enc, nd_token_enc, nd_salt_enc,
-                    quota_gb, provider_priority_json, weekly_playlists_enabled, created_at
-                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, 1, ?)
+                    quota_gb, provider_priority_json, weekly_playlists_enabled, ui_lang, ui_theme, created_at
+                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, 1, '', '', ?)
                 """,
                 (
                     username,
@@ -215,7 +228,7 @@ def ensure_user(
                     now,
                 ),
             )
-            conn.execute(
+            c.execute(
                 "INSERT OR IGNORE INTO user_storage(username, updated_at) VALUES (?, ?)",
                 (username, now),
             )
@@ -236,9 +249,14 @@ def ensure_user(
                 params.append(encrypt_secret(nd_salt, username))
             if updates:
                 params.append(username)
-                conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
-        row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+                c.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
+        row = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
         return dict(row)
+
+    if conn is not None:
+        return _run(conn)
+    with db_tx() as tx_conn:
+        return _run(tx_conn)
 
 
 def get_user(username: str) -> dict | None:
@@ -252,6 +270,8 @@ def get_user(username: str) -> dict | None:
         d["nd_token"] = decrypt_secret(d.get("nd_token_enc") or "", username)
         d["nd_salt"] = decrypt_secret(d.get("nd_salt_enc") or "", username)
         d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
+        d["ui_lang"] = (d.get("ui_lang") or "").strip()
+        d["ui_theme"] = (d.get("ui_theme") or "").strip()
         with contextlib.suppress(Exception):
             d["provider_priority"] = json.loads(d.get("provider_priority_json") or '["yadal","yamdl","gamdl"]')
         if not isinstance(d.get("provider_priority"), list):
@@ -269,6 +289,8 @@ def list_users() -> list[dict]:
         for r in rows:
             d = dict(r)
             d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
+            d["ui_lang"] = (d.get("ui_lang") or "").strip()
+            d["ui_theme"] = (d.get("ui_theme") or "").strip()
             out.append(d)
         return out
     finally:
@@ -285,8 +307,11 @@ def update_user_profile(
     weekly_playlists_enabled: bool | None = None,
     quota_gb: float | None = None,
     sso_enabled: bool | None = None,
+    ui_lang: str | None = None,
+    ui_theme: str | None = None,
     last_run_at: float | None = None,
     last_run_status: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> None:
     updates: list[str] = []
     params: list[object] = []
@@ -311,6 +336,12 @@ def update_user_profile(
     if sso_enabled is not None:
         updates.append("sso_enabled=?")
         params.append(1 if sso_enabled else 0)
+    if ui_lang is not None:
+        updates.append("ui_lang=?")
+        params.append(ui_lang.strip().lower())
+    if ui_theme is not None:
+        updates.append("ui_theme=?")
+        params.append(ui_theme.strip().lower())
     if last_run_at is not None:
         updates.append("last_run_at=?")
         params.append(float(last_run_at))
@@ -320,8 +351,11 @@ def update_user_profile(
     if not updates:
         return
     params.append(username)
-    with db_tx() as conn:
+    if conn is not None:
         conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
+        return
+    with db_tx() as tx_conn:
+        tx_conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
 
 
 def get_user_storage(username: str) -> dict:
@@ -333,7 +367,7 @@ def get_user_storage(username: str) -> dict:
         conn.close()
 
 
-def upsert_user_storage(username: str, **fields: object) -> None:
+def upsert_user_storage(username: str, *, conn: sqlite3.Connection | None = None, **fields: object) -> None:
     allowed = {
         "music_root", "discovery_dir", "various_dir", "various_albums_dir",
         "nextcloud_enabled", "nc_occ_cmd", "nc_path_music", "nc_path_discovery",
@@ -345,12 +379,15 @@ def upsert_user_storage(username: str, **fields: object) -> None:
     vals = [username] + list(clean.values())
     placeholders = ", ".join(["?"] * len(cols))
     updates = ", ".join(f"{k}=excluded.{k}" for k in clean)
-    with db_tx() as conn:
-        conn.execute(
-            f"INSERT INTO user_storage({', '.join(cols)}) VALUES({placeholders}) "
-            f"ON CONFLICT(username) DO UPDATE SET {updates}",
-            vals,
-        )
+    sql = (
+        f"INSERT INTO user_storage({', '.join(cols)}) VALUES({placeholders}) "
+        f"ON CONFLICT(username) DO UPDATE SET {updates}"
+    )
+    if conn is not None:
+        conn.execute(sql, vals)
+        return
+    with db_tx() as tx_conn:
+        tx_conn.execute(sql, vals)
 
 
 def get_mb_cache_bulk(mbids: list[str]) -> dict[str, dict]:
@@ -528,6 +565,38 @@ def enqueue_job(job_id: str, username: str, job_type: str, payload: dict) -> Non
         )
 
 
+def enqueue_job_with_limits(
+    job_id: str,
+    username: str,
+    job_type: str,
+    payload: dict,
+    *,
+    max_total: int | None = None,
+    max_per_user: int | None = None,
+) -> tuple[bool, str, int]:
+    total_cap = env_int("MAX_QUEUE_TOTAL", 50) if max_total is None else max_total
+    user_cap = env_int("MAX_QUEUE_PER_USER", 10) if max_per_user is None else max_per_user
+    with db_tx() as conn:
+        if total_cap > 0:
+            tot_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE status IN ('queued', 'running')"
+            ).fetchone()
+            if tot_row and int(tot_row["c"]) >= total_cap:
+                return False, "total", total_cap
+        if user_cap > 0:
+            usr_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE username=? AND status IN ('queued', 'running')",
+                (username,),
+            ).fetchone()
+            if usr_row and int(usr_row["c"]) >= user_cap:
+                return False, "user", user_cap
+        conn.execute(
+            "INSERT INTO jobs_queue(job_id, username, job_type, payload_json, status, created_at) VALUES(?, ?, ?, ?, 'queued', ?)",
+            (job_id, username, job_type, json.dumps(payload, ensure_ascii=False), time.time()),
+        )
+        return True, "", 0
+
+
 def get_job(job_id: str) -> dict | None:
     conn = get_conn()
     try:
@@ -580,51 +649,181 @@ def finish_job(job_id: str, status: str, result: dict | None = None, error: str 
 def mark_interrupted_jobs() -> None:
     with db_tx() as conn:
         conn.execute(
-            "UPDATE jobs_queue SET status='interrupted', finished_at=?, error='Service restarted while job was running' "
-            "WHERE status='running'",
+            "UPDATE jobs_queue SET status='interrupted', finished_at=?, error='Service restarted while job was active' "
+            "WHERE status IN ('running', 'downloading')",
             (time.time(),),
         )
 
 
-def cleanup_expired_zip_jobs(ttl_default: int = 600) -> None:
+def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
     now = time.time()
     conn = get_conn()
     try:
-        rows = conn.execute("SELECT job_id, result_json FROM jobs_queue WHERE status='ready'").fetchall()
+        rows = conn.execute(
+            "SELECT job_id, status, result_json FROM jobs_queue "
+            "WHERE status IN ('ready', 'interrupted', 'error', 'cancelled', 'expired', 'downloaded')"
+        ).fetchall()
     finally:
         conn.close()
+
     for r in rows:
+        job_id = str(r["job_id"])
+        st = str(r["status"])
+        res: dict = {}
         with contextlib.suppress(Exception):
             res = json.loads(r["result_json"] or "{}")
+            if not isinstance(res, dict):
+                res = {}
+
+        jdir_str = str(res.get("job_dir") or "").strip()
+        jdir = Path(jdir_str) if jdir_str else (zip_root / job_id if zip_root else None)
+
+        if st == "ready":
             exp = float(res.get("ticket_exp") or 0.0)
-            if exp and now > exp:
-                jdir = res.get("job_dir")
-                if jdir:
+            zp = str(res.get("zip_path") or "").strip()
+            missing_file = bool(zp) and not Path(zp).is_file()
+            if (exp and now > exp) or missing_file:
+                if jdir and jdir.exists():
                     shutil.rmtree(jdir, ignore_errors=True)
-                finish_job(r["job_id"], "expired", result={"status": "expired"}, error="ZIP expired")
+                finish_job(job_id, "expired", result={"status": "expired"}, error="ZIP expired")
+        else:
+            if jdir and jdir.exists():
+                shutil.rmtree(jdir, ignore_errors=True)
+            if jdir_str or res.get("zip_path") or res.get("ticket"):
+                cleaned = dict(res)
+                cleaned.pop("job_dir", None)
+                cleaned.pop("zip_path", None)
+                cleaned.pop("ticket", None)
+                with db_tx() as wconn:
+                    wconn.execute(
+                        "UPDATE jobs_queue SET result_json=? WHERE job_id=?",
+                        (json.dumps(cleaned, ensure_ascii=False), job_id),
+                    )
 
 
-def _migrate_plaintext_sessions(admin_user: str) -> None:
+def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None = None) -> int:
+    hours = env_int("JOBS_RETENTION_HOURS", 168) if retention_hours is None else retention_hours
+    keep_max = env_int("JOBS_MAX_HISTORY", 500) if max_history is None else max_history
+    terminal = ("done", "done_scan_failed", "error", "cancelled", "expired", "downloaded", "interrupted")
+    placeholders = ",".join("?" for _ in terminal)
+    deleted = 0
+    with db_tx() as conn:
+        if hours > 0:
+            cutoff = time.time() - (hours * 3600)
+            cur = conn.execute(
+                f"DELETE FROM jobs_queue WHERE status IN ({placeholders}) AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
+                (*terminal, cutoff),
+            )
+            deleted += cur.rowcount or 0
+        if keep_max > 0:
+            cur2 = conn.execute(
+                f"""
+                DELETE FROM jobs_queue
+                WHERE status IN ({placeholders})
+                  AND job_id NOT IN (
+                      SELECT job_id FROM jobs_queue ORDER BY created_at DESC LIMIT ?
+                  )
+                """,
+                (*terminal, keep_max),
+            )
+            deleted += cur2.rowcount or 0
+    return deleted
+
+
+def _repair_and_parse_json(raw_text: str, expected: str) -> tuple[Any, str]:
+    """
+    Attempts strict JSON parse first, then best-effort structural repair.
+    expected: 'mb_cache' | 'blacklist' | 'dict'
+    Returns (data, status) where status in ('ok', 'repaired', 'corrupted').
+    """
+    stripped = raw_text.strip()
+    if not stripped:
+        return ({} if expected != "blacklist" else []), "ok"
+
+    try:
+        parsed = json.loads(stripped)
+        if expected == "blacklist" and isinstance(parsed, list):
+            return parsed, "ok"
+        if expected != "blacklist" and isinstance(parsed, dict):
+            return parsed, "ok"
+    except Exception:
+        pass
+
+    # 1. Try decoding leading valid JSON object/list (handles trailing garbage)
+    dec = json.JSONDecoder()
+    for start_ch in ("{" if expected != "blacklist" else "["):
+        idx = stripped.find(start_ch)
+        if idx != -1:
+            with contextlib.suppress(Exception):
+                obj, _ = dec.raw_decode(stripped[idx:])
+                if (expected == "blacklist" and isinstance(obj, list)) or (expected != "blacklist" and isinstance(obj, dict)):
+                    return obj, "repaired"
+
+    # 2. Recover individual entries from truncated/corrupted JSON
+    if expected == "mb_cache":
+        recovered: dict[str, dict] = {}
+        key_pat = re.compile(r'"([0-9a-fA-F-]{8,64})"\s*:\s*\{')
+        for m in key_pat.finditer(stripped):
+            mbid = m.group(1)
+            obj_start = m.end() - 1
+            with contextlib.suppress(Exception):
+                val, _ = dec.raw_decode(stripped[obj_start:])
+                if isinstance(val, dict) and val.get("artist") and val.get("title"):
+                    recovered[mbid] = val
+        if recovered:
+            return recovered, "repaired"
+
+    elif expected == "blacklist":
+        recovered_list: list[str] = []
+        pos = stripped.find("[")
+        if pos == -1:
+            pos = 0
+        for m in re.finditer(r'"((?:\\.|[^"\\])*)"', stripped[pos:]):
+            with contextlib.suppress(Exception):
+                s_val = json.loads(f'"{m.group(1)}"')
+                if isinstance(s_val, str) and s_val.strip():
+                    recovered_list.append(s_val.strip())
+        if recovered_list:
+            return recovered_list, "repaired"
+
+    elif expected == "dict":
+        # Try closing open braces from truncated end
+        open_idx = stripped.find("{")
+        if open_idx != -1:
+            chunk = stripped[open_idx:]
+            for cut in range(len(chunk), 1, -1):
+                if chunk[cut - 1] in ("}", "]", '"', "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"):
+                    for suffix in ("}", "}}", '"}', '"]}'):
+                        with contextlib.suppress(Exception):
+                            cand = json.loads(chunk[:cut].rstrip(", \r\n\t") + suffix)
+                            if isinstance(cand, dict) and cand:
+                                return cand, "repaired"
+                if len(chunk) - cut > 4096:
+                    break
+
+    return None, "corrupted"
+
+
+def _migrate_plaintext_sessions(admin_user: str, *, force_overwrite: bool = False) -> None:
     """Encrypts legacy plaintext session.json / apple-auth.json and deletes plaintext copies."""
     for u in list_users():
         uname = u["username"]
         udir = get_user_state_dir(uname)
-        # Migrate legacy dir name if safe_username changed and is unique
-        old_dir = (STATE_DIR / "users" / legacy_safe_username(uname))
+        old_dir = STATE_DIR / "users" / legacy_safe_username(uname)
         if old_dir.is_dir() and old_dir.resolve() != udir.resolve() and legacy_safe_username(uname) != "default":
             for sub in ("yadal/session.json", "gamdl/apple-auth.json", "yamdl_token.enc"):
                 src = old_dir / sub
                 if src.is_file():
                     dst = udir / sub
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    if not dst.exists():
+                    if force_overwrite or not dst.exists():
                         shutil.move(str(src), str(dst))
 
         plain_yadal = udir / "yadal" / "session.json"
         enc_yadal = udir / "yadal_session.enc"
         if plain_yadal.is_file():
             data = plain_yadal.read_bytes()
-            if data.strip() and not enc_yadal.exists():
+            if data.strip() and (force_overwrite or not enc_yadal.exists()):
                 write_encrypted_bytes(enc_yadal, data, username=uname)
             plain_yadal.unlink(missing_ok=True)
 
@@ -632,22 +831,32 @@ def _migrate_plaintext_sessions(admin_user: str) -> None:
         enc_gamdl = udir / "gamdl_auth.enc"
         if plain_gamdl.is_file():
             data = plain_gamdl.read_bytes()
-            if data.strip() and not enc_gamdl.exists():
+            if data.strip() and (force_overwrite or not enc_gamdl.exists()):
                 write_encrypted_bytes(enc_gamdl, data, username=uname)
             plain_gamdl.unlink(missing_ok=True)
 
-    # Legacy global config*/yadal/session.json -> admin encrypted store
     admin_enc = get_user_state_dir(admin_user) / "yadal_session.enc"
-    for cand in (
+    cands = [
         Path(env_str("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))) / "yadal" / "session.json",
         Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / "session.json",
         Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / ".local" / "share" / "yadal" / "session.json",
         SCRIPT_DIR / "config_album" / "yadal" / "session.json",
-    ):
+    ]
+    best_cand: Path | None = None
+    best_mtime = -1.0
+    for cand in cands:
+        if cand.is_file() and cand.stat().st_size > 10:
+            mt = cand.stat().st_mtime
+            if mt > best_mtime:
+                best_mtime = mt
+                best_cand = cand
+
+    if best_cand is not None:
+        data = best_cand.read_bytes()
+        if data.strip() and (force_overwrite or not admin_enc.exists()):
+            write_encrypted_bytes(admin_enc, data, username=admin_user)
+    for cand in cands:
         if cand.is_file():
-            data = cand.read_bytes()
-            if data.strip() and not admin_enc.exists():
-                write_encrypted_bytes(admin_enc, data, username=admin_user)
             cand.unlink(missing_ok=True)
 
 
@@ -684,9 +893,21 @@ def sync_admin_from_env(admin_username: str = "") -> None:
         )
 
 
-def migrate_legacy_json_if_needed(admin_username: str = "") -> None:
+def migrate_legacy_json_if_needed(
+    admin_username: str = "",
+    *,
+    force_session_overwrite: bool = False,
+    on_corrupted: str = "keep",
+) -> dict:
+    """
+    Migrates legacy JSON caches into SQLite.
+    on_corrupted:
+      - 'keep': logs ERROR, keeps corrupted file intact, leaves legacy_migrated unset.
+      - 'reset': moves unrecoverable files to *.corrupted.bak so caches rebuild cleanly, marks legacy_migrated=1.
+    """
     init_db()
     admin_user = admin_username or env_str("ND_USER", "admin")
+    report = {"repaired": [], "corrupted": [], "migrated": []}
 
     if get_setting("legacy_migrated") != "1":
         ensure_user(
@@ -700,53 +921,94 @@ def migrate_legacy_json_if_needed(admin_username: str = "") -> None:
         if not storage.get("music_root"):
             sync_admin_from_env(admin_user)
 
+        all_clean = True
+
+        def _load_legacy(path: Path, expected: str) -> tuple[Any, str]:
+            if not path.exists():
+                return None, "missing"
+            try:
+                raw_text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                log_msg(f"Failed to read legacy file {path}: {exc}", level="ERROR")
+                return None, "corrupted"
+            data, st = _repair_and_parse_json(raw_text, expected)
+            if st == "repaired":
+                log_msg(f"Recovered corrupted legacy JSON automatically: {path.name}", level="WARN")
+                report["repaired"].append(str(path))
+            elif st == "corrupted":
+                log_msg(f"Legacy JSON file is corrupted and could not be repaired: {path}", level="ERROR")
+                report["corrupted"].append(str(path))
+            return data, st
+
         mb_cache_path = Path(os.getenv("MB_CACHE_FILE") or str(STATE_DIR / "mb_cache.json"))
-        if mb_cache_path.exists():
-            with contextlib.suppress(Exception):
-                raw = json.loads(mb_cache_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    put_mb_cache_entries({str(k): v for k, v in raw.items() if isinstance(v, dict)})
-                mb_cache_path.rename(mb_cache_path.with_suffix(".json.migrated.bak"))
+        data, st = _load_legacy(mb_cache_path, "mb_cache")
+        if st in ("ok", "repaired"):
+            if isinstance(data, dict):
+                put_mb_cache_entries({str(k): v for k, v in data.items() if isinstance(v, dict)})
+            mb_cache_path.rename(mb_cache_path.with_suffix(".json.migrated.bak"))
+            report["migrated"].append(str(mb_cache_path))
+        elif st == "corrupted":
+            if on_corrupted == "reset":
+                mb_cache_path.rename(mb_cache_path.with_suffix(".json.corrupted.bak"))
+            else:
+                all_clean = False
 
         queue_path = Path(os.getenv("RETRY_QUEUE_FILE") or str(STATE_DIR / "mb_retry_queue.json"))
-        if queue_path.exists():
-            with contextlib.suppress(Exception):
-                q = json.loads(queue_path.read_text(encoding="utf-8"))
-                if isinstance(q, dict) and q.get("mbids"):
-                    set_mb_retry_queue(
-                        [str(x) for x in q["mbids"] if x],
-                        retry_after=float(q.get("retry_after", 0.0)),
-                        retry_streak=int(q.get("retry_streak", 0)),
-                    )
-                queue_path.rename(queue_path.with_suffix(".json.migrated.bak"))
+        data, st = _load_legacy(queue_path, "dict")
+        if st in ("ok", "repaired"):
+            if isinstance(data, dict) and data.get("mbids"):
+                set_mb_retry_queue(
+                    [str(x) for x in data["mbids"] if x],
+                    retry_after=float(data.get("retry_after", 0.0)),
+                    retry_streak=int(data.get("retry_streak", 0)),
+                )
+            queue_path.rename(queue_path.with_suffix(".json.migrated.bak"))
+            report["migrated"].append(str(queue_path))
+        elif st == "corrupted":
+            if on_corrupted == "reset":
+                queue_path.rename(queue_path.with_suffix(".json.corrupted.bak"))
+            else:
+                all_clean = False
 
         state_path = Path(os.getenv("STATE_FILE") or str(STATE_DIR / "discovery_state.json"))
-        if state_path.exists():
-            with contextlib.suppress(Exception):
-                st = json.loads(state_path.read_text(encoding="utf-8"))
-                if isinstance(st, dict):
-                    for slot, info in (st.get("playlists") or {}).items():
-                        if isinstance(info, dict):
-                            upsert_playlist_state(
-                                admin_user,
-                                str(slot),
-                                str(info.get("id") or ""),
-                                int(info.get("count") or 0),
-                            )
-                    if "session_index" in st:
-                        set_setting(f"yadal_session_idx:{admin_user}", str(int(st["session_index"])))
-                state_path.rename(state_path.with_suffix(".json.migrated.bak"))
+        data, st = _load_legacy(state_path, "dict")
+        if st in ("ok", "repaired"):
+            if isinstance(data, dict):
+                for slot, info in (data.get("playlists") or {}).items():
+                    if isinstance(info, dict):
+                        upsert_playlist_state(
+                            admin_user,
+                            str(slot),
+                            str(info.get("id") or ""),
+                            int(info.get("count") or 0),
+                        )
+                if "session_index" in data:
+                    set_setting(f"yadal_session_idx:{admin_user}", str(int(data["session_index"])))
+            state_path.rename(state_path.with_suffix(".json.migrated.bak"))
+            report["migrated"].append(str(state_path))
+        elif st == "corrupted":
+            if on_corrupted == "reset":
+                state_path.rename(state_path.with_suffix(".json.corrupted.bak"))
+            else:
+                all_clean = False
 
         bl_path = Path(os.getenv("BLACKLIST_FILE") or str(STATE_DIR / "discovery_blacklist.json"))
-        if bl_path.exists():
-            with contextlib.suppress(Exception):
-                bl = json.loads(bl_path.read_text(encoding="utf-8"))
-                if isinstance(bl, list):
-                    add_blacklist(admin_user, {str(x) for x in bl if x})
-                bl_path.rename(bl_path.with_suffix(".json.migrated.bak"))
+        data, st = _load_legacy(bl_path, "blacklist")
+        if st in ("ok", "repaired"):
+            if isinstance(data, list):
+                add_blacklist(admin_user, {str(x) for x in data if x})
+            bl_path.rename(bl_path.with_suffix(".json.migrated.bak"))
+            report["migrated"].append(str(bl_path))
+        elif st == "corrupted":
+            if on_corrupted == "reset":
+                bl_path.rename(bl_path.with_suffix(".json.corrupted.bak"))
+            else:
+                all_clean = False
 
-        set_setting("legacy_migrated", "1")
+        if all_clean:
+            set_setting("legacy_migrated", "1")
     else:
         ensure_user(admin_user, is_admin=True, sso_enabled=True)
 
-    _migrate_plaintext_sessions(admin_user)
+    _migrate_plaintext_sessions(admin_user, force_overwrite=force_session_overwrite)
+    return report

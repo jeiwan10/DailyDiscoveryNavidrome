@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from discovery_modules.logger import log_debug, log_msg
-from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery
+from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery, is_valid_audio_file
 from discovery_modules.providers.gamdl import GamdlProvider
 from discovery_modules.providers.yadal import YadalProvider
 from discovery_modules.providers.yamdl import YamdlProvider
@@ -49,7 +49,14 @@ def download_with_fallback(
         last_provider = pname
         res = prov.download_track(query, outdir, username, dry_run=dry_run)
         if res.ok:
-            return res
+            valid_files = [p for p in res.downloaded_files if is_valid_audio_file(p)]
+            if valid_files:
+                res.downloaded_files = valid_files
+                return res
+            any_error = True
+            last_error = "No audio file produced"
+            log_msg(f"[{pname}] Reported success without audio file for {query.artist} - {query.title}; trying next provider", level="WARN", user=username)
+            continue
         if dry_run and not res.failed and not res.not_found:
             return res
         if res.failed:

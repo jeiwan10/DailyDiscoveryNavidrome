@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlencode
 
-from discovery_modules.config import LOCK_FILE, env_bool, env_float, env_int, env_str
+from discovery_modules.config import DB_FILE, LOCK_FILE, env_bool, env_float, env_int, env_str
 from discovery_modules.db import (
     add_blacklist,
     get_blacklist,
@@ -27,7 +27,7 @@ from discovery_modules.db import (
     update_user_profile,
     upsert_playlist_state,
 )
-from discovery_modules.i18n import tr
+from discovery_modules.i18n import lang_context, tr
 from discovery_modules.logger import log_debug, log_msg
 from discovery_modules.providers import TrackQuery, download_with_fallback
 from discovery_modules.storage import (
@@ -184,6 +184,33 @@ def get_currently_playing_songs(creds: dict, max_minutes: int = 15) -> tuple[set
     return ids, paths, norms
 
 
+def _resolve_active_ids_via_getsong(
+    active_ids: set[str],
+    known_id_to_path: dict[str, str],
+    music_root: Path,
+    creds: dict,
+) -> tuple[set[str], set[str]]:
+    """Resolves active playing song IDs missing path/tags via getSong."""
+    extra_paths: set[str] = set()
+    extra_norms: set[str] = set()
+    for sid in active_ids:
+        if sid in known_id_to_path:
+            extra_paths.add(known_id_to_path[sid])
+            continue
+        try:
+            res = subsonic_req("getSong", {"id": sid}, **creds)
+            s = res.get("song") or {}
+            p = (s.get("path") or "").replace("\\", "/").lstrip("/")
+            if p and music_root:
+                extra_paths.add(normalize_managed_path(music_root / p))
+            n = normalize(f"{s.get('artist') or ''} {s.get('title') or ''}")
+            if n:
+                extra_norms.add(n)
+        except Exception as exc:
+            log_debug(f"getSong({sid}) failed during active check: {exc}", user=creds["nd_user"])
+    return extra_paths, extra_norms
+
+
 def is_playlist_currently_playing(playlist_id: str | None, active_song_ids: set[str] | None, creds: dict) -> bool:
     if active_song_ids is None:
         return True
@@ -207,33 +234,43 @@ def sync_playlist(name: str, song_ids: list[str], existing_map: dict[str, str], 
         entries = [entries]
     old_ids = [str(e.get("id")) for e in entries if e.get("id")]
 
-    if entries:
-        remove_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
-        for idx in range(len(entries)):
-            remove_params.append(("songIndexToRemove", idx))
-        subsonic_req("updatePlaylist", remove_params, **creds)
-
     try:
+        if entries:
+            remove_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
+            for idx in range(len(entries)):
+                remove_params.append(("songIndexToRemove", idx))
+            subsonic_req("updatePlaylist", remove_params, **creds)
+
         for start in range(0, len(song_ids), batch_size):
             chunk = song_ids[start:start + batch_size]
             add_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
             for sid in chunk:
                 add_params.append(("songIdToAdd", sid))
             subsonic_req("updatePlaylist", add_params, **creds)
-    except Exception:
-        # Attempt to restore previous entries if adding failed mid-way
-        if old_ids:
-            with contextlib.suppress(Exception):
-                cur_entries = subsonic_req("getPlaylist", {"id": playlist_id}, **creds).get("playlist", {}).get("entry", [])
-                if isinstance(cur_entries, dict):
-                    cur_entries = [cur_entries]
-                if cur_entries:
-                    rp: list[tuple[str, object]] = [("playlistId", playlist_id)] + [("songIndexToRemove", i) for i in range(len(cur_entries))]
-                    subsonic_req("updatePlaylist", rp, **creds)
+    except Exception as sync_exc:
+        log_msg(f"Playlist '{name}' update error ({sync_exc}); verifying playlist state...", level="WARN", user=creds["nd_user"])
+        try:
+            cur_pl = subsonic_req("getPlaylist", {"id": playlist_id}, **creds)
+            cur_entries = cur_pl.get("playlist", {}).get("entry", [])
+            if isinstance(cur_entries, dict):
+                cur_entries = [cur_entries]
+            cur_ids = [str(e.get("id")) for e in cur_entries if e.get("id")]
+            if not cur_ids and old_ids:
                 for start in range(0, len(old_ids), batch_size):
                     ap: list[tuple[str, object]] = [("playlistId", playlist_id)] + [("songIdToAdd", sid) for sid in old_ids[start:start + batch_size]]
                     subsonic_req("updatePlaylist", ap, **creds)
-        raise
+                log_msg(f"Restored previous {len(old_ids)} tracks to '{name}' after failure", level="WARN", user=creds["nd_user"])
+            elif cur_ids == old_ids:
+                log_msg(f"Playlist '{name}' retained its previous tracks; skipping duplicate restore", level="WARN", user=creds["nd_user"])
+            else:
+                log_msg(
+                    f"Playlist '{name}' left in uncertain/modified state ({len(cur_ids)} tracks); skipping overwrite to protect external changes",
+                    level="ERROR",
+                    user=creds["nd_user"],
+                )
+        except Exception as rec_exc:
+            log_msg(f"Failed to verify/restore playlist '{name}': {rec_exc}", level="ERROR", user=creds["nd_user"])
+        raise sync_exc
 
     log_msg(tr("pl_updated", name=name, pid=playlist_id, count=len(song_ids)), user=creds["nd_user"])
     return playlist_id
@@ -257,24 +294,36 @@ def get_random_local_songs(creds: dict, count: int = 6500) -> list[dict]:
     return songs
 
 
-def get_all_discovery_songs(creds: dict, music_root: Path, discovery_dir: Path) -> list[dict]:
+def get_all_discovery_songs(creds: dict, music_root: Path, discovery_dir: Path) -> tuple[list[dict], bool]:
+    """Scans all songs inside discovery_dir without artificial page caps. Returns (songs, incomplete_scan)."""
     if not discovery_dir.exists():
-        return []
+        return [], False
     try:
         discovery_rel = discovery_dir.resolve().relative_to(music_root.resolve()).as_posix()
     except ValueError:
-        return []
-    found, seen = [], set()
+        return [], True
+
+    found: list[dict] = []
+    seen: set[str] = set()
+    incomplete_scan = False
     page_size = 500
+    max_safety_pages = 2000
+
     for query in ("", "a", "e", "i", "o", "u", "the"):
         offset = 0
         prev_page_ids: set[str] = set()
-        for _ in range(20):
-            res = subsonic_req(
-                "search3",
-                {"query": query, "songCount": page_size, "songOffset": offset, "artistCount": 0, "albumCount": 0},
-                **creds,
-            )
+        pages_read = 0
+        while pages_read < max_safety_pages:
+            try:
+                res = subsonic_req(
+                    "search3",
+                    {"query": query, "songCount": page_size, "songOffset": offset, "artistCount": 0, "albumCount": 0},
+                    **creds,
+                )
+            except Exception as exc:
+                log_msg(tr("dd_api_error", endpoint="search3", err=exc), level="WARN", user=creds["nd_user"])
+                incomplete_scan = True
+                break
             batch = res.get("searchResult3", {}).get("song", [])
             if isinstance(batch, dict):
                 batch = [batch]
@@ -293,7 +342,11 @@ def get_all_discovery_songs(creds: dict, music_root: Path, discovery_dir: Path) 
             if len(batch) < page_size:
                 break
             offset += page_size
-    return found
+            pages_read += 1
+        else:
+            incomplete_scan = True
+
+    return found, incomplete_scan
 
 
 def trigger_admin_scan_if_allowed(is_admin: bool, creds: dict) -> None:
@@ -313,8 +366,11 @@ def process_discovery_feedback(
     storage: dict,
     active_ids: set[str],
     dry_run: bool,
-) -> set[str]:
-    """Processes starred/expired tracks and returns confirmed unstarred managed paths."""
+) -> tuple[set[str], dict[str, str], bool]:
+    """
+    Processes starred/expired tracks and returns:
+      (confirmed_unstarred_paths, song_id_to_path, incomplete_scan)
+    """
     discovery_dir = Path(storage["discovery_dir"])
     various_dir = Path(storage["various_dir"])
     music_root = Path(storage["music_root"])
@@ -322,13 +378,20 @@ def process_discovery_feedback(
     retention_sec = retention_days * 86400
     now = time.time()
     confirmed_unstarred: set[str] = set()
+    song_id_to_path: dict[str, str] = {}
+
     if not discovery_dir.exists():
-        return confirmed_unstarred
+        return confirmed_unstarred, song_id_to_path, False
+
+    songs, incomplete_scan = get_all_discovery_songs(creds, music_root, discovery_dir)
+    if incomplete_scan:
+        log_msg(tr("incomplete_scan_warn"), level="WARN", user=username)
 
     changed = False
-    for song in get_all_discovery_songs(creds, music_root, discovery_dir):
+    for song in songs:
         full_path = music_root / song["path"]
         mpath = normalize_managed_path(full_path)
+        song_id_to_path[song["id"]] = mpath
         if not song.get("starred"):
             confirmed_unstarred.add(mpath)
         if song["id"] in active_ids:
@@ -337,7 +400,7 @@ def process_discovery_feedback(
             if not dry_run and safe_handle_managed_file(username, full_path, discovery_dir, various_dir, action="move"):
                 changed = True
             continue
-        if retention_days > 0 and (full_path.exists() or full_path.is_symlink()):
+        if not incomplete_scan and retention_days > 0 and (full_path.exists() or full_path.is_symlink()):
             ctime = full_path.lstat().st_ctime
             if (now - ctime) >= retention_sec:
                 log_msg(tr("del_old", days=retention_days, name=full_path.name), user=username)
@@ -358,7 +421,7 @@ def process_discovery_feedback(
             username=username,
         )
         trigger_admin_scan_if_allowed(is_admin, creds)
-    return confirmed_unstarred
+    return confirmed_unstarred, song_id_to_path, incomplete_scan
 
 
 def get_recommendations_listenbrainz(username: str, lb_user: str, lb_token: str, limit: int = 150) -> list[dict]:
@@ -394,6 +457,47 @@ def get_recommendations_listenbrainz(username: str, lb_user: str, lb_token: str,
     except Exception as exc:
         log_msg(tr("lb_err", err=exc), level="WARN", user=username)
         return []
+
+
+def _search_navidrome_track(artist: str, title: str, creds: dict, cache: dict[str, str | None]) -> tuple[str | None, bool]:
+    """
+    Targeted Navidrome search3 lookup for a specific artist+title.
+    Returns (song_id_or_None, api_error_occurred).
+    """
+    target_norm = normalize(f"{artist} {title}")
+    if not target_norm:
+        return None, False
+    if target_norm in cache:
+        return cache[target_norm], False
+
+    ta, tt = normalize(artist), normalize(title)
+    for query in (f"{artist} {title}".strip(), title.strip()):
+        if not query:
+            continue
+        try:
+            res = subsonic_req(
+                "search3",
+                {"query": query, "songCount": 25, "songOffset": 0, "artistCount": 0, "albumCount": 0},
+                **creds,
+            )
+        except Exception as exc:
+            log_debug(f"Navidrome search3 failed for weekly track '{artist} - {title}': {exc}", user=creds["nd_user"])
+            return None, True
+
+        batch = res.get("searchResult3", {}).get("song", [])
+        if isinstance(batch, dict):
+            batch = [batch]
+        for s in batch:
+            rec = _song_record(s)
+            if rec["norm"] == target_norm:
+                cache[target_norm] = rec["id"]
+                return rec["id"], False
+            if tt and tt == normalize(rec["title"]) and ta and (ta in rec["artist_norm"] or rec["artist_norm"] in ta):
+                cache[target_norm] = rec["id"]
+                return rec["id"], False
+
+    cache[target_norm] = None
+    return None, False
 
 
 def sync_listenbrainz_weekly(
@@ -435,6 +539,8 @@ def sync_listenbrainz_weekly(
             latest_by_slot[slot_name] = pl
 
     local_by_norm = {s["norm"]: s["id"] for s in local_pool if s["norm"]}
+    search_cache: dict[str, str | None] = {}
+
     for slot_name, pl in latest_by_slot.items():
         if is_playlist_currently_playing(existing_map.get(slot_name), active_ids, creds):
             log_msg(tr("pl_busy", name=slot_name), user=username)
@@ -453,15 +559,31 @@ def sync_listenbrainz_weekly(
                 except Exception as exc:
                     log_debug(f"ListenBrainz playlist {pl_mbid} fetch failed: {exc}", user=username)
 
+        if not tracks:
+            continue
+
         song_ids: list[str] = []
+        api_errors = 0
         for trk in tracks:
             artist = (trk.get("creator") or "").strip()
             t_title = (trk.get("title") or "").strip()
-            sid = local_by_norm.get(normalize(f"{artist} {t_title}"))
+            norm_key = normalize(f"{artist} {t_title}")
+            sid = local_by_norm.get(norm_key)
+            if not sid:
+                sid, had_api_err = _search_navidrome_track(artist, t_title, creds, search_cache)
+                if had_api_err:
+                    api_errors += 1
             if sid and sid not in song_ids:
                 song_ids.append(sid)
 
-        if song_ids and not dry_run:
+        if api_errors > 0:
+            log_msg(tr("weekly_api_partial", name=slot_name, errors=api_errors), level="WARN", user=username)
+            continue
+        if not song_ids:
+            log_msg(tr("weekly_none_local", name=slot_name, total=len(tracks)), user=username)
+            continue
+
+        if not dry_run:
             active_now, _, _ = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
             if is_playlist_currently_playing(existing_map.get(slot_name), active_now, creds):
                 log_msg(tr("pl_busy", name=slot_name), user=username)
@@ -525,25 +647,44 @@ def build_playlist_tracks(
     random.shuffle(shuffled_recs)
     max_dl = env_int("MAX_DOWNLOADS_PER_RUN", 20)
     max_fails = env_int("YADAL_MAX_FAILURES", 3)
+    downloads_halted = no_download
+    halt_logged = False
 
     for rec in shuffled_recs:
         if len(new_ids) + len(downloaded_recs) >= half:
             break
+        if time.monotonic() >= run_deadline:
+            log_msg(tr("budget"), user=username)
+            break
+
         norm = normalize(f"{rec['artist']} {rec['title']}")
         a_norm = normalize(rec["artist"])
         if not norm or norm in picked_norms:
             continue
+
         if norm in local_by_norm:
             if can_take(a_norm):
                 picked_norms.add(norm)
                 mark(a_norm)
                 new_ids.append(local_by_norm[norm])
             continue
-        if norm in blacklist or not can_take(a_norm):
+
+        if downloads_halted or norm in blacklist or not can_take(a_norm):
             continue
 
-        if no_download:
+        if dl_counter["count"] >= max_dl:
+            downloads_halted = True
+            if not halt_logged:
+                log_msg(tr("cap_reached", cap=max_dl), user=username)
+                halt_logged = True
             continue
+        if dl_counter["consecutive_failures"] >= max_fails:
+            downloads_halted = True
+            if not halt_logged:
+                log_msg(tr("breaker", fails=dl_counter["consecutive_failures"]), user=username)
+                halt_logged = True
+            continue
+
         linked = find_and_link_from_global_index(
             username,
             norm,
@@ -557,21 +698,12 @@ def build_playlist_tracks(
             downloaded_recs.append({"norm": norm, "artist_norm": a_norm})
             continue
 
-        if dl_counter["count"] >= max_dl:
-            log_msg(tr("cap_reached", cap=max_dl), user=username)
-            break
-        if dl_counter["consecutive_failures"] >= max_fails:
-            log_msg(tr("breaker", fails=dl_counter["consecutive_failures"]), user=username)
-            break
-        if time.monotonic() >= run_deadline:
-            log_msg(tr("budget"), user=username)
-            break
-
         q = TrackQuery(artist=rec["artist"], title=rec["title"], isrcs=list(rec.get("isrcs") or []), norm=norm)
         res = download_with_fallback(q, discovery_dir, username, priority_list, dry_run=dry_run)
         if res.ok:
-            for fp in res.downloaded_files:
-                register_managed_file(username, fp, norm, res.provider)
+            if not dry_run:
+                for fp in res.downloaded_files:
+                    register_managed_file(username, fp, norm, res.provider)
             picked_norms.add(norm)
             mark(a_norm)
             downloaded_recs.append({"norm": norm, "artist_norm": a_norm})
@@ -593,7 +725,8 @@ def build_playlist_tracks(
     if downloaded_any and not dry_run:
         run_nextcloud_scan_for_user(storage, [storage.get("nc_path_discovery", "")], username=username)
         trigger_admin_scan_if_allowed(bool(user_obj.get("is_admin")), creds)
-        refreshed = {s["norm"]: s["id"] for s in get_all_discovery_songs(creds, music_root, discovery_dir) if s["norm"] and s["id"]}
+        disc_songs, _ = get_all_discovery_songs(creds, music_root, discovery_dir)
+        refreshed = {s["norm"]: s["id"] for s in disc_songs if s["norm"] and s["id"]}
         for s in get_random_local_songs(creds, count=1000):
             if s["norm"] and s["id"]:
                 refreshed.setdefault(s["norm"], s["id"])
@@ -654,105 +787,143 @@ def choose_targets_for_update(username: str, existing_map: dict[str, str], activ
 
 def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = False, no_download: bool = False) -> str:
     """Returns 'ok', 'skipped', or 'error'."""
+    if not DB_FILE.is_file():
+        log_msg("Database is not initialized yet.", level="ERROR", user=username)
+        return "error"
+
     user_obj = get_user(username)
     if not user_obj or not user_obj.get("service_active"):
         return "skipped"
-    storage = get_user_storage(username)
-    dirs_ok = bool(storage and storage.get("dirs_confirmed") and storage.get("discovery_dir"))
-    if not dirs_ok and not no_download:
-        log_msg(tr("storage_not_confirmed"), level="WARN", user=username)
+
+    with lang_context(user_obj.get("ui_lang") or None):
+        storage = get_user_storage(username)
+        dirs_ok = bool(storage and storage.get("dirs_confirmed") and storage.get("discovery_dir"))
+        if not dirs_ok and not no_download:
+            log_msg(tr("storage_not_confirmed"), level="WARN", user=username)
+            if not dry_run:
+                update_user_profile(username, last_run_at=time.time(), last_run_status="storage_unconfirmed")
+            return "error"
+
+        creds = {
+            "nd_user": username,
+            "nd_token": user_obj.get("nd_token") or "",
+            "nd_salt": user_obj.get("nd_salt") or "",
+        }
+        if not (creds["nd_token"] and creds["nd_salt"]):
+            log_msg("Navidrome Subsonic token missing; sign in to Web UI to refresh", level="WARN", user=username)
+            if not dry_run:
+                update_user_profile(username, last_run_at=time.time(), last_run_status="missing_nd_token")
+            return "error"
+
+        active_ids, active_rel_paths, active_norms = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
+        if active_ids is None:
+            log_msg(tr("dd_api_error", endpoint="getNowPlaying", err="aborting run"), level="ERROR", user=username)
+            if not dry_run:
+                update_user_profile(username, last_run_at=time.time(), last_run_status="api_error")
+            return "error"
+
+        music_root = Path(storage["music_root"]) if dirs_ok else Path()
+        if dirs_ok:
+            discovery_dir = Path(storage["discovery_dir"])
+            active_abs_paths = {normalize_managed_path(music_root / p) for p in active_rel_paths}
+            confirmed_unstarred, song_id_to_path, incomplete_scan = process_discovery_feedback(
+                username, bool(user_obj.get("is_admin")), creds, storage, active_ids, dry_run
+            )
+            extra_paths, extra_norms = _resolve_active_ids_via_getsong(active_ids, song_id_to_path, music_root, creds)
+            active_abs_paths.update(extra_paths)
+            active_norms.update(extra_norms)
+
+            quota_val = user_obj.get("quota_gb")
+            quota_gb = float(quota_val) if quota_val is not None else 5.0
+            if not incomplete_scan:
+                quota_changed = enforce_user_quota(
+                    username,
+                    discovery_dir,
+                    quota_gb,
+                    active_abs_paths,
+                    confirmed_unstarred_paths=confirmed_unstarred,
+                    active_song_norms=active_norms,
+                    active_song_ids=active_ids,
+                    song_id_to_path=song_id_to_path,
+                    dry_run=dry_run,
+                )
+                if quota_changed and not dry_run:
+                    run_nextcloud_scan_for_user(storage, [storage.get("nc_path_discovery", "")], username=username)
+
+        try:
+            existing_map = get_existing_playlists_by_name(creds)
+            targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init)
+            local_pool = get_random_local_songs(creds, count=max(6500, env_int("TOTAL_TRACKS", 150) * max(1, len(targets)) * 4))
+        except Exception as exc:
+            log_msg(tr("dd_api_error", endpoint="Subsonic", err=exc), level="ERROR", user=username, exc=exc)
+            if not dry_run:
+                update_user_profile(username, last_run_at=time.time(), last_run_status="api_error")
+            return "error"
+
+        if not local_pool:
+            log_msg(tr("lib_empty"), level="WARN", user=username)
+            if not dry_run:
+                update_user_profile(username, last_run_at=time.time(), last_run_status="empty_library")
+            return "skipped"
+
+        if dirs_ok and not dry_run:
+            index_library_songs(local_pool, music_root)
+
+        if user_obj.get("weekly_playlists_enabled"):
+            sync_listenbrainz_weekly(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", creds, existing_map, local_pool, active_ids, dry_run)
+
+        if not targets:
+            if not dry_run:
+                update_user_profile(username, last_run_at=time.time(), last_run_status="skipped_busy")
+            return "skipped"
+
+        recs = get_recommendations_listenbrainz(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", limit=max(env_int("LISTENBRAINZ_LIMIT", 150), env_int("TOTAL_TRACKS", 150)))
+        blacklist = get_blacklist(username)
+        before_bl = set(blacklist)
+        run_deadline = time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60)
+        shared_norms, shared_artists = set(), {}
+        dl_counter = {"count": 0, "consecutive_failures": 0}
+
+        updated_count = 0
+        sync_errors = 0
+        for pl_name in targets:
+            track_ids, _ = build_playlist_tracks(
+                username, user_obj, storage, creds, local_pool, recs,
+                shared_norms, shared_artists, run_deadline, blacklist, dl_counter,
+                dry_run=dry_run, no_download=no_download,
+            )
+            if not track_ids:
+                continue
+            active_now, _, _ = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
+            if is_playlist_currently_playing(existing_map.get(pl_name), active_now, creds):
+                log_msg(tr("pl_busy", name=pl_name), user=username)
+                continue
+            if dry_run:
+                updated_count += 1
+                continue
+            try:
+                pid = sync_playlist(pl_name, track_ids, existing_map, creds)
+                if pid:
+                    existing_map[pl_name] = pid
+                    upsert_playlist_state(username, pl_name, pid, len(track_ids))
+                    updated_count += 1
+            except Exception as exc:
+                sync_errors += 1
+                log_msg(f"Failed to sync playlist '{pl_name}': {exc}", level="ERROR", user=username, exc=exc)
+
+        new_bl = blacklist - before_bl
+        if new_bl and not dry_run:
+            add_blacklist(username, new_bl)
+
+        if updated_count == 0:
+            final_status = "error" if sync_errors > 0 else "skipped_busy"
+            if not dry_run:
+                update_user_profile(username, last_run_at=time.time(), last_run_status=final_status)
+            return "error" if sync_errors > 0 else "skipped"
+
         if not dry_run:
-            update_user_profile(username, last_run_at=time.time(), last_run_status="storage_unconfirmed")
-        return "error"
-
-    creds = {
-        "nd_user": username,
-        "nd_token": user_obj.get("nd_token") or "",
-        "nd_salt": user_obj.get("nd_salt") or "",
-    }
-    if not (creds["nd_token"] and creds["nd_salt"]):
-        log_msg("Navidrome Subsonic token missing; sign in to Web UI to refresh", level="WARN", user=username)
-        if not dry_run:
-            update_user_profile(username, last_run_at=time.time(), last_run_status="missing_nd_token")
-        return "error"
-
-    active_ids, active_rel_paths, active_norms = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
-    if active_ids is None:
-        log_msg(tr("dd_api_error", endpoint="getNowPlaying", err="aborting run"), level="ERROR", user=username)
-        if not dry_run:
-            update_user_profile(username, last_run_at=time.time(), last_run_status="api_error")
-        return "error"
-
-    music_root = Path(storage["music_root"]) if dirs_ok else Path()
-    if dirs_ok:
-        discovery_dir = Path(storage["discovery_dir"])
-        active_abs_paths = {normalize_managed_path(music_root / p) for p in active_rel_paths}
-        confirmed_unstarred = process_discovery_feedback(username, bool(user_obj.get("is_admin")), creds, storage, active_ids, dry_run)
-        quota_val = user_obj.get("quota_gb")
-        quota_gb = float(quota_val) if quota_val is not None else 5.0
-        quota_changed = enforce_user_quota(
-            username,
-            discovery_dir,
-            quota_gb,
-            active_abs_paths,
-            confirmed_unstarred_paths=confirmed_unstarred,
-            active_song_norms=active_norms,
-            dry_run=dry_run,
-        )
-        if quota_changed and not dry_run:
-            run_nextcloud_scan_for_user(storage, [storage.get("nc_path_discovery", "")], username=username)
-
-    existing_map = get_existing_playlists_by_name(creds)
-    targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init)
-    local_pool = get_random_local_songs(creds, count=max(6500, env_int("TOTAL_TRACKS", 150) * max(1, len(targets)) * 4))
-    if not local_pool:
-        log_msg(tr("lib_empty"), level="WARN", user=username)
-        if not dry_run:
-            update_user_profile(username, last_run_at=time.time(), last_run_status="empty_library")
-        return "skipped"
-
-    if dirs_ok:
-        index_library_songs(local_pool, music_root)
-
-    if user_obj.get("weekly_playlists_enabled"):
-        sync_listenbrainz_weekly(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", creds, existing_map, local_pool, active_ids, dry_run)
-
-    if not targets:
-        if not dry_run:
-            update_user_profile(username, last_run_at=time.time(), last_run_status="skipped_busy")
-        return "skipped"
-
-    recs = get_recommendations_listenbrainz(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", limit=max(env_int("LISTENBRAINZ_LIMIT", 150), env_int("TOTAL_TRACKS", 150)))
-    blacklist = get_blacklist(username)
-    before_bl = set(blacklist)
-    run_deadline = time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60)
-    shared_norms, shared_artists = set(), {}
-    dl_counter = {"count": 0, "consecutive_failures": 0}
-
-    for pl_name in targets:
-        track_ids, _ = build_playlist_tracks(
-            username, user_obj, storage, creds, local_pool, recs,
-            shared_norms, shared_artists, run_deadline, blacklist, dl_counter, dry_run=dry_run, no_download=no_download
-        )
-        if not track_ids:
-            continue
-        active_now, _, _ = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
-        if is_playlist_currently_playing(existing_map.get(pl_name), active_now, creds):
-            log_msg(tr("pl_busy", name=pl_name), user=username)
-            continue
-        if not dry_run:
-            pid = sync_playlist(pl_name, track_ids, existing_map, creds)
-            if pid:
-                existing_map[pl_name] = pid
-                upsert_playlist_state(username, pl_name, pid, len(track_ids))
-
-    new_bl = blacklist - before_bl
-    if new_bl and not dry_run:
-        add_blacklist(username, new_bl)
-
-    if not dry_run:
-        update_user_profile(username, last_run_at=time.time(), last_run_status="ok")
-    return "ok"
+            update_user_profile(username, last_run_at=time.time(), last_run_status="ok" if sync_errors == 0 else "partial_error")
+        return "ok"
 
 
 def main() -> None:
@@ -778,23 +949,33 @@ def main() -> None:
     if dry_run:
         log_msg(tr("dd_dry_run"))
 
-    migrate_legacy_json_if_needed()
-
     with managed_lock(LOCK_FILE) as ok_lock:
         if not ok_lock:
             return
+        if not dry_run:
+            migrate_legacy_json_if_needed()
+
         if args.user:
             status = run_for_user(args.user.strip(), force_init=args.init, dry_run=dry_run, no_download=args.no_download)
             if status == "error":
                 sys.exit(2)
         else:
+            if not DB_FILE.is_file():
+                log_msg("Database is not initialized yet.", level="ERROR")
+                sys.exit(1)
+            any_error = False
             for u in list_users():
                 st = get_user_storage(u["username"])
                 if u.get("service_active") and st.get("dirs_confirmed"):
                     try:
-                        run_for_user(u["username"], force_init=args.init, dry_run=dry_run, no_download=args.no_download)
+                        res_status = run_for_user(u["username"], force_init=args.init, dry_run=dry_run, no_download=args.no_download)
+                        if res_status == "error":
+                            any_error = True
                     except Exception as exc:
+                        any_error = True
                         log_msg(f"Run failed for {u['username']}: {exc}", level="ERROR", user=u["username"], exc=exc)
+            if any_error:
+                sys.exit(1)
 
 
 if __name__ == "__main__":

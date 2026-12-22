@@ -142,7 +142,6 @@ def main() -> None:
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
 
-    migrate_legacy_json_if_needed()
     ua = env_str("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)")
     limit = env_int("LISTENBRAINZ_LIMIT", 150)
     batch_size = env_int("MB_PREFETCH_BATCH_SIZE", 25)
@@ -152,6 +151,8 @@ def main() -> None:
     with managed_lock(LOCK_FILE) as ok_lock:
         if not ok_lock:
             return
+        migrate_legacy_json_if_needed()
+
         queue = get_mb_retry_queue()
         now = time.time()
         if not args.force and now < queue["retry_after"] and queue["mbids"]:

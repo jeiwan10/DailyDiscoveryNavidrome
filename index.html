@@ -6,16 +6,16 @@
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="stylesheet" href="./static/styles.css">
 </head>
-<body>
+<body class="theme-retro">
   <div id="login-overlay">
     <div class="window" id="login-window">
       <div class="window-header" style="cursor:default;"><div data-i18n="login_title">🔐 Navidrome SSO Login</div></div>
       <div class="window-body">
         <p style="margin-bottom:8px;opacity:.85;" data-i18n="login_hint">Sign in with your Navidrome account.</p>
-        <form id="loginForm">
+        <form id="loginForm" method="post" action="javascript:void(0);" onsubmit="return false;">
           <div class="form-row"><label for="nd-user" style="width:85px;" data-i18n="login_user">Username:</label><input type="text" id="nd-user" name="username" class="input-retro" required autocomplete="username"></div>
           <div class="form-row"><label for="nd-pass" style="width:85px;" data-i18n="login_pass">Password:</label><input type="password" id="nd-pass" name="password" class="input-retro" required autocomplete="current-password"></div>
-          <div class="btn-row"><button type="submit" class="btn-retro" data-i18n="login_btn">Sign in »</button></div>
+          <div class="btn-row"><button type="submit" id="login-submit-btn" class="btn-retro" disabled data-i18n="login_btn">Sign in »</button></div>
         </form>
         <div id="login-err"></div>
       </div>
@@ -23,16 +23,16 @@
   </div>
 
   <div class="desktop-icons">
-    <a class="desktop-icon nc-only" href="https://nextcloud.com/" target="_blank" rel="noopener noreferrer">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5" fill="none" stroke="#fff" stroke-width="2.2"/><circle cx="5.5" cy="12" r="2.8" fill="none" stroke="#fff" stroke-width="2"/><circle cx="18.5" cy="12" r="2.8" fill="none" stroke="#fff" stroke-width="2"/></svg>
+    <a class="desktop-icon nc-only" id="nc-desktop-link" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="5.5" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="18.5" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="2"/></svg>
       <span>Nextcloud</span>
     </a>
-    <a class="desktop-icon" href="https://www.navidrome.org/" target="_blank" rel="noopener noreferrer">
-      <svg viewBox="0 0 24 24" fill="#ffffff"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 13a3 3 0 1 1 3-3 3 3 0 0 1-3 3zm0-4.2a1.2 1.2 0 1 0 1.2 1.2A1.2 1.2 0 0 0 12 10.8z"/></svg>
+    <a class="desktop-icon" id="nd-desktop-link" href="/" target="_blank" rel="noopener noreferrer">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 13a3 3 0 1 1 3-3 3 3 0 0 1-3 3zm0-4.2a1.2 1.2 0 1 0 1.2 1.2A1.2 1.2 0 0 0 12 10.8z"/></svg>
       <span>Navidrome</span>
     </a>
     <a class="desktop-icon" href="https://tidal.com/" target="_blank" rel="noopener noreferrer">
-      <svg viewBox="0 0 24 24" fill="#ffffff"><path d="M4 8l4-4 4 4-4 4zm8 0l4-4 4 4-4 4zm0 8l4-4 4 4-4 4zM8 12l4-4 4 4-4 4z"/></svg>
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 8l4-4 4 4-4 4zm8 0l4-4 4 4-4 4zm0 8l4-4 4 4-4 4zM8 12l4-4 4 4-4 4z"/></svg>
       <span>TIDAL</span>
     </a>
     <a class="desktop-icon" href="https://music.yandex.ru/" target="_blank" rel="noopener noreferrer">
@@ -48,233 +48,258 @@
       <span>ListenBrainz</span>
     </a>
     <a class="desktop-icon" href="https://github.com/jeiwan10/DailyDiscoveryNavidrome" target="_blank" rel="noopener noreferrer">
-      <svg viewBox="0 0 24 24" fill="#ffffff"><path d="M12 2A10 10 0 0 0 8.8 21.5c.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.5 2.3 1.1 2.9.8.1-.6.3-1.1.6-1.3-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.2-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.6 9.6 0 0 1 5 0c2-1.3 2.8-1 2.8-1 .5 1.4.2 2.5.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.7-4.6 5 .4.3.7.9.7 1.9V21c0 .3.2.6.7.5A10 10 0 0 0 12 2z"/></svg>
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2A10 10 0 0 0 8.8 21.5c.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.5 2.3 1.1 2.9.8.1-.6.3-1.1.6-1.3-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.2-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.6 9.6 0 0 1 5 0c2-1.3 2.8-1 2.8-1 .5 1.4.2 2.5.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.7-4.6 5 .4.3.7.9.7 1.9V21c0 .3.2.6.7.5A10 10 0 0 0 12 2z"/></svg>
       <span>GitHub</span>
     </a>
   </div>
 
-  <div class="window" id="main-window" onmousedown="focusWindow('main-window')">
-    <div class="window-header" data-target="main-window">
-      <div data-i18n="win_main">📁 Daily Discovery – Control Portal</div>
-      <div class="window-controls">
-        <span class="win-btn" onclick="minimizeWindow('main-window')" data-i18n-title="minimize" title="Minimize">_</span>
-        <span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span>
-      </div>
-    </div>
-    <div class="window-body">
-      <div class="server-banner">
-        <svg class="banner-icon" viewBox="0 0 24 24"><path d="M4 4h16v12H4zM2 18h20v2H2zM8 8h8v2H8zM6 14h2v2H6z"/></svg>
-        <div class="banner-text">
-          <h1 data-i18n="banner_title">Daily Discovery &amp; Lossless Manager</h1>
-          <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal / yamdl / gamdl</p>
+  <main class="workspace-grid">
+    <div class="window" id="main-window" onmousedown="focusWindow('main-window')">
+      <div class="window-header" data-target="main-window">
+        <div data-i18n="win_main">📁 Daily Discovery – Control Portal</div>
+        <div class="window-controls">
+          <span class="win-btn" onclick="minimizeWindow('main-window')" data-i18n-title="minimize" title="Minimize">_</span>
+          <span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span>
         </div>
       </div>
-
-      <div class="tabs">
-        <button type="button" class="tab-btn active" onclick="switchTab('tab-control', this)" data-i18n="tab_control">Control</button>
-        <button type="button" class="tab-btn" onclick="switchTab('tab-profile', this)" data-i18n="tab_profile">Profile &amp; Activation</button>
-        <button type="button" class="tab-btn" onclick="switchTab('tab-providers', this)" data-i18n="tab_providers">Downloaders Auth</button>
-        <button type="button" class="tab-btn admin-only" id="btn-tab-admin" style="display:none;" onclick="switchTab('tab-admin', this); loadAdminOverview();" data-i18n="tab_admin">Admin</button>
-      </div>
-
-      <div id="token-alerts"></div>
-
-      <fieldset id="reauth-banner" class="notice-fieldset" style="display:none;">
-        <legend data-i18n="reauth_title">⚠ Navidrome Subsonic API</legend>
-        <p style="margin-bottom:6px;" data-i18n="reauth_hint">Your Navidrome Subsonic token is missing or invalid. Enter your password to generate a new encrypted token+salt.</p>
-        <form id="reauthForm" class="btn-row">
-          <input type="text" id="reauth-user" name="username" class="input-retro" readonly style="max-width:130px;">
-          <input type="password" id="reauth-pass" name="password" class="input-retro" data-i18n-placeholder="reauth_pass_ph" placeholder="Password" required style="max-width:150px;">
-          <button type="submit" class="btn-retro" data-i18n="reauth_btn">Update token</button>
-        </form>
-      </fieldset>
-
-      <div class="tab-pane active" id="tab-control">
-        <fieldset>
-          <legend data-i18n="sec_status">Discovery Status &amp; Quota</legend>
-          <div id="auth-overview-badges" style="margin-bottom:6px; display:flex; flex-wrap:wrap; gap:6px;"></div>
-          <div id="status-summary" style="font-size:10px; margin-bottom:4px;"></div>
-          <div class="progress-wrap"><div class="progress-bar" id="quota-bar"></div></div>
-          <div id="quota-label" style="font-size:10px; opacity:.85;"></div>
-        </fieldset>
-
-        <fieldset>
-          <legend data-i18n="sec_playlists">Playlists</legend>
-          <div class="btn-row">
-            <button type="button" class="btn-retro" onclick="triggerRebuild(false, false)" data-i18n="btn_rebuild">Rebuild playlist</button>
-            <button type="button" class="btn-retro" onclick="triggerRebuild(true, false)" data-i18n="btn_init">Initialize all 3 (--init)</button>
-            <button type="button" class="btn-retro" onclick="triggerRebuild(false, true, false)" data-i18n="btn_dryrun">Preview (--dry-run)</button>
-            <button type="button" class="btn-retro" onclick="triggerRebuild(false, false, true)" data-i18n="btn_local_only">Rebuild (local only)</button>
+      <div class="window-body">
+        <div class="server-banner">
+          <svg class="banner-icon" viewBox="0 0 24 24"><path d="M4 4h16v12H4zM2 18h20v2H2zM8 8h8v2H8zM6 14h2v2H6z"/></svg>
+          <div class="banner-text">
+            <h1 data-i18n="banner_title">Daily Discovery &amp; Lossless Manager</h1>
+            <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal / yamdl / gamdl</p>
           </div>
-        </fieldset>
+        </div>
 
-        <fieldset class="nc-only" id="nc-fieldset" style="display:none;">
-          <legend data-i18n="sec_nc">Nextcloud Scan (occ files:scan)</legend>
-          <div class="btn-row">
-            <button type="button" class="btn-retro" onclick="triggerScan('all')" data-i18n="btn_scan_all">Scan Nextcloud (all)</button>
-            <button type="button" class="btn-retro" onclick="triggerScan('music')">music</button>
-            <button type="button" class="btn-retro" onclick="triggerScan('various')">Various</button>
-            <button type="button" class="btn-retro" onclick="triggerScan('various_albums')">Various Albums</button>
-            <button type="button" class="btn-retro" onclick="triggerScan('discovery')">DailyDiscovery</button>
-          </div>
-        </fieldset>
+        <div class="tabs">
+          <button type="button" class="tab-btn active" onclick="switchTab('tab-control', this)" data-i18n="tab_control">Control</button>
+          <button type="button" class="tab-btn" onclick="switchTab('tab-profile', this)" data-i18n="tab_profile">Profile &amp; Activation</button>
+          <button type="button" class="tab-btn" onclick="switchTab('tab-providers', this)" data-i18n="tab_providers">Downloaders Auth</button>
+          <button type="button" class="tab-btn admin-only" id="btn-tab-admin" style="display:none;" onclick="switchTab('tab-admin', this); loadAdminOverview();" data-i18n="tab_admin">Admin</button>
+        </div>
 
-        <fieldset>
-          <legend data-i18n="sec_dl">Media Download (TIDAL / Yandex / Apple Music)</legend>
-          <form id="dlForm">
-            <div class="form-row">
-              <label for="dl-provider" data-i18n="lbl_provider">Provider:</label>
-              <select id="dl-provider" name="provider" class="select-retro">
-                <option value="auto" data-i18n="opt_auto">Auto (by URL)</option>
-                <option value="yadal">TIDAL (yadal)</option>
-                <option value="yamdl">Yandex Music (yamdl)</option>
-                <option value="gamdl">Apple Music (gamdl)</option>
-              </select>
-            </div>
-            <div class="form-row">
-              <label for="tidal-url" data-i18n="lbl_url">URL or ID:</label>
-              <input type="text" id="tidal-url" name="url" class="input-retro" data-i18n-placeholder="ph_url" placeholder="https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | isrc:..." required>
-            </div>
-            <div class="form-row">
-              <label for="dl-folder" data-i18n="lbl_folder">Folder (optional):</label>
-              <input type="text" id="dl-folder" name="folder_name" class="input-retro" data-i18n-placeholder="ph_folder" placeholder="Folder name to save tracks from a playlist or compilation">
-            </div>
-            <div class="form-row">
-              <label for="tidal-target" data-i18n="lbl_target">Destination:</label>
-              <select id="tidal-target" name="target" class="select-retro">
-                <option value="various" data-i18n="opt_various">Various</option>
-                <option value="various_albums" data-i18n="opt_various_albums">Various Albums</option>
-                <option value="music" data-i18n="opt_music">music</option>
-                <option value="zip" data-i18n="opt_zip">Download ZIP</option>
-              </select>
-            </div>
-            <div class="btn-row"><button type="submit" class="btn-retro" data-i18n="btn_download">Download »</button></div>
-          </form>
-          <div id="zipBox"></div>
-        </fieldset>
-      </div>
+        <div id="token-alerts"></div>
 
-      <div class="tab-pane" id="tab-profile">
-        <fieldset>
-          <legend data-i18n="sec_profile">ListenBrainz &amp; Service Settings</legend>
-          <form id="profileForm">
-            <div class="form-row"><label data-i18n="lbl_service_active">Service active:</label><input type="checkbox" id="prof-active" name="service_active" value="1" checked></div>
-            <div class="form-row"><label for="prof-lb-user" data-i18n="lbl_lb_user">ListenBrainz user:</label><input type="text" id="prof-lb-user" name="lb_user" class="input-retro"></div>
-            <div class="form-row"><label for="prof-lb-token" data-i18n="lbl_lb_token">ListenBrainz token:</label><input type="password" id="prof-lb-token" name="lb_token" class="input-retro" placeholder="Leave blank to keep existing"></div>
-            <div class="form-row"><label for="prof-prio" data-i18n="lbl_prio">Downloader priority:</label><input type="text" id="prof-prio" name="provider_priority" class="input-retro" value="yadal,yamdl,gamdl"></div>
-            <div class="form-row"><label data-i18n="lbl_weekly">Sync Weekly Exploration/Jams:</label><input type="checkbox" id="prof-weekly" name="weekly_playlists_enabled" value="1" checked></div>
-            <div class="btn-row"><button type="submit" class="btn-retro" data-i18n="btn_save_profile">Save profile</button></div>
+        <fieldset id="reauth-banner" class="notice-fieldset" style="display:none;">
+          <legend data-i18n="reauth_title">⚠ Navidrome Subsonic API</legend>
+          <p style="margin-bottom:6px;" data-i18n="reauth_hint">Your Navidrome Subsonic token is missing or invalid. Enter your password to generate a new encrypted token+salt.</p>
+          <form id="reauthForm" class="btn-row" method="post" action="javascript:void(0);" onsubmit="return false;" autocomplete="off">
+            <input type="text" id="reauth-user" name="username" class="input-retro" readonly style="max-width:130px;">
+            <input type="password" id="reauth-pass" name="password" class="input-retro" data-i18n-placeholder="reauth_pass_ph" placeholder="Password" required autocomplete="new-password" style="max-width:150px;">
+            <button type="submit" id="reauth-submit-btn" class="btn-retro" disabled data-i18n="reauth_btn">Update token</button>
           </form>
         </fieldset>
 
-        <fieldset id="user-activate-fieldset" style="display:none;">
-          <legend data-i18n="sec_activate">Recommendation Service Activation</legend>
-          <div class="notice-box" data-i18n="activate_explain">Activation prepares DailyDiscovery, Various, and Various Albums inside your music library (1775) with two-level protection: existing folders and files are NEVER deleted.</div>
-          <p id="user-activate-hint" style="margin-bottom:8px; font-weight:bold;"></p>
-          <div class="btn-row">
-            <button type="button" id="btn-activate-svc" class="btn-retro" onclick="activateUserService()" disabled data-i18n="btn_activate_svc">Activate Recommendation Service</button>
-            <button type="button" id="btn-deactivate-svc" class="btn-retro" onclick="deactivateUserService()" style="display:none; color:#c00000;" data-i18n="btn_deactivate_svc">Stop Recommendations</button>
-          </div>
-        </fieldset>
+        <div class="tab-pane active" id="tab-control">
+          <fieldset class="tile-card tile-status">
+            <legend data-i18n="sec_status">Discovery Status &amp; Quota</legend>
+            <div id="auth-overview-badges" class="tiles-badges"></div>
+            <div id="status-summary" class="status-meta"></div>
+            <div class="progress-wrap"><div class="progress-bar" id="quota-bar"></div></div>
+            <div id="quota-label" class="status-meta"></div>
+          </fieldset>
 
-        <fieldset id="admin-storage-fieldset" style="display:none;">
-          <legend data-i18n="sec_storage">Storage Folders &amp; Confirmation (Admin)</legend>
-          <div class="notice-box" data-i18n="storage_notice">Folders DailyDiscovery, Various, and Various Albums are created ONLY after confirmation (1775). On error, permissions roll back; pre-existing folders are NEVER deleted.</div>
-          <div id="suggested-libs" style="font-size:10px; margin-bottom:6px;"></div>
-          <form id="storageForm">
-            <div class="form-row"><label>music_root:</label><input type="text" id="st-music" name="music_root" class="input-retro" required></div>
-            <div class="form-row"><label>discovery_dir:</label><input type="text" id="st-disc" name="discovery_dir" class="input-retro" required></div>
-            <div class="form-row"><label>various_dir:</label><input type="text" id="st-var" name="various_dir" class="input-retro" required></div>
-            <div class="form-row"><label>various_albums_dir:</label><input type="text" id="st-varalb" name="various_albums_dir" class="input-retro" required></div>
-            <div class="form-row"><label>Nextcloud occ:</label><input type="checkbox" id="st-nc" name="nextcloud_enabled" value="1"></div>
-            <div class="form-row"><label>NC occ cmd:</label><input type="text" id="st-nc-cmd" name="nc_occ_cmd" class="input-retro" placeholder="php /var/www/nextcloud/occ"></div>
-            <div class="form-row"><label>NC music path:</label><input type="text" id="st-nc-m" name="nc_path_music" class="input-retro"></div>
-            <div class="form-row"><label>NC discovery path:</label><input type="text" id="st-nc-d" name="nc_path_discovery" class="input-retro"></div>
-            <div class="form-row"><label>NC various path:</label><input type="text" id="st-nc-v" name="nc_path_various" class="input-retro"></div>
-            <div class="form-row"><label>NC various albums:</label><input type="text" id="st-nc-va" name="nc_path_various_albums" class="input-retro"></div>
-            <div class="btn-row"><button type="submit" class="btn-retro" data-i18n="btn_confirm_storage">Confirm &amp; Setup Folders (1775)</button></div>
-          </form>
-        </fieldset>
-      </div>
+          <fieldset class="tile-card tile-playlists">
+            <legend data-i18n="sec_playlists">Playlists</legend>
+            <div class="btn-row">
+              <button type="button" class="btn-retro btn-primary" onclick="triggerRebuild(false, false)" data-i18n="btn_rebuild">Rebuild playlist</button>
+              <button type="button" class="btn-retro btn-tonal" onclick="triggerRebuild(true, false)" data-i18n="btn_init">Initialize all 3 (--init)</button>
+              <button type="button" class="btn-retro btn-tonal" onclick="triggerRebuild(false, true, false)" data-i18n="btn_dryrun">Preview (--dry-run)</button>
+              <button type="button" class="btn-retro btn-tonal" onclick="triggerRebuild(false, false, true)" data-i18n="btn_local_only">Rebuild (local only)</button>
+            </div>
+          </fieldset>
 
-      <div class="tab-pane" id="tab-providers">
-        <div class="notice-box" data-i18n="privacy_notice">Security &amp; Privacy: All tokens/sessions are encrypted per user in state/users/&lt;user&gt;/ and decrypted only in RAM (/dev/shm). Passwords are NEVER saved. See SECURITY.md.</div>
-        <fieldset>
-          <legend>TIDAL (yadal) — <a href="https://codeberg.org/tomkoid/yadal" target="_blank" rel="noopener noreferrer">tomkoid/yadal</a></legend>
-          <p id="yadal-status-line" style="margin-bottom:6px;"></p>
-          <p style="font-size:10px; opacity:.8; margin-bottom:6px;" data-i18n="yadal_auth_desc">Processed locally by yadal via official TIDAL PKCE OAuth.</p>
-          <div class="btn-row"><button type="button" class="btn-retro" onclick="startYadalAuth()" data-i18n="btn_start_yadal">Start TIDAL PKCE Auth</button></div>
-          <div id="yadal-auth-box" style="display:none; margin-top:6px;">
-            <div id="yadal-auth-link" style="margin-bottom:4px; word-break:break-all;"></div>
-            <div class="form-row"><input type="text" id="yadal-redirect-input" class="input-retro" placeholder="Paste redirect URL (https://tidal.com/android/login/auth?code=...)"><button type="button" class="btn-retro" onclick="sendYadalInput()">Submit</button></div>
-            <pre id="yadal-pty-out" class="log-box" style="height:80px;"></pre>
-          </div>
-        </fieldset>
-        <fieldset>
-          <legend>Yandex Music (yamdl) — <a href="https://github.com/Stmol/yandex-music-downloader" target="_blank" rel="noopener noreferrer">Stmol/yamdl</a> &amp; <a href="https://github.com/MarshalX/yandex-music-api" target="_blank" rel="noopener noreferrer">MarshalX/yandex-music-api</a></legend>
-          <p id="yamdl-status-line" style="margin-bottom:6px;"></p>
-          <p style="font-size:10px; opacity:.8; margin-bottom:6px;" data-i18n="yamdl_auth_desc">Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api.</p>
-          <div class="btn-row"><button type="button" class="btn-retro" onclick="startYamdlAuth()" data-i18n="btn_start_yamdl">Start Yandex Device Auth</button></div>
-          <div id="yamdl-auth-box" style="margin-top:6px; font-weight:bold;"></div>
-        </fieldset>
-        <fieldset>
-          <legend>Apple Music (gamdl) — <a href="https://github.com/glomatico/gamdl" target="_blank" rel="noopener noreferrer">glomatico/gamdl</a></legend>
-          <p id="gamdl-status-line" style="margin-bottom:6px;"></p>
-          <p style="font-size:10px; opacity:.8; margin-bottom:6px;" data-i18n="gamdl_auth_desc">Processed directly by gamdl CLI (Kotone/Widevine DRM). Apple password is never stored.</p>
-          <div class="btn-row"><button type="button" class="btn-retro" onclick="startGamdlAuth()" data-i18n="btn_start_gamdl">Start Apple Music Auth</button></div>
-          <div id="gamdl-auth-box" style="display:none; margin-top:6px;">
-            <div class="form-row"><input type="text" id="gamdl-pty-input" class="input-retro" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro" onclick="sendGamdlInput()">Send</button></div>
-            <pre id="gamdl-pty-out" class="log-box" style="height:90px;"></pre>
-          </div>
-        </fieldset>
-      </div>
+          <fieldset class="tile-card tile-nc nc-only" id="nc-fieldset" style="display:none;">
+            <legend data-i18n="sec_nc">Nextcloud Scan (occ files:scan)</legend>
+            <div class="btn-row">
+              <button type="button" class="btn-retro btn-primary" onclick="triggerScan('all')" data-i18n="btn_scan_all">Scan Nextcloud (all)</button>
+              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('music')">music</button>
+              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('various')">Various</button>
+              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('various_albums')">Various Albums</button>
+              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('discovery')">DailyDiscovery</button>
+            </div>
+          </fieldset>
 
-      <div class="tab-pane" id="tab-admin">
-        <fieldset>
-          <legend data-i18n="sec_debug">Diagnostics &amp; Debug Mode</legend>
-          <div class="btn-row"><button type="button" class="btn-retro" id="btn-debug-toggle" onclick="toggleDebugMode()">Debug: OFF</button><button type="button" class="btn-retro" onclick="runDiagnostics()" data-i18n="btn_diag">Run System Diagnostics</button></div>
-          <pre id="diag-out" class="log-box" style="height:100px; display:none; margin-top:6px;"></pre>
-        </fieldset>
-        <fieldset>
-          <legend data-i18n="sec_admin_users">Users, SSO, Quotas &amp; Storage</legend>
-          <div id="admin-disk-info" style="font-size:10px; margin-bottom:6px;"></div>
-          <div id="admin-users-wrap"></div>
-          <form id="adminUserForm" style="margin-top:8px; border-top:1px solid #999; padding-top:6px;">
-            <div class="form-row"><label>Username:</label><input type="text" id="adm-u" name="username" class="input-retro" required></div>
-            <div class="form-row"><label>SSO Enabled:</label><input type="checkbox" id="adm-sso" name="sso_enabled" value="1"></div>
-            <div class="form-row"><label>Service Active:</label><input type="checkbox" id="adm-active" name="service_active" value="1" checked></div>
-            <div class="form-row"><label>Quota (GB, 0=unlim):</label><input type="number" step="0.5" min="0" id="adm-quota" name="quota_gb" class="input-retro" value="5.0"></div>
-            <div class="form-row"><label>music_root:</label><input type="text" id="adm-mr" name="music_root" class="input-retro"></div>
-            <div class="form-row"><label>discovery_dir:</label><input type="text" id="adm-dd" name="discovery_dir" class="input-retro"></div>
-            <div class="form-row"><label>various_dir:</label><input type="text" id="adm-vd" name="various_dir" class="input-retro"></div>
-            <div class="form-row"><label>various_albums_dir:</label><input type="text" id="adm-vad" name="various_albums_dir" class="input-retro"></div>
-            <div class="btn-row"><button type="submit" class="btn-retro">Save User Settings</button></div>
-          </form>
-        </fieldset>
-        <fieldset><legend data-i18n="sec_admin_jobs">Worker Queue</legend><div id="admin-jobs-wrap"></div></fieldset>
+          <fieldset class="tile-card tile-dl">
+            <legend data-i18n="sec_dl">Media Download (TIDAL / Yandex / Apple Music)</legend>
+            <form id="dlForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+              <div class="form-row">
+                <label for="dl-provider" data-i18n="lbl_provider">Provider:</label>
+                <select id="dl-provider" name="provider" class="select-retro">
+                  <option value="auto" data-i18n="opt_auto">Auto (by URL)</option>
+                  <option value="yadal">TIDAL (yadal)</option>
+                  <option value="yamdl">Yandex Music (yamdl)</option>
+                  <option value="gamdl">Apple Music (gamdl)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="tidal-url" data-i18n="lbl_url">URL or ID:</label>
+                <input type="text" id="tidal-url" name="url" class="input-retro" data-i18n-placeholder="ph_url" placeholder="https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | isrc:..." required>
+              </div>
+              <div class="form-row">
+                <label for="dl-folder" data-i18n="lbl_folder">Folder (optional):</label>
+                <input type="text" id="dl-folder" name="folder_name" class="input-retro" data-i18n-placeholder="ph_folder" placeholder="Folder name to save tracks from a playlist or compilation">
+              </div>
+              <div class="form-row">
+                <label for="tidal-target" data-i18n="lbl_target">Destination:</label>
+                <select id="tidal-target" name="target" class="select-retro">
+                  <option value="various" data-i18n="opt_various">Various</option>
+                  <option value="various_albums" data-i18n="opt_various_albums">Various Albums</option>
+                  <option value="music" data-i18n="opt_music">music</option>
+                  <option value="zip" data-i18n="opt_zip">Download ZIP</option>
+                </select>
+              </div>
+              <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_download">Download »</button></div>
+            </form>
+            <div id="zipBox"></div>
+          </fieldset>
+        </div>
+
+        <div class="tab-pane" id="tab-profile">
+          <fieldset>
+            <legend data-i18n="sec_profile">ListenBrainz &amp; Service Settings</legend>
+            <form id="profileForm" method="post" action="javascript:void(0);" onsubmit="return false;" autocomplete="off">
+              <div class="form-row"><label data-i18n="lbl_service_active">Service active:</label><input type="checkbox" id="prof-active" name="service_active" value="1" class="switch-input" checked></div>
+              <div class="form-row"><label for="prof-lb-user" data-i18n="lbl_lb_user">ListenBrainz user:</label><input type="text" id="prof-lb-user" name="lb_user" class="input-retro" autocomplete="off"></div>
+              <div class="form-row"><label for="prof-lb-token" data-i18n="lbl_lb_token">ListenBrainz token:</label><input type="password" id="prof-lb-token" name="lb_token" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
+              <div class="form-row"><label for="prof-prio" data-i18n="lbl_prio">Downloader priority:</label><input type="text" id="prof-prio" name="provider_priority" class="input-retro" value="yadal,yamdl,gamdl"></div>
+              <div class="form-row"><label data-i18n="lbl_weekly">Sync Weekly Exploration/Jams:</label><input type="checkbox" id="prof-weekly" name="weekly_playlists_enabled" value="1" class="switch-input" checked></div>
+              <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_profile">Save profile</button></div>
+            </form>
+          </fieldset>
+
+          <fieldset id="user-activate-fieldset" style="display:none;">
+            <legend data-i18n="sec_activate">Recommendation Service Activation</legend>
+            <div class="notice-box" data-i18n="activate_explain">Activation prepares DailyDiscovery, Various, and Various Albums inside your music library (1775) with two-level protection: existing folders and files are NEVER deleted.</div>
+            <p id="user-activate-hint" style="margin-bottom:8px; font-weight:bold;"></p>
+            <div class="btn-row">
+              <button type="button" id="btn-activate-svc" class="btn-retro btn-primary" onclick="activateUserService()" disabled data-i18n="btn_activate_svc">Activate Recommendation Service</button>
+              <button type="button" id="btn-deactivate-svc" class="btn-retro btn-danger" onclick="deactivateUserService()" style="display:none;" data-i18n="btn_deactivate_svc">Stop Recommendations</button>
+            </div>
+          </fieldset>
+
+          <fieldset id="admin-storage-fieldset" style="display:none;">
+            <legend data-i18n="sec_storage">Storage Folders &amp; Confirmation (Admin)</legend>
+            <div class="notice-box" data-i18n="storage_notice">Folders DailyDiscovery, Various, and Various Albums are created ONLY after confirmation (1775). On error, permissions roll back; pre-existing folders are NEVER deleted.</div>
+            <div id="suggested-libs" class="status-meta" style="margin-bottom:6px;"></div>
+            <form id="storageForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+              <div class="form-row"><label>music_root:</label><input type="text" id="st-music" name="music_root" class="input-retro" required></div>
+              <div class="form-row"><label>discovery_dir:</label><input type="text" id="st-disc" name="discovery_dir" class="input-retro" required></div>
+              <div class="form-row"><label>various_dir:</label><input type="text" id="st-var" name="various_dir" class="input-retro" required></div>
+              <div class="form-row"><label>various_albums_dir:</label><input type="text" id="st-varalb" name="various_albums_dir" class="input-retro" required></div>
+              <div class="form-row"><label>Nextcloud occ:</label><input type="checkbox" id="st-nc" name="nextcloud_enabled" value="1" class="switch-input"></div>
+              <div id="st-nc-fields">
+                <div class="form-row"><label>NC occ cmd:</label><input type="text" id="st-nc-cmd" name="nc_occ_cmd" class="input-retro" placeholder="php /var/www/nextcloud/occ"></div>
+                <div class="form-row"><label>NC music path:</label><input type="text" id="st-nc-m" name="nc_path_music" class="input-retro"></div>
+                <div class="form-row"><label>NC discovery path:</label><input type="text" id="st-nc-d" name="nc_path_discovery" class="input-retro"></div>
+                <div class="form-row"><label>NC various path:</label><input type="text" id="st-nc-v" name="nc_path_various" class="input-retro"></div>
+                <div class="form-row"><label>NC various albums:</label><input type="text" id="st-nc-va" name="nc_path_various_albums" class="input-retro"></div>
+              </div>
+              <div class="btn-row"><button type="submit" id="btn-confirm-storage" class="btn-retro btn-primary" data-i18n="btn_confirm_storage">Confirm &amp; Setup Folders (1775)</button></div>
+              <div id="storage-progress-box" class="storage-progress-box" style="display:none;">
+                <div class="progress-wrap"><div class="progress-bar" id="storage-progress-bar"></div></div>
+                <div id="storage-progress-text" class="storage-progress-text"></div>
+                <ul id="storage-steps-list" class="storage-steps-list"></ul>
+              </div>
+            </form>
+          </fieldset>
+        </div>
+
+        <div class="tab-pane" id="tab-providers">
+          <div class="notice-box" data-i18n="privacy_notice">Security &amp; Privacy: All tokens/sessions are encrypted per user in state/users/&lt;user&gt;/ and decrypted only in RAM (/dev/shm). Passwords are NEVER saved. See SECURITY.md.</div>
+          <fieldset>
+            <legend>TIDAL (yadal) — <a href="https://codeberg.org/tomkoid/yadal" target="_blank" rel="noopener noreferrer">tomkoid/yadal</a></legend>
+            <p id="yadal-status-line" style="margin-bottom:6px;"></p>
+            <p class="status-meta" style="margin-bottom:6px;" data-i18n="yadal_auth_desc">Processed locally by yadal via official TIDAL PKCE OAuth.</p>
+            <div class="btn-row"><button type="button" class="btn-retro btn-primary" onclick="startYadalAuth()" data-i18n="btn_start_yadal">Start TIDAL PKCE Auth</button></div>
+            <div id="yadal-auth-box" style="display:none; margin-top:6px;">
+              <div id="yadal-auth-link" style="margin-bottom:4px; word-break:break-all;"></div>
+              <div class="form-row"><input type="text" id="yadal-redirect-input" class="input-retro" autocomplete="off" placeholder="Paste redirect URL (https://tidal.com/android/login/auth?code=...)"><button type="button" class="btn-retro btn-tonal" onclick="sendYadalInput()">Submit</button></div>
+              <pre id="yadal-pty-out" class="log-box" style="height:80px;"></pre>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Yandex Music (yamdl) — <a href="https://github.com/Stmol/yandex-music-downloader" target="_blank" rel="noopener noreferrer">Stmol/yamdl</a> &amp; <a href="https://github.com/MarshalX/yandex-music-api" target="_blank" rel="noopener noreferrer">MarshalX/yandex-music-api</a></legend>
+            <p id="yamdl-status-line" style="margin-bottom:6px;"></p>
+            <p class="status-meta" style="margin-bottom:6px;" data-i18n="yamdl_auth_desc">Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api.</p>
+            <div class="btn-row"><button type="button" class="btn-retro btn-primary" onclick="startYamdlAuth()" data-i18n="btn_start_yamdl">Start Yandex Device Auth</button></div>
+            <div id="yamdl-auth-box" style="margin-top:6px; font-weight:bold;"></div>
+          </fieldset>
+          <fieldset>
+            <legend>Apple Music (gamdl) — <a href="https://github.com/glomatico/gamdl" target="_blank" rel="noopener noreferrer">glomatico/gamdl</a></legend>
+            <p id="gamdl-status-line" style="margin-bottom:6px;"></p>
+            <p class="status-meta" style="margin-bottom:6px;" data-i18n="gamdl_auth_desc">Processed directly by gamdl CLI (Kotone/Widevine DRM). Apple password is never stored.</p>
+            <div class="btn-row"><button type="button" class="btn-retro btn-primary" onclick="startGamdlAuth()" data-i18n="btn_start_gamdl">Start Apple Music Auth</button></div>
+            <div id="gamdl-pty-box-wrap">
+              <div id="gamdl-auth-box" style="display:none; margin-top:6px;">
+                <div class="form-row"><input type="password" id="gamdl-pty-input" class="input-retro" autocomplete="off" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro btn-tonal" onclick="sendGamdlInput()">Send</button></div>
+                <pre id="gamdl-pty-out" class="log-box" style="height:90px;"></pre>
+              </div>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="tab-pane" id="tab-admin">
+          <fieldset>
+            <legend data-i18n="sec_debug">Diagnostics &amp; Debug Mode</legend>
+            <div class="btn-row"><button type="button" class="btn-retro btn-tonal" id="btn-debug-toggle" onclick="toggleDebugMode()">Debug: OFF</button><button type="button" class="btn-retro btn-primary" onclick="runDiagnostics()" data-i18n="btn_diag">Run System Diagnostics</button></div>
+            <pre id="diag-out" class="log-box" style="height:100px; display:none; margin-top:6px;"></pre>
+          </fieldset>
+          <fieldset>
+            <legend data-i18n="sec_admin_nc_global">Global Server Nextcloud OCC</legend>
+            <form id="globalNcForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+              <div class="form-row"><label data-i18n="lbl_global_nc_en">Server Nextcloud OCC enabled:</label><input type="checkbox" id="glob-nc-en" name="enabled" value="1" class="switch-input"></div>
+              <div class="form-row"><label for="glob-nc-cmd" data-i18n="lbl_global_nc_cmd">Default occ command:</label><input type="text" id="glob-nc-cmd" name="occ_cmd" class="input-retro" placeholder="php /var/www/nextcloud/occ"></div>
+              <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_global_nc">Save Global OCC</button></div>
+            </form>
+          </fieldset>
+          <fieldset>
+            <legend data-i18n="sec_admin_users">Users, SSO, Quotas &amp; Storage</legend>
+            <div id="admin-disk-info" class="status-meta" style="margin-bottom:6px;"></div>
+            <div id="admin-users-wrap" class="table-scroll"></div>
+            <form id="adminUserForm" method="post" action="javascript:void(0);" onsubmit="return false;" style="margin-top:8px; border-top:1px solid rgba(128,128,128,0.25); padding-top:8px;">
+              <div class="form-row"><label>Username:</label><input type="text" id="adm-u" name="username" class="input-retro" required></div>
+              <div class="form-row"><label>SSO Enabled:</label><input type="checkbox" id="adm-sso" name="sso_enabled" value="1" class="switch-input"></div>
+              <div class="form-row"><label>Service Active:</label><input type="checkbox" id="adm-active" name="service_active" value="1" class="switch-input" checked></div>
+              <div class="form-row"><label>Quota (GB, 0=unlim):</label><input type="number" step="0.5" min="0" id="adm-quota" name="quota_gb" class="input-retro" value="5.0"></div>
+              <div class="form-row"><label>music_root:</label><input type="text" id="adm-mr" name="music_root" class="input-retro"></div>
+              <div class="form-row"><label>discovery_dir:</label><input type="text" id="adm-dd" name="discovery_dir" class="input-retro"></div>
+              <div class="form-row"><label>various_dir:</label><input type="text" id="adm-vd" name="various_dir" class="input-retro"></div>
+              <div class="form-row"><label>various_albums_dir:</label><input type="text" id="adm-vad" name="various_albums_dir" class="input-retro"></div>
+              <div class="form-row"><label>Nextcloud OCC:</label><input type="checkbox" id="adm-nc" name="nextcloud_enabled" value="1" class="switch-input"></div>
+              <div class="form-row"><label>NC occ cmd:</label><input type="text" id="adm-nc-cmd" name="nc_occ_cmd" class="input-retro" placeholder="Leave blank to use global occ"></div>
+              <div class="form-row"><label>NC music path:</label><input type="text" id="adm-nc-m" name="nc_path_music" class="input-retro"></div>
+              <div class="form-row"><label>NC discovery path:</label><input type="text" id="adm-nc-d" name="nc_path_discovery" class="input-retro"></div>
+              <div class="form-row"><label>NC various path:</label><input type="text" id="adm-nc-v" name="nc_path_various" class="input-retro"></div>
+              <div class="form-row"><label>NC various albums:</label><input type="text" id="adm-nc-va" name="nc_path_various_albums" class="input-retro"></div>
+              <div class="btn-row"><button type="submit" class="btn-retro btn-primary">Save User Settings</button></div>
+            </form>
+          </fieldset>
+          <fieldset><legend data-i18n="sec_admin_jobs">Worker Queue</legend><div id="admin-jobs-wrap" class="table-scroll"></div></fieldset>
+        </div>
       </div>
+      <div class="window-statusbar"><span id="status-text" data-i18n="status_ready">Ready.</span><span id="user-badge">SSL • SQLite</span></div>
     </div>
-    <div class="window-statusbar"><span id="status-text" data-i18n="status_ready">Ready.</span><span id="user-badge">SSL • SQLite</span></div>
-  </div>
 
-  <div class="window" id="logs-window" onmousedown="focusWindow('logs-window')">
-    <div class="window-header" data-target="logs-window">
-      <div data-i18n="win_logs">📄 Execution Log (daily_discovery.log)</div>
-      <div class="window-controls"><span class="win-btn" onclick="minimizeWindow('logs-window')" data-i18n-title="minimize" title="Minimize">_</span><span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span></div>
-    </div>
-    <div class="window-body">
-      <div class="btn-row" style="margin-top:0; margin-bottom:6px;">
-        <button type="button" class="btn-retro" onclick="copyLogs()" data-i18n="btn_copy">Copy log</button>
-        <button type="button" class="btn-retro" onclick="downloadLogs()" data-i18n="btn_dl_log">Download .txt</button>
-        <button type="button" class="btn-retro" onclick="refreshLogs(true)" data-i18n="btn_refresh">Refresh</button>
-        <select id="log-level-filter" class="lang-select" onchange="refreshLogs(true)"><option value="ALL">ALL</option><option value="DEBUG">DEBUG</option><option value="ERROR">ERROR/WARN</option></select>
-        <label style="display:flex; align-items:center; gap:3px; cursor:pointer;"><input type="checkbox" id="log-mine-only" onchange="refreshLogs(true)"> <span data-i18n="lbl_mine_only">My logs</span></label>
-        <label style="display:flex; align-items:center; gap:3px; margin-left:auto; cursor:pointer;"><input type="checkbox" id="autoRefresh" checked> <span data-i18n="lbl_autorefresh">Auto</span></label>
+    <div class="window" id="logs-window" onmousedown="focusWindow('logs-window')">
+      <div class="window-header" data-target="logs-window">
+        <div data-i18n="win_logs">📄 Execution Log (daily_discovery.log)</div>
+        <div class="window-controls"><span class="win-btn" onclick="minimizeWindow('logs-window')" data-i18n-title="minimize" title="Minimize">_</span><span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span></div>
       </div>
-      <pre class="log-box" id="logs">Loading...</pre>
+      <div class="window-body">
+        <div class="btn-row log-toolbar" style="margin-top:0; margin-bottom:6px;">
+          <button type="button" class="btn-retro btn-tonal" onclick="copyLogs()" data-i18n="btn_copy">Copy log</button>
+          <button type="button" class="btn-retro btn-tonal" onclick="downloadLogs()" data-i18n="btn_dl_log">Download .txt</button>
+          <button type="button" class="btn-retro btn-primary" onclick="refreshLogs(true)" data-i18n="btn_refresh">Refresh</button>
+          <select id="log-level-filter" class="lang-select" onchange="refreshLogs(true)"><option value="ALL">ALL</option><option value="DEBUG">DEBUG</option><option value="ERROR">ERROR/WARN</option></select>
+          <label class="inline-check"><input type="checkbox" id="log-mine-only" onchange="refreshLogs(true)"> <span data-i18n="lbl_mine_only">My logs</span></label>
+          <label class="inline-check" style="margin-left:auto;"><input type="checkbox" id="autoRefresh" checked> <span data-i18n="lbl_autorefresh">Auto</span></label>
+        </div>
+        <pre class="log-box" id="logs">Loading...</pre>
+      </div>
+      <div class="window-statusbar"><span id="log-status" data-i18n="log_select_hint">Selection and copying enabled</span><span id="log-interval-lbl" data-i18n="log_interval">Refresh: 2 sec</span></div>
     </div>
-    <div class="window-statusbar"><span id="log-status" data-i18n="log_select_hint">Selection and copying enabled</span><span data-i18n="log_interval">Refresh: 2 sec</span></div>
-  </div>
+  </main>
 
   <div class="taskbar">
     <div class="taskbar-item active" id="tb-main-window" onclick="toggleWindow('main-window')" data-i18n="tb_main">📁 Daily Discovery</div>
@@ -283,8 +308,10 @@
       <label for="theme-select" data-i18n="theme_label" style="font-size:10px;">Theme:</label>
       <select id="theme-select" class="lang-select" onchange="setTheme(this.value)">
         <option value="retro" data-i18n="theme_retro">Retro XP</option>
-        <option value="light" data-i18n="theme_light">Modern Light</option>
-        <option value="dark" data-i18n="theme_dark">Modern Dark</option>
+        <option value="light" data-i18n="theme_light">Google Light</option>
+        <option value="dark" data-i18n="theme_dark">Google Dark</option>
+        <option value="metro" data-i18n="theme_metro">Metro Light</option>
+        <option value="y2k" data-i18n="theme_y2k">Y2K / Aero</option>
       </select>
       <label for="lang-select" data-i18n="lang_label" style="font-size:10px; margin-left:6px;">Page language:</label>
       <select id="lang-select" class="lang-select" onchange="setLanguage(this.value)">

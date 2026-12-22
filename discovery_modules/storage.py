@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import time
 from pathlib import Path
+from typing import Callable
 
 from discovery_modules.config import env_str
 from discovery_modules.db import (
@@ -81,10 +82,23 @@ def pick_free_target(target_dir: Path, src_path: Path) -> Path:
     return target_dir / f"{src_path.stem}_{ts}_{os.urandom(3).hex()}{src_path.suffix}"
 
 
+def resolve_occ_cmd(storage_cmd: str = "") -> str:
+    if storage_cmd and storage_cmd.strip():
+        return storage_cmd.strip()
+    try:
+        from discovery_modules.db import get_setting
+        glob = get_setting("global_nc_occ_cmd", "").strip()
+        if glob:
+            return glob
+    except Exception:
+        pass
+    return env_str("NEXTCLOUD_OCC_CMD", "").strip()
+
+
 def run_nextcloud_scan_for_user(storage: dict, rel_paths: list[str], tag: str = "NC", username: str = "") -> bool:
     if not storage.get("nextcloud_enabled"):
         return True
-    occ_cmd = (storage.get("nc_occ_cmd") or env_str("NEXTCLOUD_OCC_CMD", "")).strip()
+    occ_cmd = resolve_occ_cmd(str(storage.get("nc_occ_cmd") or ""))
     if not occ_cmd:
         return True
     base_cmd = shlex.split(occ_cmd)
@@ -105,6 +119,82 @@ def run_nextcloud_scan_for_user(storage: dict, rel_paths: list[str], tag: str = 
     return ok_all
 
 
+def _is_non_public_host(host: str) -> bool:
+    h = host.strip().lower().split(":")[0].strip("[]")
+    return not h or h in ("localhost", "127.0.0.1", "::1") or h.startswith("127.")
+
+
+def detect_nextcloud_public_url(storage: dict, *, force_refresh: bool = False) -> str:
+    """Resolves public Nextcloud URL via NEXTCLOUD_URL env or `occ config:system:get` (cached in SQLite)."""
+    explicit = env_str("NEXTCLOUD_URL", "") or str(storage.get("nc_url") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    if not storage.get("nextcloud_enabled"):
+        return ""
+    occ_cmd = (storage.get("nc_occ_cmd") or env_str("NEXTCLOUD_OCC_CMD", "")).strip()
+    if not occ_cmd:
+        return ""
+
+    import hashlib, json
+    from discovery_modules.db import get_setting, set_setting
+
+    cache_key = "nc_url_cache:" + hashlib.sha256(occ_cmd.encode("utf-8")).hexdigest()[:12]
+    if not force_refresh:
+        raw_cache = get_setting(cache_key, "")
+        if raw_cache:
+            with contextlib.suppress(Exception):
+                cached = json.loads(raw_cache)
+                ttl = 3600 if cached.get("url") else 300
+                if (time.time() - float(cached.get("ts", 0))) < ttl:
+                    return str(cached.get("url") or "")
+
+    base_cmd = shlex.split(occ_cmd)
+
+    def _occ_get(key: str) -> list[str]:
+        try:
+            proc = subprocess.run(
+                base_cmd + ["config:system:get", key],
+                capture_output=True, text=True, timeout=8,
+            )
+            if proc.returncode == 0:
+                return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        except Exception:
+            pass
+        return []
+
+    detected = ""
+    cli_urls = _occ_get("overwrite.cli.url")
+    if cli_urls:
+        cand = cli_urls[0].rstrip("/")
+        if cand.startswith(("http://", "https://")):
+            host_part = cand.split("://", 1)[1].split("/", 1)[0]
+            if not _is_non_public_host(host_part):
+                detected = cand
+
+    if not detected:
+        proto = (_occ_get("overwriteprotocol") or ["https"])[0].lower()
+        if proto not in ("http", "https"):
+            proto = "https"
+        webroot = (_occ_get("overwritewebroot") or [""])[0].strip()
+        if webroot and not webroot.startswith("/"):
+            webroot = "/" + webroot
+        webroot = webroot.rstrip("/")
+
+        ow_host = (_occ_get("overwritehost") or [""])[0].strip()
+        if ow_host and not _is_non_public_host(ow_host):
+            detected = f"{proto}://{ow_host}{webroot}"
+        else:
+            domains = [d for d in _occ_get("trusted_domains") if not _is_non_public_host(d)]
+            fqdns = [d for d in domains if any(c.isalpha() for c in d)]
+            chosen = fqdns[0] if fqdns else (domains[0] if domains else "")
+            if chosen:
+                detected = f"{proto}://{chosen}{webroot}"
+
+    with contextlib.suppress(Exception):
+        set_setting(cache_key, json.dumps({"url": detected, "ts": time.time()}))
+    return detected
+
+
 def confirm_and_setup_user_storage(
     username: str,
     *,
@@ -118,22 +208,37 @@ def confirm_and_setup_user_storage(
     nc_path_discovery: str = "",
     nc_path_various: str = "",
     nc_path_various_albums: str = "",
+    persist_db: bool = True,
+    conn: sqlite3.Connection | None = None,
+    progress_cb: Callable[[str, int, str], None] | None = None,
 ) -> tuple[bool, str]:
     """
     Validates paths, creates directories with sticky bit 1775, verifies Nextcloud if enabled.
     On any error: rolls back permissions; NEVER deletes pre-existing directories.
     """
+    def _report(step: str, pct: int, detail: str = "") -> None:
+        if progress_cb:
+            with contextlib.suppress(Exception):
+                progress_cb(step, pct, detail)
+
+    _report("validating", 15, "Validating paths...")
     if not all([music_root.strip(), discovery_dir.strip(), various_dir.strip(), various_albums_dir.strip()]):
-        return False, "All four storage paths (music_root, discovery_dir, various_dir, various_albums_dir) are required"
+        msg = "All four storage paths (music_root, discovery_dir, various_dir, various_albums_dir) are required"
+        _report("error", 100, msg)
+        return False, msg
 
     root_p = Path(music_root).resolve()
     disc_p = Path(discovery_dir).resolve()
     if disc_p == root_p:
-        return False, "discovery_dir must be inside music_root and cannot equal music_root"
+        msg = "discovery_dir must be inside music_root and cannot equal music_root"
+        _report("error", 100, msg)
+        return False, msg
     try:
         disc_p.relative_to(root_p)
     except ValueError:
-        return False, "discovery_dir must be inside music_root"
+        msg = "discovery_dir must be inside music_root"
+        _report("error", 100, msg)
+        return False, msg
 
     dirs_to_prepare = [
         ("DailyDiscovery", Path(discovery_dir)),
@@ -161,8 +266,11 @@ def confirm_and_setup_user_storage(
 
     try:
         if not root_p.exists():
-            return False, f"music_root does not exist: {music_root}"
+            msg = f"music_root does not exist: {music_root}"
+            _report("error", 100, msg)
+            return False, msg
 
+        _report("creating_dirs", 35, "Preparing folders...")
         for label, d in dirs_to_prepare:
             if d.exists():
                 old_mode = d.stat().st_mode & 0o7777
@@ -171,43 +279,58 @@ def confirm_and_setup_user_storage(
             else:
                 d.mkdir(parents=True, exist_ok=True)
                 newly_created.append(d)
+
+        _report("setting_perms", 60, "Applying 1775 permissions...")
+        for _, d in dirs_to_prepare:
             os.chmod(d, 0o1775)
             probe = d / f".dd_probe_{os.getpid()}"
             probe.write_text("ok", encoding="utf-8")
             probe.unlink()
 
         if nextcloud_enabled:
+            _report("scanning_nc", 80, "Running Nextcloud occ scan...")
             test_storage = {
                 "nextcloud_enabled": 1,
-                "nc_occ_cmd": nc_occ_cmd or env_str("NEXTCLOUD_OCC_CMD", ""),
+                "nc_occ_cmd": resolve_occ_cmd(nc_occ_cmd),
             }
             paths_to_scan = [p for p in (nc_path_discovery, nc_path_various, nc_path_various_albums) if p]
             if not paths_to_scan:
                 note = rollback()
-                return False, f"Nextcloud enabled but no NC paths provided. {note}"
+                msg = f"Nextcloud enabled but no NC paths provided. {note}"
+                _report("error", 100, msg)
+                return False, msg
             if not run_nextcloud_scan_for_user(test_storage, paths_to_scan, username=username):
                 note = rollback()
-                return False, f"Nextcloud occ scan failed. {note}"
+                msg = f"Nextcloud occ scan failed. {note}"
+                _report("error", 100, msg)
+                return False, msg
 
-        upsert_user_storage(
-            username,
-            music_root=music_root,
-            discovery_dir=discovery_dir,
-            various_dir=various_dir,
-            various_albums_dir=various_albums_dir,
-            nextcloud_enabled=1 if nextcloud_enabled else 0,
-            nc_occ_cmd=nc_occ_cmd,
-            nc_path_music=nc_path_music,
-            nc_path_discovery=nc_path_discovery,
-            nc_path_various=nc_path_various,
-            nc_path_various_albums=nc_path_various_albums,
-            dirs_confirmed=1,
-        )
-        return True, "Storage confirmed and configured (1775)."
+        _report("saving_db", 95, "Saving storage config...")
+        if persist_db:
+            upsert_user_storage(
+                username,
+                conn=conn,
+                music_root=music_root,
+                discovery_dir=discovery_dir,
+                various_dir=various_dir,
+                various_albums_dir=various_albums_dir,
+                nextcloud_enabled=1 if nextcloud_enabled else 0,
+                nc_occ_cmd=nc_occ_cmd,
+                nc_path_music=nc_path_music,
+                nc_path_discovery=nc_path_discovery,
+                nc_path_various=nc_path_various,
+                nc_path_various_albums=nc_path_various_albums,
+                dirs_confirmed=1,
+            )
+        ok_msg = "Storage confirmed and configured (1775)."
+        _report("done", 100, ok_msg)
+        return True, ok_msg
     except Exception as exc:
         log_msg(f"Storage setup error: {exc}", level="ERROR", user=username, exc=exc)
         note = rollback()
-        return False, f"{exc}. {note}"
+        err_msg = f"{exc}. {note}"
+        _report("error", 100, err_msg)
+        return False, err_msg
 
 
 def get_dir_size_bytes(path: Path) -> int:
@@ -231,6 +354,8 @@ def enforce_user_quota(
     *,
     confirmed_unstarred_paths: set[str],
     active_song_norms: set[str] | None = None,
+    active_song_ids: set[str] | None = None,
+    song_id_to_path: dict[str, str] | None = None,
     dry_run: bool = False,
 ) -> bool:
     if quota_gb is None or quota_gb <= 0 or not discovery_dir.exists():
@@ -240,6 +365,12 @@ def enforce_user_quota(
     if cur_bytes <= limit_bytes:
         return False
 
+    protected_paths = set(active_song_paths)
+    if active_song_ids and song_id_to_path:
+        for sid in active_song_ids:
+            if sid in song_id_to_path:
+                protected_paths.add(song_id_to_path[sid])
+
     active_norms = active_song_norms or set()
     changed = False
     for entry in list_managed_files_fifo(username):
@@ -247,7 +378,7 @@ def enforce_user_quota(
             break
         fp = Path(entry["file_path"])
         mpath = normalize_managed_path(fp)
-        if mpath in active_song_paths or (entry.get("norm") and entry["norm"] in active_norms):
+        if mpath in protected_paths or (entry.get("norm") and entry["norm"] in active_norms):
             continue
         if mpath not in confirmed_unstarred_paths:
             log_debug(f"[QUOTA] Skipping unknown/starred status: {fp.name}", user=username)

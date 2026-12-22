@@ -11,6 +11,7 @@ STATE_DIR="$APP_DIR/state"
 LOGS_DIR="$APP_DIR/logs"
 BACKUP_ROOT="/var/backups/daily_discovery"
 BACKUP_SNAPSHOTS_DIR="$BACKUP_ROOT/snapshots"
+BACKUP_KEYS_DIR="$BACKUP_ROOT/keys"
 INSTALL_LOG_FILE="$LOGS_DIR/install.log"
 APP_LOG_FILE="$LOGS_DIR/daily_discovery.log"
 SVC_USER="navidrome"
@@ -251,16 +252,70 @@ target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 PY
 }
 
-# --- Consistent Backup (SQLite Backup API + 3 snapshots) & Restore ---
+apply_app_permissions() {
+  mkdir -p "$STATE_DIR/users" "$LOGS_DIR" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
+  touch "$APP_LOG_FILE" "$INSTALL_LOG_FILE"
+
+  # Least-privilege permissions: root:<SVC_GROUP> owns code & static assets (0750 dirs / 0640 files)
+  chown -R root:"$SVC_GROUP" "$APP_DIR"
+  find "$APP_DIR" -maxdepth 4 -path "$APP_DIR/venv" -prune -o -type d -exec chmod 0750 {} + 2>/dev/null || true
+  find "$APP_DIR" -maxdepth 4 -path "$APP_DIR/venv" -prune -o -type f -exec chmod 0640 {} + 2>/dev/null || true
+
+  for py_entry in daily_discovery.py mb_prefetch.py web_panel.py; do
+    [[ -f "$APP_DIR/$py_entry" ]] && chmod 0750 "$APP_DIR/$py_entry"
+  done
+  if [[ -f "$APP_DIR/install.sh" ]]; then
+    chown root:root "$APP_DIR/install.sh"
+    chmod 0700 "$APP_DIR/install.sh"
+  fi
+  if [[ -d "$APP_DIR/venv" ]]; then
+    chown -R root:"$SVC_GROUP" "$APP_DIR/venv"
+    chmod -R u+rwX,g+rX,g-w,o-rwx "$APP_DIR/venv"
+    [[ -d "$APP_DIR/venv/bin" ]] && find "$APP_DIR/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
+  fi
+
+  chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$STATE_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
+  find "$STATE_DIR" -type d -exec chmod 0750 {} + 2>/dev/null || true
+  find "$STATE_DIR" -type f -exec chmod 0600 {} + 2>/dev/null || true
+  chmod 0750 "$LOGS_DIR"
+  chmod 0640 "$APP_LOG_FILE" "$INSTALL_LOG_FILE" 2>/dev/null || true
+  if [[ -f "$APP_DIR/.env" ]]; then
+    chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"
+    chmod 0600 "$APP_DIR/.env"
+  fi
+  if [[ -f "$STATE_DIR/.master.key" ]]; then
+    chown "$SVC_USER:$SVC_GROUP" "$STATE_DIR/.master.key"
+    chmod 0600 "$STATE_DIR/.master.key"
+  fi
+}
+# --- Consistent Backup (SQLite Backup API + Separate Master Key + 3 snapshots) & Restore ---
 create_snapshot_backup() {
   [[ -d "$APP_DIR" ]] || return 0
-  mkdir -p "$BACKUP_SNAPSHOTS_DIR"
-  local ts snap_dir db_path
+  mkdir -p "$BACKUP_SNAPSHOTS_DIR" "$BACKUP_KEYS_DIR"
+  chmod 0700 "$BACKUP_ROOT" "$BACKUP_SNAPSHOTS_DIR" "$BACKUP_KEYS_DIR"
+
+  local ts snap_dir db_path master_key_path
   ts="$(date +%Y%m%d_%H%M%S)"
   snap_dir="$BACKUP_SNAPSHOTS_DIR/$ts"
   mkdir -p "$snap_dir/app" "$snap_dir/systemd"
 
-  tar -C "$APP_DIR" --exclude='./venv' --exclude='./logs/*.gz' --exclude='./state/daily_discovery.db*' -cf - . | tar -C "$snap_dir/app" -xf -
+  # DDN-02: Exclude state/.master.key from the snapshot tarball containing DB & .env ciphertexts
+  tar -C "$APP_DIR" \
+    --exclude='./venv' \
+    --exclude='./logs/*.gz' \
+    --exclude='./state/daily_discovery.db*' \
+    --exclude='./state/.master.key*' \
+    -cf - . | tar -C "$snap_dir/app" -xf -
+
+  master_key_path="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
+  if [[ -f "$master_key_path" ]]; then
+    install -m 0600 -o root -g root "$master_key_path" "$BACKUP_KEYS_DIR/.master.key.${ts}"
+    security_warn "Master key (.master.key) was EXCLUDED from the DB snapshot and exported separately to: $BACKUP_KEYS_DIR/.master.key.${ts}" \
+                  "Мастер-ключ (.master.key) ИСКЛЮЧЁН из архива с БД и экспортирован отдельно в: $BACKUP_KEYS_DIR/.master.key.${ts}"
+    security_warn "Move $BACKUP_KEYS_DIR/.master.key.${ts} to offline/separate secret storage if snapshots are synced off-host." \
+                  "Перенесите $BACKUP_KEYS_DIR/.master.key.${ts} в отдельное защищённое хранилище, если бэкапы копируются на внешний диск/сервер."
+  fi
+
   db_path="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
   if [[ -f "$db_path" ]]; then
     python3 - "$db_path" "$snap_dir/app/state/daily_discovery.db" <<'PY'
@@ -287,19 +342,61 @@ PY
   fi
   LAST_SNAPSHOT_DIR="$snap_dir"
   ok "$(t "Created consistent backup snapshot: $snap_dir" "Создан консистентный бэкап: $snap_dir")"
-  local snaps=()
+
+  local snaps=() i
   mapfile -t snaps < <(ls -1dt "$BACKUP_SNAPSHOTS_DIR"/*/ 2>/dev/null || true)
   if [[ ${#snaps[@]} -gt 3 ]]; then
-    local i
     for ((i=3; i<${#snaps[@]}; i++)); do
       rm -rf "${snaps[$i]}"
       warn "$(t "Pruned old backup: ${snaps[$i]}" "Удалён старый бэкап: ${snaps[$i]}")"
     done
   fi
+  local keys=()
+  mapfile -t keys < <(ls -1t "$BACKUP_KEYS_DIR"/.master.key.* 2>/dev/null || true)
+  if [[ ${#keys[@]} -gt 3 ]]; then
+    for ((i=3; i<${#keys[@]}; i++)); do
+      rm -f "${keys[$i]}"
+    done
+  fi
+}
+
+restore_crontab_entry() {
+  local user="$1" snap_cron_file="$2"
+  [[ -s "$snap_cron_file" ]] || return 0
+  command -v crontab >/dev/null 2>&1 || return 0
+  id "$user" >/dev/null 2>&1 || return 0
+
+  local snap_line
+  snap_line="$(grep -F "${APP_DIR}/daily_discovery.py" "$snap_cron_file" | head -n1 || true)"
+  [[ -n "$snap_line" ]] || return 0
+
+  local old_cron rc=0
+  set +e
+  old_cron="$(crontab -u "$user" -l 2>&1)"
+  rc=$?
+  set -e
+
+  local tmp_cron
+  tmp_cron="$(mktemp)"
+  if [[ "$rc" -eq 0 ]]; then
+    printf "%s\n" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
+  elif printf "%s" "$old_cron" | grep -qi "no crontab"; then
+    : > "$tmp_cron"
+  else
+    rm -f "$tmp_cron"
+    warn "$(t "Failed to read crontab for ${user}; skipping crontab restore: ${old_cron}" "Ошибка чтения crontab для ${user}; пропуск восстановления cron: ${old_cron}")"
+    return 1
+  fi
+
+  printf "%s\n" "$snap_line" >> "$tmp_cron"
+  crontab -u "$user" "$tmp_cron"
+  rm -f "$tmp_cron"
+  ok "$(t "Restored daily_discovery.py cron entry (preserved other jobs)" "Восстановлена строка cron для daily_discovery.py (остальные задания сохранены)")"
 }
 
 restore_from_snapshot() {
-  local snap_dir="$1"
+  local snap_dir="$1" snap_ts
+  snap_ts="$(basename "$snap_dir")"
   [[ -d "$snap_dir/app" ]] || { err "Invalid snapshot: $snap_dir"; return 1; }
   log "$(t "Restoring from snapshot: $snap_dir" "Восстановление из бэкапа: $snap_dir")"
 
@@ -319,23 +416,52 @@ PY
   fi
 
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
+
+  local live_key="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
+  local tmp_live_key=""
+  if [[ -f "$live_key" ]]; then
+    tmp_live_key="$(mktemp)"
+    install -m 0600 "$live_key" "$tmp_live_key"
+  fi
+
   mkdir -p "$APP_DIR"
   find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name 'venv' ! -name 'logs' -exec rm -rf {} +
   tar -C "$snap_dir/app" -cf - . | tar -C "$APP_DIR" -xf -
+
+  mkdir -p "$STATE_DIR"
+  local key_backup="$BACKUP_KEYS_DIR/.master.key.${snap_ts}"
+  if [[ -n "$tmp_live_key" && -s "$tmp_live_key" ]]; then
+    install -m 0600 "$tmp_live_key" "$live_key"
+    rm -f "$tmp_live_key"
+  elif [[ -f "$key_backup" ]]; then
+    install -m 0600 "$key_backup" "$live_key"
+    warn "$(t "Restored .master.key from separate key backup: $key_backup" "Восстановлен .master.key из отдельного хранилища ключей: $key_backup")"
+  else
+    warn "$(t "No .master.key found in live state or $key_backup! Encrypted tokens may be unreadable until key is provided." "Не найден .master.key ни на диске, ни в $key_backup! Зашифрованные токены не смогут быть расшифрованы без ключа.")"
+  fi
+
   cp -a "$snap_dir/systemd/"*.service /etc/systemd/system/ 2>/dev/null || true
   cp -a "$snap_dir/systemd/"*.timer /etc/systemd/system/ 2>/dev/null || true
 
   detect_previous_service_user
   SVC_USER="${PREV_SVC_USER:-navidrome}"
-  SVC_GROUP="$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")"
-  if [[ -s "$snap_dir/crontab.bak" ]] && command -v crontab >/dev/null 2>&1; then
-    crontab -u "$SVC_USER" "$snap_dir/crontab.bak" || true
-  fi
+  SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")}"
+
+  restore_crontab_entry "$SVC_USER" "$snap_dir/crontab.bak" || true
+
+  local pip_ok=1
+  [[ -d "$APP_DIR/venv/bin" ]] && find "$APP_DIR/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
   if [[ -x "$APP_DIR/venv/bin/pip" && -f "$APP_DIR/requirements.txt" ]]; then
-    "$APP_DIR/venv/bin/pip" install --no-input -q -r "$APP_DIR/requirements.txt" || true
+    if ! "$APP_DIR/venv/bin/pip" install --no-input -q -r "$APP_DIR/requirements.txt"; then
+      err "$(t "pip install failed during restore! Dependencies may be incomplete." "Ошибка pip install при восстановлении! Зависимости могут быть неполными.")"
+      pip_ok=0
+    elif ! "$APP_DIR/venv/bin/pip" check >/dev/null 2>&1; then
+      err "$(t "pip dependency compatibility check failed after restore!" "Проверка совместимости зависимостей pip не пройдена после восстановления!")"
+      pip_ok=0
+    fi
   fi
-  chown -R "$SVC_USER:$SVC_GROUP" "$STATE_DIR" "$LOGS_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album" 2>/dev/null || true
-  [[ -f "$APP_DIR/.env" ]] && chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env" && chmod 0600 "$APP_DIR/.env"
+
+  apply_app_permissions
 
   systemctl daemon-reload
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
@@ -344,6 +470,10 @@ PY
     return 1
   fi
   systemctl is-active --quiet discovery-web.service || { err "discovery-web.service is not active"; return 1; }
+  if [[ "$pip_ok" -ne 1 ]]; then
+    err "$(t "Restore completed with Python dependency errors! Fix venv manually." "Восстановление завершилось с ошибками Python-зависимостей! Проверьте venv.")"
+    return 1
+  fi
   ok "$(t "Restored and verified successfully from $snap_dir" "Успешно восстановлено и проверено из $snap_dir")"
 }
 
@@ -361,11 +491,13 @@ run_restore_menu() {
   ch="$(ask "$(t "Select snapshot number" "Выберите номер бэкапа")" "1")"
   if ! [[ "$ch" =~ ^[0-9]+$ ]] || [[ "$ch" -lt 1 || "$ch" -gt ${#snaps[@]} ]]; then err "Invalid selection"; exit 1; fi
   restore_from_snapshot "${snaps[$((ch-1))]%/}"
-  exit 0
+  exit $?
 }
 
 rollback_on_update_err() {
   local rc=$?
+  [[ "${BASH_SUBSHELL:-0}" -eq 0 ]] || return "$rc"
+  trap - ERR
   if [[ "$rc" -ne 0 && -n "$LAST_SNAPSHOT_DIR" && -d "$LAST_SNAPSHOT_DIR/app" ]]; then
     err "$(t "Update failed (rc=$rc)! Rolling back to $LAST_SNAPSHOT_DIR..." "Обновление завершилось ошибкой (rc=$rc)! Откат к $LAST_SNAPSHOT_DIR...")"
     restore_from_snapshot "$LAST_SNAPSHOT_DIR" || true
@@ -739,7 +871,7 @@ run_remove() {
   echo "  - logrotate: /etc/logrotate.d/daily-discovery"
   echo "  - cron: daily_discovery.py for '${target_user}'"
   echo "  - directory: ${APP_DIR} (.env, logs, state, SQLite DB, config, venv, install.sh)"
-  echo "  - untouched: music (${music_root_hint}), Nginx configs"
+  echo "  - untouched: music (${music_root_hint}), Nginx configs, backups (${BACKUP_ROOT})"
   echo
   ask_yn "Confirm removal? / Подтвердить удаление?" "n" || { warn "Cancelled / Отменено."; exit 0; }
 
@@ -867,9 +999,10 @@ test_yadal_session_file() {
 run_renew_session_menu() {
   if [[ -z "$YADAL_BIN_SELECTED" || ! -x "$YADAL_BIN_SELECTED" ]]; then
     if command -v yadal >/dev/null 2>&1; then YADAL_BIN_SELECTED="$(command -v yadal)"
-    else warn "$(t "yadal binary not found" "Бинарник yadal не найден")"; print_session_instructions; return 0; fi
+    else warn "$(t "yadal binary not found" "Бинарник yadal не найден")"; print_session_instructions; return 1; fi
   fi
-  security_warn "Plaintext session.json will be encrypted into state/ during DB migration and removed from disk." "Открытый session.json будет зашифрован при миграции БД и удалён с диска."
+  security_warn "Plaintext session.json will be encrypted into state/ (overwriting existing encrypted session) and removed from disk." \
+                "Открытый session.json будет зашифрован в state/ (с перезаписью текущей зашифрованной сессии) и удалён с диска."
   echo "  1) $(t "Interactive TIDAL PKCE authorization" "Авторизоваться в TIDAL в интерактивном режиме (PKCE)")"
   echo "  2) $(t "Specify existing session.json and test" "Указать существующий session.json и проверить")"
   local ch; ch="$(ask "$(t "Choice [1-2]" "Выбор [1-2]")" "1")"
@@ -880,10 +1013,16 @@ run_renew_session_menu() {
         src_file="$(ask_file "$(t "Path to existing session.json" "Путь к существующему session.json")" "$APP_DIR/config/yadal/session.json")"
         [[ -s "$src_file" ]] && break
         warn "$(t "File not found or empty: $src_file" "Файл не найден или пуст: $src_file")"
-        ask_yn "$(t "Retry path?" "Повторить ввод пути?")" "y" || { print_session_instructions; return 0; }
+        ask_yn "$(t "Retry path?" "Повторить ввод пути?")" "y" || { print_session_instructions; return 1; }
       done
-      if test_yadal_session_file "$src_file"; then sync_yadal_session_file "$src_file"; detect_tidal_country_from_session "$src_file" || true
-      else print_session_instructions; fi ;;
+      if test_yadal_session_file "$src_file"; then
+        sync_yadal_session_file "$src_file"
+        detect_tidal_country_from_session "$src_file" || true
+        return 0
+      else
+        print_session_instructions
+        return 1
+      fi ;;
     *)
       local tmp_out; tmp_out="$(mktemp -d)"; chown "$SVC_USER:$SVC_GROUP" "$tmp_out"
       log "$(t "Interactive TIDAL PKCE Authorization" "Интерактивная PKCE-авторизация TIDAL")"
@@ -894,7 +1033,12 @@ run_renew_session_menu() {
         set -e
       fi
       rm -rf "$tmp_out"
-      check_yadal_sessions || print_session_instructions ;;
+      if check_yadal_sessions; then
+        return 0
+      else
+        print_session_instructions
+        return 1
+      fi ;;
   esac
 }
 
@@ -985,7 +1129,6 @@ acquire_yadal_binary() {
     esac
   done
 }
-
 check_and_update_yadal() {
   local src="${YADAL_INSTALL_SOURCE:-repo_jeiwan10}" arch pkg_arch cur_ver=""
   arch="$(uname -m)"
@@ -1405,13 +1548,12 @@ PY
     err "Nginx test/reload failed; rolled back"
   fi
 }
-
 deploy_files_and_perms() {
   mkdir -p "$APP_DIR" "$STATE_DIR/users" "$LOGS_DIR" "$APP_DIR/discovery_modules/providers" \
            "$APP_DIR/static" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
   enable_install_log
   local f src_f dst_f
-  for f in daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh .env.example README.md SECURITY.md LICENSE LICENSE-yadal-GPL3.txt; do
+  for f in daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh .env.example README.md SECURITY.md THIRD_PARTY_NOTICES.md LICENSE LICENSE-yadal-GPL3.txt; do
     src_f="$SRC_DIR/$f"; dst_f="$APP_DIR/$f"
     if [[ -f "$src_f" && "$(readlink -f "$src_f")" != "$(readlink -f "$dst_f" 2>/dev/null || echo "$dst_f")" ]]; then
       cp -f "$src_f" "$dst_f"
@@ -1430,24 +1572,50 @@ deploy_files_and_perms() {
   rm -f "$APP_DIR/i18n.py"
   rm -rf "$APP_DIR/__pycache__"
 
-  [[ -f "$APP_DIR/install.sh" ]] && chmod 0755 "$APP_DIR/install.sh"
-  touch "$APP_LOG_FILE" "$INSTALL_LOG_FILE"
-  chown -R root:root "$APP_DIR"; chmod 0755 "$APP_DIR"
-  chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$STATE_DIR" "$APP_DIR/config" "$APP_DIR/config_single" "$APP_DIR/config_album"
-  chmod 0750 "$STATE_DIR"
-  chmod 0640 "$APP_LOG_FILE" "$INSTALL_LOG_FILE" 2>/dev/null || true
+  apply_app_permissions
   check_yadal_sessions || true
-  if [[ -f "$APP_DIR/.env" ]]; then chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"; fi
+  apply_app_permissions
 }
 
 setup_venv() {
   python3 -m venv "$APP_DIR/venv"
+  [[ -d "$APP_DIR/venv/bin" ]] && find "$APP_DIR/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
   "$APP_DIR/venv/bin/pip" install --no-input -r "$APP_DIR/requirements.txt"
-  chown -R root:root "$APP_DIR/venv"
+  chown -R root:"$SVC_GROUP" "$APP_DIR/venv"
+  chmod -R u+rwX,g+rX,g-w,o-rwx "$APP_DIR/venv"
+  [[ -d "$APP_DIR/venv/bin" ]] && find "$APP_DIR/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
 }
 
 run_db_migration() {
-  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import migrate_legacy_json_if_needed; migrate_legacy_json_if_needed()"
+  local force_sess="${1:-0}"
+  local py_force="False"
+  [[ "$force_sess" == "1" ]] && py_force="True"
+
+  local report_json
+  report_json="$(run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c \
+    "import json; from discovery_modules.db import migrate_legacy_json_if_needed; print(json.dumps(migrate_legacy_json_if_needed(force_session_overwrite=${py_force}, on_corrupted='keep'), ensure_ascii=False))")"
+
+  local repaired_list corrupted_list
+  repaired_list="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("\n".join(d.get("repaired") or []))' "$report_json" 2>/dev/null || true)"
+  corrupted_list="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("\n".join(d.get("corrupted") or []))' "$report_json" 2>/dev/null || true)"
+
+  if [[ -n "$repaired_list" ]]; then
+    warn "$(t "Automatically repaired and imported legacy JSON caches:" "Автоматически восстановлены и импортированы повреждённые кэши:")"
+    printf "  %s\n" "$repaired_list"
+  fi
+
+  if [[ -n "$corrupted_list" ]]; then
+    warn "$(t "The following legacy JSON cache files are corrupted and could not be auto-repaired:" "Обнаружены повреждённые JSON-файлы кэша, которые не удалось восстановить автоматически:")"
+    printf "  %s\n" "$corrupted_list"
+    if ask_yn "$(t "Clear corrupted caches (rename to .corrupted.bak) so they reset and rebuild cleanly?" "Очистить битые кэши (переименовать в .corrupted.bak), чтобы они обнулились и пересобрались при дальнейшей работе?")" "y"; then
+      run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c \
+        "from discovery_modules.db import migrate_legacy_json_if_needed; migrate_legacy_json_if_needed(force_session_overwrite=${py_force}, on_corrupted='reset')"
+      ok "$(t 'Corrupted caches moved to .corrupted.bak; clean migration completed' 'Битые кэши перенесены в .corrupted.bak; миграция завершена')"
+    else
+      warn "$(t 'Corrupted files kept untouched. Fix them manually; migration will retry on next run.' 'Битые файлы оставлены без изменений. Исправьте их вручную — миграция повторится после исправления.')"
+    fi
+  fi
+
   ok "$(t 'SQLite DB initialized & sessions encrypted' 'База SQLite инициализирована, сессии зашифрованы')"
 }
 
@@ -1648,6 +1816,7 @@ print_final_summary() {
   echo "2. Web UI (Navidrome SSO): ${WEB_UI_URL}"
   echo "3. Management: --check | --dry-run | --update | --localupdate | --restore | --reconfigure | --reniew-session | --lang | --remove"
   echo "4. Logs: ${APP_LOG_FILE} | Install log: ${INSTALL_LOG_FILE}"
+  echo "5. Backups: ${BACKUP_SNAPSHOTS_DIR} | Separate master keys: ${BACKUP_KEYS_DIR}"
 }
 
 [[ "$MODE" == "check" ]] && run_check
@@ -1673,9 +1842,17 @@ maybe_wrap_in_screen
 if [[ "$MODE" == "renew_session" ]]; then
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")"
   load_env_safe "$APP_DIR/.env"; YADAL_BIN_SELECTED="${YADAL_BIN:-/usr/local/bin/yadal}"
-  enable_install_log; run_renew_session_menu
-  if detect_tidal_country_from_session && [[ -f "$APP_DIR/.env" ]]; then
-    write_env_file "$APP_DIR/.env" "1"; chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"
+  enable_install_log
+  if run_renew_session_menu; then
+    if detect_tidal_country_from_session && [[ -f "$APP_DIR/.env" ]]; then
+      write_env_file "$APP_DIR/.env" "1"; chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"
+    fi
+    if [[ -x "$APP_DIR/venv/bin/python" ]]; then
+      run_db_migration "1"
+    fi
+    if systemctl is-active --quiet discovery-web.service 2>/dev/null; then
+      systemctl restart discovery-web.service || true
+    fi
   fi
   hold_screen_before_exit; exit 0
 fi
@@ -1691,7 +1868,7 @@ if [[ "$MODE" == "install" ]]; then
   acquire_gamdl
   run_yadal_pkce_auth
   collect_env
-  run_db_migration
+  run_db_migration "1"
   sync_admin_db_from_env
   install_units_and_cron
   cleanup_yadal_build_env
@@ -1704,7 +1881,7 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
     fetch_github_update_src
     if [[ -f "$SRC_DIR/install.sh" ]]; then chmod 0755 "$SRC_DIR/install.sh"; exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git; fi
   fi
-  detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="$(id -gn "$SVC_USER")"; export SVC_USER
+  detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
   create_snapshot_backup
   trap rollback_on_update_err ERR
@@ -1715,14 +1892,14 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   acquire_yamdl_binary
   acquire_gamdl
   sync_env_from_example
-  SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="$(id -gn "$SVC_USER")"; export SVC_USER
-  run_db_migration
+  SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
+  run_db_migration "0"
   install_units_and_cron
   trap - ERR
   print_final_summary
 elif [[ "$MODE" == "reconfigure" ]]; then
   choose_service_user; ensure_system_locale "$UI_LANG"
-  run_yadal_pkce_auth; collect_env; deploy_files_and_perms; run_db_migration; sync_admin_db_from_env; install_units_and_cron; print_final_summary
+  run_yadal_pkce_auth; collect_env; deploy_files_and_perms; run_db_migration "1"; sync_admin_db_from_env; install_units_and_cron; print_final_summary
 fi
 
 ok "Done."

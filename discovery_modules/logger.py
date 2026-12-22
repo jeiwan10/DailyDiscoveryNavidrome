@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 import os
-import traceback
-from pathlib import Path
+import sqlite3
 import time
+import traceback
 
-from discovery_modules.config import LOG_FILE
+from discovery_modules.config import DB_FILE, LOG_FILE
 
 
 def is_debug_enabled(cli_debug: bool = False) -> bool:
@@ -12,9 +12,15 @@ def is_debug_enabled(cli_debug: bool = False) -> bool:
         return True
     if os.getenv("LOG_LEVEL", "").strip().upper() == "DEBUG":
         return True
+    if not DB_FILE.is_file():
+        return False
     try:
-        from discovery_modules.db import get_setting
-        return get_setting("debug_logging", "0") == "1"
+        conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT value FROM app_settings WHERE key='debug_logging'").fetchone()
+            return bool(row and str(row[0]) == "1")
+        finally:
+            conn.close()
     except Exception:
         return False
 

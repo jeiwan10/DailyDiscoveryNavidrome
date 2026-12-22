@@ -1,7 +1,14 @@
+import contextlib
+import contextvars
 import os
-from typing import Any
+import sqlite3
+from typing import Any, Iterator
+
+from discovery_modules.config import DB_FILE
 
 SUPPORTED_LANGS = ("en", "ru")
+
+_CONTEXT_LANG: contextvars.ContextVar[str] = contextvars.ContextVar("dd_context_lang", default="")
 
 CATALOG: dict[str, dict[str, str]] = {
     "en": {
@@ -28,6 +35,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "dd_path_guard": "Path guard rejected {path}: {reason}",
         "dd_occ_warn": "Downloaded {count} items, but Nextcloud scan failed (rc={rc})",
         "dd_dedup_missing": "Unindexed downloads filled locally: {count}",
+        "incomplete_scan_warn": "Discovery scan was incomplete; skipping deletion of unconfirmed tracks",
         "init_all": "Initializing all 3 playlists (--init)",
         "pl_busy": "Playlist {name} is currently playing; skipping",
         "pl_rotate": "Rotating playlist: {name}",
@@ -46,8 +54,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "mb_skip_exc": "MBID {mbid} error: {err}",
         "mb_progress": "MusicBrainz progress: {idx}/{total}",
         "extra_local": "Added {added} local tracks ({cur}/{total})",
-        "cap_reached": "Download cap reached ({cap})",
-        "breaker": "Circuit breaker triggered after {fails} failures",
+        "cap_reached": "Download cap reached ({cap}); checking remaining recommendations locally",
+        "breaker": "Circuit breaker triggered after {fails} failures; checking remaining recommendations locally",
         "budget": "Run time budget reached",
         "batch_pause": "Batch pause before next downloads",
         "tidal_not_found": "Not found on TIDAL: {artist} - {title}",
@@ -86,6 +94,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "web_lock_busy": "Busy: another job holds the lock",
         "web_task_busy": "Busy: task '{task}' is already running",
         "web_started_bg": "Task queued in background",
+        "queue_limit_total": "Job queue is full (limit: {limit}). Please try again later.",
+        "queue_limit_user": "Too many queued/running jobs for your account (limit: {limit}).",
         "quota_evict": "[QUOTA] Removing oldest unstarred track ({mb:.1f} MB): {name}",
         "dedup_hardlink": "[DEDUP] Hardlinked from library: {name}",
         "dedup_symlink": "[DEDUP] Symlinked from library: {name}",
@@ -94,6 +104,10 @@ CATALOG: dict[str, dict[str, str]] = {
         "storage_rollback_existing": "Permissions rolled back. Pre-existing directories were NOT deleted: {dirs}",
         "sso_disabled": "SSO access is not enabled for your user yet. Contact your Navidrome administrator.",
         "weekly_updated": "Updated ListenBrainz {name} ({pid}): {count} tracks",
+        "weekly_api_partial": "ListenBrainz {name}: skipped update due to {errors} Navidrome search3 API errors",
+        "weekly_none_local": "ListenBrainz {name}: none of the {total} tracks matched your local library",
+        "dl_scan_failed": "Files downloaded, but Nextcloud scan failed. Use Retry Scan.",
+        "lang_updated": "Log language changed to: {lang}",
     },
     "ru": {
         "pf_no_lb_user": "Не задан пользователь ListenBrainz; пропуск загрузки CF",
@@ -119,6 +133,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "dd_path_guard": "Проверка пути отклонила {path}: {reason}",
         "dd_occ_warn": "Скачано {count} объектов, но сканирование Nextcloud завершилось с ошибкой (rc={rc})",
         "dd_dedup_missing": "Непроиндексированных загрузок дообрано локально: {count}",
+        "incomplete_scan_warn": "Обход папки Discovery был неполным; удаление неподтверждённых треков пропущено",
         "init_all": "Инициализация всех 3 плейлистов (--init)",
         "pl_busy": "Плейлист {name} сейчас играет; пропуск",
         "pl_rotate": "Обновление плейлиста: {name}",
@@ -137,8 +152,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "mb_skip_exc": "MBID {mbid} ошибка: {err}",
         "mb_progress": "Прогресс MusicBrainz: {idx}/{total}",
         "extra_local": "Добавлено {added} локальных треков ({cur}/{total})",
-        "cap_reached": "Достигнут лимит скачиваний за запуск ({cap})",
-        "breaker": "Сработал предохранитель после {fails} ошибок",
+        "cap_reached": "Достигнут лимит скачиваний ({cap}); оставшиеся рекомендации проверяются локально",
+        "breaker": "Сработал предохранитель после {fails} ошибок; оставшиеся рекомендации проверяются локально",
         "budget": "Исчерпан лимит времени выполнения",
         "batch_pause": "Пауза между пачками загрузок",
         "tidal_not_found": "Не найдено на TIDAL: {artist} - {title}",
@@ -177,6 +192,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "web_lock_busy": "Занято: блокировка удерживается другим процессом",
         "web_task_busy": "Занято: уже выполняется задача «{task}»",
         "web_started_bg": "Задача поставлена в очередь",
+        "queue_limit_total": "Очередь задач переполнена (лимит: {limit}). Попробуйте позже.",
+        "queue_limit_user": "Слишком много активных/ожидающих задач для вашего аккаунта (лимит: {limit}).",
         "quota_evict": "[QUOTA] Удаление самого старого нелайкнутого трека ({mb:.1f} МБ): {name}",
         "dedup_hardlink": "[DEDUP] Создан хардлинк из библиотеки: {name}",
         "dedup_symlink": "[DEDUP] Создан симлинк из библиотеки: {name}",
@@ -185,6 +202,10 @@ CATALOG: dict[str, dict[str, str]] = {
         "storage_rollback_existing": "Права откачены. Уже существовавшие папки НЕ удалялись и остались на диске: {dirs}",
         "sso_disabled": "Доступ по SSO для вашей учётной записи пока не активирован. Обратитесь к администратору Navidrome.",
         "weekly_updated": "Обновлён плейлист ListenBrainz {name} ({pid}): {count} треков",
+        "weekly_api_partial": "ListenBrainz {name}: обновление пропущено из-за {errors} ошибок поиска Navidrome search3",
+        "weekly_none_local": "ListenBrainz {name}: ни один из {total} треков не найден в вашей библиотеке",
+        "dl_scan_failed": "Файлы скачаны, но сканирование Nextcloud завершилось с ошибкой. Повторите скан.",
+        "lang_updated": "Язык новых логов изменён на: {lang}",
     },
 }
 
@@ -196,9 +217,44 @@ def normalize_lang(lang: str | None) -> str:
     return base if base in SUPPORTED_LANGS else "en"
 
 
+def _read_db_ui_lang() -> str:
+    if not DB_FILE.is_file():
+        return ""
+    try:
+        conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT value FROM app_settings WHERE key='ui_lang'").fetchone()
+            if row and row[0]:
+                norm = normalize_lang(str(row[0]))
+                return norm
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+    return ""
+
+
+@contextlib.contextmanager
+def lang_context(lang: str | None) -> Iterator[None]:
+    if not lang:
+        yield
+        return
+    token = _CONTEXT_LANG.set(normalize_lang(lang))
+    try:
+        yield
+    finally:
+        _CONTEXT_LANG.reset(token)
+
+
 def get_lang(explicit: str | None = None) -> str:
     if explicit:
         return normalize_lang(explicit)
+    ctx_lang = _CONTEXT_LANG.get("")
+    if ctx_lang:
+        return normalize_lang(ctx_lang)
+    db_lang = _read_db_ui_lang()
+    if db_lang:
+        return db_lang
     for env_key in ("UI_LANG", "LC_ALL", "LANG"):
         val = os.environ.get(env_key)
         if val:

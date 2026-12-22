@@ -16,26 +16,33 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from discovery_modules.config import STATE_DIR
 
-MASTER_KEY_FILE = STATE_DIR / ".master.key"
+
+def get_master_key_file() -> Path:
+    custom = (os.getenv("DD_MASTER_KEY_FILE") or "").strip()
+    return Path(custom) if custom else (STATE_DIR / ".master.key")
+
+
+MASTER_KEY_FILE = get_master_key_file()
 
 
 def _ensure_master_key() -> bytes:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    if MASTER_KEY_FILE.exists():
-        raw = MASTER_KEY_FILE.read_bytes().strip()
+    key_file = get_master_key_file()
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    if key_file.exists():
+        raw = key_file.read_bytes().strip()
         if raw:
             return raw
     key = Fernet.generate_key()
-    tmp_path = MASTER_KEY_FILE.with_name(f".master.key.tmp.{os.getpid()}")
+    tmp_path = key_file.with_name(f".master.key.tmp.{os.getpid()}")
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, key)
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(tmp_path, MASTER_KEY_FILE)
+    os.replace(tmp_path, key_file)
     with contextlib.suppress(OSError):
-        os.chmod(MASTER_KEY_FILE, 0o600)
+        os.chmod(key_file, 0o600)
     return key
 
 
