@@ -27,6 +27,7 @@ from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    ensure_media_permissions,
     is_valid_audio_file,
     run_streaming_command,
 )
@@ -130,6 +131,7 @@ def _move_staged_audio_flat(stage_dir: Path, outdir: Path) -> list[Path]:
                     dst.unlink()
             raise
         if is_valid_audio_file(dst):
+            ensure_media_permissions(dst)
             moved.append(dst.resolve())
     return moved
 
@@ -711,6 +713,7 @@ class GamdlProvider(BaseProvider):
                     else:
                         run_dir = dest
                     before = {p.resolve() for p in run_dir.rglob("*") if is_valid_audio_file(p)}
+                    before_all = {p.resolve() for p in run_dir.rglob("*") if p.is_file() and not p.is_symlink()}
                     cmd = base_cmd + ["--output-dir", str(run_dir), url]
                     rc, output, timed_out = run_streaming_command(
                         cmd,
@@ -730,10 +733,13 @@ class GamdlProvider(BaseProvider):
                 return True, "ok"
 
             after = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
+            after_all = {p.resolve() for p in dest.rglob("*") if p.is_file() and not p.is_symlink()}
             new_files = after - before
             fresh_existing = [p for p in after if p.stat().st_mtime >= started_at - 2.0]
             if not new_files and not (target_mode != "zip" and fresh_existing):
                 return False, "No audio files were downloaded"
+            for fp in (after_all - before_all) | set(fresh_existing):
+                ensure_media_permissions(fp)
             return True, "ok"
         except OSError as exc:
             return False, str(exc)

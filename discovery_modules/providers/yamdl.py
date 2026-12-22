@@ -17,6 +17,7 @@ from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    ensure_media_permissions,
     is_valid_audio_file,
     move_file_unique_atomic,
     run_streaming_command,
@@ -162,6 +163,7 @@ def _organize_yamdl_stage(stage_dir: Path, outdir: Path, target_mode: str, folde
             base_stem = f"{trk_prefix}{title}"
 
         dst = move_file_unique_atomic(src, dst_dir, base_stem, src.suffix)
+        ensure_media_permissions(dst)
         if is_valid_audio_file(dst):
             moved.append(dst.resolve())
     return moved

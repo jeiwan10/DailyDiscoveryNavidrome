@@ -730,6 +730,9 @@ def find_and_link_from_global_index(
             log_msg(tr("dedup_copy", name=src.name), user=username)
             if not dry_run:
                 shutil.copy2(src, dst)
+                with contextlib.suppress(OSError):
+                    if not dst.is_symlink() and dst.is_file():
+                        os.chmod(dst, 0o644)
                 register_managed_file(username, dst, norm, "dedup_copy")
             return dst
     return None
@@ -763,6 +766,9 @@ def safe_handle_managed_file(
                     log_msg(tr("dd_path_guard", path=str(full_path), reason="symlink_target_rejected"), level="WARN", user=username)
                     return False
                 shutil.copy2(str(full_path.resolve(strict=True)), str(target))
+                with contextlib.suppress(OSError):
+                    if not target.is_symlink() and target.is_file():
+                        os.chmod(target, 0o644)
             full_path.unlink(missing_ok=True)
         else:
             shutil.move(str(full_path), str(target))

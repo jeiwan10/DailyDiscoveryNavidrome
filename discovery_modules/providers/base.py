@@ -16,6 +16,16 @@ from pathlib import Path
 from discovery_modules.logger import log_msg
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
+MEDIA_FILE_MODE = 0o644
+
+
+def ensure_media_permissions(path: Path, mode: int = MEDIA_FILE_MODE) -> None:
+    """Set regular downloaded/copied media files to 0644 (never follows symlinks)."""
+    try:
+        if not path.is_symlink() and path.is_file():
+            os.chmod(path, mode)
+    except OSError:
+        pass
 _MASK_RE = re.compile(
     r"((?:--token|Authorization:|Token|Bearer|password|lb_token|nd_token)[\s:=]+)([^\s\x22\x27&]+)",
     re.IGNORECASE,

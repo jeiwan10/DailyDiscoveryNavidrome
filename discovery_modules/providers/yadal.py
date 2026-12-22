@@ -24,6 +24,7 @@ from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    ensure_media_permissions,
     is_valid_audio_file,
     move_file_unique_atomic,
     run_streaming_command,
@@ -388,6 +389,8 @@ class YadalProvider(BaseProvider):
         if not new_files:
             log_msg(f"[yadal] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
             return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
+        for nf in new_files:
+            ensure_media_permissions(nf)
         return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
 
     def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
@@ -422,7 +425,8 @@ class YadalProvider(BaseProvider):
             for src in sorted(stage.rglob("*")):
                 if src.is_file() and src.name != "dl_logs.txt":
                     rel = src.relative_to(stage)
-                    move_file_unique_atomic(src, dest / rel.parent, src.stem, src.suffix)
+                    dst = move_file_unique_atomic(src, dest / rel.parent, src.stem, src.suffix)
+                    ensure_media_permissions(dst)
             return True, "ok"
         finally:
             shutil.rmtree(stage, ignore_errors=True)

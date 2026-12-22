@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from discovery_modules.logger import log_debug, log_msg
-from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery, is_valid_audio_file
+from discovery_modules.providers.base import BaseProvider, DownloadResult, TrackQuery, ensure_media_permissions, is_valid_audio_file
 from discovery_modules.providers.gamdl import GamdlProvider
 from discovery_modules.providers.yadal import YadalProvider
 from discovery_modules.providers.yamdl import YamdlProvider
@@ -51,6 +51,8 @@ def download_with_fallback(
         if res.ok:
             valid_files = [p for p in res.downloaded_files if is_valid_audio_file(p)]
             if valid_files:
+                for vf in valid_files:
+                    ensure_media_permissions(vf)
                 res.downloaded_files = valid_files
                 return res
             any_error = True
