@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -23,7 +24,7 @@ from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Requ
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
-from discovery_modules.config import LOCK_FILE, LOG_FILE, LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_bool, env_str
+from discovery_modules.config import LOCK_FILE, LOG_FILE, LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_bool, env_float, env_str
 from discovery_modules.db import (
     cleanup_expired_zip_jobs,
     count_mb_cache,
@@ -33,6 +34,7 @@ from discovery_modules.db import (
     finish_job,
     get_conn,
     get_job,
+    get_mb_retry_queue,
     get_playlist_state,
     get_setting,
     get_storage_progress as get_storage_progress_db,
@@ -581,6 +583,83 @@ def read_log_tail(
     return "\n".join(matched_rev), truncated
 
 
+def _get_prefetch_status() -> dict:
+    raw_h = get_setting("mb_prefetch_interval_hours", "")
+    try:
+        interval_hours = float(raw_h) if raw_h else env_float("MB_PREFETCH_INTERVAL_HOURS", 12.0)
+    except ValueError:
+        interval_hours = 12.0
+    interval_hours = max(1.0, min(168.0, interval_hours))
+
+    def _f(key: str) -> float:
+        try:
+            return float(get_setting(key, "0") or 0.0)
+        except ValueError:
+            return 0.0
+
+    last_run_at = _f("mb_prefetch_last_run_at")
+    last_success_at = _f("mb_prefetch_last_success_at")
+    lb_retry_after = _f("mb_prefetch_retry_after")
+    last_status = get_setting("mb_prefetch_last_status", "") or "idle"
+    requested = get_setting("mb_prefetch_requested", "0") == "1"
+    queue = get_mb_retry_queue()
+    q_count = len(queue.get("mbids") or [])
+    q_retry_after = float(queue.get("retry_after") or 0.0)
+    now = time.time()
+    effective_retry = max(q_retry_after, lb_retry_after)
+
+    if requested:
+        next_run_at = now
+    elif effective_retry > now:
+        next_run_at = effective_retry
+    elif q_count > 0:
+        next_run_at = 0.0
+    elif last_success_at > 0:
+        next_run_at = last_success_at + interval_hours * 3600.0
+    else:
+        next_run_at = 0.0
+
+    return {
+        "interval_hours": round(interval_hours, 1),
+        "last_run_at": last_run_at,
+        "last_success_at": last_success_at,
+        "last_status": last_status,
+        "retry_after": effective_retry if effective_retry > now else 0.0,
+        "queue_count": q_count,
+        "requested": requested,
+        "next_run_at": next_run_at,
+    }
+
+
+def _request_mb_prefetch_for_user(username: str) -> bool:
+    if is_downloaders_only():
+        return False
+    u = get_user(username) or {}
+    if not u.get("lb_user"):
+        return False
+    now = time.time()
+    cooldown_key = f"mb_prefetch_act_ts:{username}"
+    try:
+        last_req = float(get_setting(cooldown_key, "0") or 0.0)
+    except ValueError:
+        last_req = 0.0
+    if last_req > 0 and (now - last_req) < 900.0:
+        return False
+    set_setting(cooldown_key, str(now))
+    set_setting("mb_prefetch_requested", "1")
+    venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
+    py_bin = str(venv_py) if venv_py.is_file() else os.sys.executable
+    with contextlib.suppress(Exception):
+        subprocess.Popen(
+            [py_bin, "-u", str(SCRIPT_DIR / "mb_prefetch.py")],
+            cwd=str(SCRIPT_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    log_msg("Requested initial MusicBrainz prefetch after activation", user=username)
+    return True
+
 def _set_user_service_state(
     username: str,
     active: bool,
@@ -605,9 +684,12 @@ def _set_user_service_state(
         if not any(p.get_auth_status(username).get("authenticated") for p in get_all_providers()):
             return False, "Authenticate at least one music downloader first"
 
+    was_active = bool(u.get("service_active"))
     st = get_user_storage(username)
     if st.get("dirs_confirmed") and st.get("discovery_dir"):
         update_user_profile(username, service_active=True)
+        if not was_active:
+            _request_mb_prefetch_for_user(username)
         return True, "Service activated!"
 
     if not (is_admin_actor or u.get("is_admin")) and not (st.get("music_root") or "").strip():
@@ -632,6 +714,8 @@ def _set_user_service_state(
     if not ok:
         return False, msg
     update_user_profile(username, service_active=True)
+    if not was_active:
+        _request_mb_prefetch_for_user(username)
     return True, msg
 
 
@@ -961,9 +1045,12 @@ def save_user_profile(
         "provider_priority": prio,
         "weekly_playlists_enabled": weekly_playlists_enabled in ("1", "true", "on"),
     }
+    prev_u = get_user(uname) or {}
     if lb_token.strip():
         kwargs["lb_token"] = lb_token.strip()
     update_user_profile(uname, **kwargs)
+    if not is_downloaders_only() and lb_user.strip() and not prev_u.get("lb_user") and prev_u.get("service_active"):
+        _request_mb_prefetch_for_user(uname)
 
     if service_active is not None and not is_downloaders_only():
         want_active = service_active in ("1", "true", "on")
@@ -1706,6 +1793,7 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
     glob_occ_cmd = get_setting("global_nc_occ_cmd", "") or env_str("NEXTCLOUD_OCC_CMD", "")
     return JSONResponse({
         "app_mode": get_app_mode(),
+        "mb_prefetch": _get_prefetch_status(),
         "users": users_list,
         "jobs": list_jobs(limit=25),
         "disk": disk,
@@ -1717,6 +1805,56 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
             "profiles": get_trusted_occ_profiles(),
         },
     })
+
+
+@router.post("/api/admin/prefetch")
+def admin_save_prefetch(
+    interval_hours: float = Form(...),
+    _: dict = Depends(check_admin),
+) -> JSONResponse:
+    require_full_mode()
+    if not math.isfinite(interval_hours) or interval_hours < 1.0 or interval_hours > 168.0:
+        raise HTTPException(status_code=400, detail="interval_hours must be between 1 and 168")
+    val_str = str(int(interval_hours)) if interval_hours.is_integer() else f"{interval_hours:.1f}"
+    set_setting("mb_prefetch_interval_hours", val_str)
+    with contextlib.suppress(OSError):
+        _update_env_keys({"MB_PREFETCH_INTERVAL_HOURS": val_str})
+    log_msg(f"Admin updated MusicBrainz prefetch interval to {val_str}h")
+    return JSONResponse({"ok": True, "mb_prefetch": _get_prefetch_status()})
+
+
+@router.post("/api/admin/prefetch/run")
+def admin_run_prefetch_now(_: dict = Depends(check_admin)) -> JSONResponse:
+    require_full_mode()
+    lock_info = get_lock_info(LOCK_FILE)
+    if lock_info.get("held"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Lock is busy ({lock_info.get('holder') or 'another job'}). Try again shortly.",
+        )
+    now = time.time()
+    try:
+        last_force = float(get_setting("mb_prefetch_force_ts", "0") or 0.0)
+    except ValueError:
+        last_force = 0.0
+    if last_force > 0 and (now - last_force) < 30.0:
+        raise HTTPException(status_code=429, detail="Please wait 30 seconds before forcing prefetch again.")
+    set_setting("mb_prefetch_force_ts", str(now))
+    set_setting("mb_prefetch_last_status", "running")
+    venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
+    py_bin = str(venv_py) if venv_py.is_file() else os.sys.executable
+    try:
+        subprocess.Popen(
+            [py_bin, "-u", str(SCRIPT_DIR / "mb_prefetch.py"), "--force"],
+            cwd=str(SCRIPT_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to start mb_prefetch.py: {exc}")
+    log_msg("Admin triggered manual MusicBrainz prefetch (--force)")
+    return JSONResponse({"ok": True, "mb_prefetch": _get_prefetch_status()})
 
 
 @router.post("/api/admin/nextcloud/global")
@@ -1846,6 +1984,7 @@ def admin_update_user(
     if quota_gb is not None:
         prof_kwargs["quota_gb"] = quota_gb
 
+    prev_target = get_user(target) or {}
     with db_tx() as conn:
         ensure_user(target, conn=conn)
         update_user_profile(target, conn=conn, **prof_kwargs)
@@ -1874,6 +2013,8 @@ def admin_update_user(
 
     if nc_fields_given or validated_storage is not None:
         invalidate_nc_url_cache()
+    if not is_downloaders_only() and prof_kwargs.get("service_active") is True and not prev_target.get("service_active"):
+        _request_mb_prefetch_for_user(target)
     log_msg(f"Admin updated user config for '{target}'")
     return JSONResponse({"ok": True})
 
@@ -1897,6 +2038,7 @@ def debug_diagnostics(admin: dict = Depends(check_admin)) -> JSONResponse:
         f"Python: {os.sys.version.split()[0]}",
         f"Debug logging: {is_debug_enabled()}",
         f"MB cache entries: {count_mb_cache()}",
+        f"MB prefetch: {_get_prefetch_status()}",
         f"Lock state: {get_lock_info(LOCK_FILE)}",
         f"Worker state: {get_worker_status()}",
         f"Nextcloud public URL (admin): {nc_diag_url or '(not detected)'}",

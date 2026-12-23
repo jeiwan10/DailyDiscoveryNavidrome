@@ -22,7 +22,7 @@
 ├── version.txt                   # Генерируется install.sh из git-коммита (версия + короткий SHA)
 ├── static/
 │   ├── favicon.svg               # Иконка портала
-│   ├── styles.css                # 5 адаптивных тем (Retro XP, Google Light/Dark, Metro Light, Y2K/Aero)
+│   ├── styles.css                # 5 адаптивных тем (Retro XP, Material Light/Dark, Metro Light, Y2K/Aero)
 │   └── app.js                    # Безопасный DOM-фронтенд, поиск, прогрев LB, единый прогресс задач
 ├── install.sh                    # Установщик, обновляльщик, мигратор режимов и бэкапы
 ├── requirements.txt              # Python-зависимости
@@ -250,12 +250,31 @@ CREATE TABLE jobs_queue (
 5. Двухступенчатая защита (`discovery_dir` + `managed_files`), защита при `incomplete_scan`, FIFO-квоты, дедупликация (`os.link` / симлинк / копия), строгий поиск Weekly (`_artists_match_strict`), безопасное восстановление `sync_playlist` и продолжение локального подбора при срабатывании лимита/предохранителя загрузок.
 6. `mb_prefetch.py` объединяет всех соавторов из `artist-credit` с учётом `joinphrase`.
 
+#### Настраиваемый глобальный интервал автопополнения кэша (`mb_prefetch.py`)
+- **Таймер-опросник:** `/etc/systemd/system/discovery-mb-prefetch.timer` запускается каждые 20 минут (`OnCalendar=*:0/20`, `RandomizedDelaySec=5m`). Это позволяет менять частоту из веб-панели без выдачи root-прав службе `discovery-web.service` и без переписывания systemd-юнитов.
+- **Только для администратора:** интервал по умолчанию — **`12` часов** (`MB_PREFETCH_INTERVAL_HOURS`, ключ SQLite `app_settings["mb_prefetch_interval_hours"]`, диапазон `1..168` ч через `POST /api/admin/prefetch` во вкладке `#tab-admin`). Обычные пользователи не могут менять частоту, что защищает общий IP сервера от глобального лимита MusicBrainz.
+- **Ключи состояния в `app_settings`:**
+  - `mb_prefetch_interval_hours`: глобальный интервал в часах (`12`).
+  - `mb_prefetch_last_run_at`: метка времени последней фактической попытки.
+  - `mb_prefetch_last_success_at`: метка времени последнего **полностью успешного** прогона по всем активным пользователям.
+  - `mb_prefetch_last_status`: `idle` | `running` | `ok` | `partial_pending` | `retry_backoff` | `lb_error` | `lb_user_error` | `no_lb_user`.
+  - `mb_prefetch_retry_after` и `mb_prefetch_lb_streak`: отдельная экспоненциальная пауза повторов при временных сбоях ListenBrainz (`429`, `5xx`, таймаут, DNS, SSL), даже если `mb_retry_queue` пуста.
+  - `mb_prefetch_requested`: выставляется в `"1"` при активации рекомендаций пользователем (`0 → 1` через `/api/user/activate`, `/api/user/profile`, `/api/admin/user`) или первом заполнении `lb_user` у активного пользователя.
+  - `mb_prefetch_act_ts:<username>`: 15-минутный cooldown на пользователя против спама повторной активацией.
+- **Точная логика отсчёта и повторов:**
+  1. Активный backoff в `mb_retry_queue` (`now < retry_after` после `GLOBAL_503` / `deferred_transient`) **всегда** соблюдается (даже при `mb_prefetch_requested="1"`).
+  2. Если `mb_retry_queue` не пуста и backoff истёк, следующая пачка обрабатывается сразу на ближайшем 20-минутном тике (не ждёт 12 часов).
+  3. При пустой очереди сначала проверяется `mb_prefetch_retry_after`, затем `interval_hours`. Пропуски по интервалу пишутся только в `DEBUG` (не засоряют лог).
+  4. Постоянные ошибки конкретного пользователя ListenBrainz (`HTTP 400/401/403/404`) пишутся в `[WARN]` для этого пользователя и **не** ломают глобальный цикл для остальных. Если постоянная ошибка у *всех* активных пользователей и очередь пуста, ставится `lb_user_error` и скрипт ждёт `interval_hours` до исправления/повторной активации.
+  5. Отсчёт новых **`interval_hours` начинается ТОЛЬКО** когда `lb_pairs` не пуст, `lb_fetch_failed=False`, `hit_backoff=False`, `rest` пуст и `deferred_transient` пуст.
+  6. При активации сервиса `web_panel.py` ставит `mb_prefetch_requested="1"` и запускает неблокирующий `mb_prefetch.py`. Если `LOCK_FILE` занят или активен `GLOBAL_503` backoff, флаг остаётся `"1"` и выполнится на ближайшем доступном тике таймера (без ожидания 12 ч). Флаг `--force` обходит и интервал, и backoff.
+
 </details>
 
 <details>
 <summary><b>🔎 Поиск по сервису, окно загрузчика и прогрев ListenBrainz</b></summary>
 
-- **Отдельное окно/блок загрузчика:** в теме **Retro XP** `#downloader-window` — отдельное перетаскиваемое/сворачиваемое окно со своей кнопкой в панели задач (`#tb-downloader-window`). В темах **Google Light/Dark**, **Metro Light** и **Y2K / Aero** — отдельный полноширинный блок под панелями управления и лога.
+- **Отдельное окно/блок загрузчика:** в теме **Retro XP** `#downloader-window` — отдельное перетаскиваемое/сворачиваемое окно со своей кнопкой в панели задач (`#tb-downloader-window`). В темах **Material Light/Dark**, **Metro Light** и **Y2K / Aero** — отдельный полноширинный блок под панелями управления и лога.
 - **Сворачиваемый блок «Дополнительно: поиск по сервису»:** за один запрос ищет только в одном выбранном сервисе (`yadal`, `yamdl`, `gamdl`, тип `track` или `album`). При смене сервиса **запрос и параметры поиска не сбрасываются**. Таблица результатов: `| Исполнитель - Альбом - Трек | Год | Ссылка | Скачать |`. Кнопка **«Скачать»** подставляет провайдера и ссылку в основную форму (не затирая выбранную папку и назначение) и запускает стандартную загрузку.
 - **Примечание про поиск `gamdl`:** использует публичный iTunes Search API (`https://itunes.apple.com/search`) с регионом `GAMDL_STOREFRONT` / `TIDAL_COUNTRY` — быстро и без обращений к Apple Account / запуска CLI.
 - **Изолированный прогрев ListenBrainz (`discovery_modules/lb_warmup.py`):**
@@ -293,6 +312,7 @@ CREATE TABLE jobs_queue (
 | `NAVIDROME_URL` / `NAVIDROME_DB_PATH` / `ND_USER` / `ND_TOKEN` / `ND_SALT` | `http://127.0.0.1:4533` / `""` | Настройки Navidrome API и SSO (режим `full`). |
 | `SSO_AUTO_ALLOW` / `DEFAULT_USER_QUOTA_GB` | `0` / `5.0` | Автодоступ SSO и квота `DailyDiscovery` (`0` = безлимит). |
 | `LISTENBRAINZ_USER` / `LISTENBRAINZ_TOKEN` / `LISTENBRAINZ_LIMIT` | `""` / `""` / `150` | Настройки ListenBrainz (режим `full`). |
+| `MB_PREFETCH_INTERVAL_HOURS` | `12` | Глобальный интервал (часы, `1..168`) между полными успешными прогонами прогрева (переопределяется из админки в `app_settings["mb_prefetch_interval_hours"]`). |
 | `SITE_URL` / `MB_USER_AGENT` / `MB_CACHE_ONLY` / `MB_PREFETCH_*` / `MB_RETRY_DELAY_MINUTES` | см. `.env.example` | Параметры прогрева MusicBrainz. |
 | `WEB_PORT` / `YADAL_TMP_DIR` / `MAX_QUEUE_*` / `JOBS_*` | `8765` / `""` / `50` / `10` | Параметры веб-панели и ограниченной очереди. |
 | `YADAL_*` / `YAMDL_*` / `GAMDL_*` / `PROVIDER_PRIORITY` | см. `.env.example` | Пути к бинарникам, качество/формат, прокси, кодеки, таймауты и паузы. |
@@ -334,7 +354,9 @@ CREATE TABLE jobs_queue (
 | `POST /api/tidal/download` / `GET /api/tidal/jobs` / `GET /api/tidal/status/{job_id}` / `GET /api/tidal/zip/{job_id}` | Польз. / Тикет | Загрузки, список загрузок, статус и скачивание ZIP. |
 | `GET /api/admin/overview` / `POST /api/admin/user` / `POST /api/admin/nextcloud/global` | Админ | Управление пользователями/SSO/папками/пресетами OCC (сбрасывает `nc_url_cache:%`). |
 | `GET/POST/DELETE /api/admin/local-users` | Админ (`downloaders_only`) | Управление локальными учётными записями. |
-| `POST /api/debug/toggle` / `GET /api/debug/diagnostics` | Админ | Режим отладки и диагностика (вкл. `App version`, `App mode`, `Nextcloud public URL`). |
+| `POST /api/admin/prefetch/run` | Админ (`full`) | Запускает `mb_prefetch.py --force` в фоне (проверка `LOCK_FILE`, cooldown 30 с). |
+| `POST /api/admin/prefetch` | Админ (`full`) | Задаёт глобальный `mb_prefetch_interval_hours` (`1..168`), зеркалирует в `.env`, возвращает статус (`interval_hours`, `last_success_at`, `last_status`, `retry_after`, `queue_count`, `next_run_at`). |
+| `POST /api/debug/toggle` / `GET /api/debug/diagnostics` | Админ | Режим отладки и диагностика (вкл. `App version`, `App mode`, `Nextcloud public URL`, `MB prefetch`). |
 
 ---
 
@@ -350,6 +372,7 @@ CREATE TABLE jobs_queue (
 ---
 
 ## 7. Темы, UX-улучшения и лицензия
-- **5 адаптивных тем (`users.ui_theme`):** **Retro XP** (3 плавающих окна: Управление, Загрузчик и поиск, Лог), **Google Light**, **Google Dark**, **Metro Light** (живые плитки с анимацией `metroTilePulse`, загрузчик отдельным блоком снизу), **Y2K / Aero** (высококонтрастное читаемое стекло).
+- **5 адаптивных тем (`users.ui_theme`):** **Retro XP** (3 плавающих окна: Управление, Загрузчик и поиск, Лог), **Material Light**, **Material Dark**, **Metro Light** (живые плитки с анимацией `metroTilePulse`, загрузчик отдельным блоком снизу), **Y2K / Aero** (высококонтрастное читаемое стекло).
+- **Раскладка, скролл и мобильное меню:** темы Material Light/Dark (система токенов M3 с tonal elevation) и Y2K/Aero (китч-пародия) размещают Панель управления (`#main-window`) и Загрузчик (`#downloader-window`) рядом сверху, а Логи (`#logs-window`) во всю ширину внизу. Современные темы и все мобильные версии используют естественный скролл страницы со свободным переходом с лог-блока на глобальный скролл (`overscroll-behavior: auto`); в десктопном Retro XP обои зафиксированы (`background-attachment: fixed; overflow: hidden`). На мобильных (`<= 720px`) в Material и Metro вместо подвала работает верхняя панель и боковое меню (автозакрывается при смене темы); в Retro XP и Y2K остаётся компактный нижний подвал. Видимость `.full-only`/`.standalone-only` управляется строго классами `body.mode-full`/`body.mode-standalone`, поэтому `#reauth-banner` больше не всплывает ложно на мобильных.
 - **Мобильный UX и мелочи:** компактный не-фиксированный подвал `.taskbar` на `<= 720px` (не раздувается по ширине и не перекрывает поля ввода), кнопка **Выход**, глобальный редирект на логин при `401`, сохранение незавершённого ввода в формах при смене **EN / RU**, единые полоски прогресса задач с синхронизацией ПК ↔ телефон.
 - **Лицензия:** PolyForm Noncommercial License 1.0.0 (`yadal` GPL-3.0, `yandex-music-api` LGPL-3.0, `yamdl`/`gamdl` MIT).

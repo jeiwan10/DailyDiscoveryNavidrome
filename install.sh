@@ -2070,7 +2070,7 @@ EOF
 Description=Prefetch MusicBrainz recording cache
 [Timer]
 OnCalendar=*:0/20
-RandomizedDelaySec=15m
+RandomizedDelaySec=5m
 Persistent=true
 [Install]
 WantedBy=timers.target

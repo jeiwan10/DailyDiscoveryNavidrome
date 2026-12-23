@@ -118,6 +118,12 @@ const I18N = {
     btn_diag: "Run System Diagnostics",
     sec_admin_local_users: "Local Accounts (Downloaders-Only Mode)",
     btn_save_local_user: "Save Local User",
+    sec_admin_prefetch: "MusicBrainz / ListenBrainz Cache Prefetcher",
+    lbl_prefetch_interval: "Full run interval (hours, 1–168):",
+    btn_save_prefetch: "Save Interval",
+    btn_run_prefetch: "Run Now (--force)",
+    pf_run_started: "Cache prefetch started in background (--force). Check Execution Log.",
+    pf_saved: "Prefetch interval saved.",
     sec_admin_nc_global: "Global Server Nextcloud OCC",
     lbl_global_nc_en: "Server Nextcloud OCC enabled:",
     lbl_global_nc_cmd: "Default occ command:",
@@ -308,6 +314,12 @@ const I18N = {
     btn_diag: "Запустить диагностику",
     sec_admin_local_users: "Локальные учётные записи (только загрузчики)",
     btn_save_local_user: "Сохранить пользователя",
+    sec_admin_prefetch: "Автопополнение кэша MusicBrainz / ListenBrainz",
+    lbl_prefetch_interval: "Интервал полного запуска (часы, 1–168):",
+    btn_save_prefetch: "Сохранить интервал",
+    btn_run_prefetch: "Запустить сейчас (--force)",
+    pf_run_started: "Прогрев кэша запущен в фоне (--force). Следите за журналом логов.",
+    pf_saved: "Интервал автопополнения сохранён.",
     sec_admin_nc_global: "Глобальный Nextcloud OCC сервера",
     lbl_global_nc_en: "Включить Nextcloud OCC на сервере:",
     lbl_global_nc_cmd: "Команда occ по умолчанию:",
@@ -1716,6 +1728,47 @@ async function loadLocalUsersAdmin() {
   wrap.replaceChildren(tbl);
 }
 
+async function triggerAdminPrefetchRun() {
+  const btn = document.getElementById("btn-prefetch-run");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("./api/admin/prefetch/run", { method: "POST" });
+    if (handleUnauthorized(res)) return;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      alert(data.detail || "Error");
+      return;
+    }
+    if (data.mb_prefetch) renderAdminPrefetchStatus(data.mb_prefetch);
+    alert(t("pf_run_started"));
+    refreshLogs(true);
+    setTimeout(() => { if (isAuthed && isAdmin) loadAdminOverview(); }, 3000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderAdminPrefetchStatus(pf) {
+  const stEl = document.getElementById("admin-prefetch-status");
+  const inp = document.getElementById("pf-interval-hours");
+  if (inp && pf.interval_hours != null && document.activeElement !== inp) {
+    inp.value = pf.interval_hours;
+  }
+  if (!stEl) return;
+  const lastOk = pf.last_success_at ? new Date(pf.last_success_at * 1000).toLocaleString() : "never";
+  let nextTxt = "next tick";
+  if (pf.requested) {
+    nextTxt = "queued (activation)";
+  } else if (pf.retry_after && pf.retry_after > 0) {
+    nextTxt = "retry @ " + new Date(pf.retry_after * 1000).toLocaleString();
+  } else if (pf.queue_count > 0) {
+    nextTxt = `continuing batch (${pf.queue_count} left)`;
+  } else if (pf.next_run_at && pf.next_run_at > 0) {
+    nextTxt = new Date(pf.next_run_at * 1000).toLocaleString();
+  }
+  stEl.textContent = `Status: ${pf.last_status || "idle"} | Last full OK: ${lastOk} | Next: ${nextTxt} | Queue: ${pf.queue_count || 0}`;
+}
+
 async function loadAdminOverview() {
   const res = await apiFetch("./api/admin/overview");
   if (handleUnauthorized(res) || !res.ok) return;
@@ -1728,6 +1781,7 @@ async function loadAdminOverview() {
     loadLocalUsersAdmin();
   }
   let occProfileNames = [];
+  if (d.mb_prefetch) renderAdminPrefetchStatus(d.mb_prefetch);
   if (d.global_nextcloud) {
     document.getElementById("glob-nc-en").checked = Boolean(d.global_nextcloud.enabled);
     document.getElementById("glob-nc-cmd").value = d.global_nextcloud.occ_cmd || "";
@@ -1982,6 +2036,19 @@ document.getElementById("storageForm").addEventListener("submit", async (e) => {
     clearInterval(pollTimer);
     submitBtn.disabled = false;
   }
+});
+
+document.getElementById("prefetchForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/admin/prefetch", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    alert(data.detail || "Error");
+    return;
+  }
+  if (data.mb_prefetch) renderAdminPrefetchStatus(data.mb_prefetch);
+  alert(t("pf_saved"));
 });
 
 document.getElementById("globalNcForm").addEventListener("submit", async (e) => {

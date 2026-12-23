@@ -19,10 +19,12 @@ from discovery_modules.db import (
     count_mb_cache,
     get_mb_cache_bulk,
     get_mb_retry_queue,
+    get_setting,
     list_users,
     migrate_legacy_json_if_needed,
     put_mb_cache_entries,
     set_mb_retry_queue,
+    set_setting,
 )
 from discovery_modules.i18n import tr
 from discovery_modules.local_auth import is_downloaders_only
@@ -145,6 +147,29 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
     return {"artist": artist, "title": title, "isrcs": isrcs} if artist and title else None
 
 
+def _read_float_setting(key: str, default: float = 0.0) -> float:
+    raw = get_setting(key, "")
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _read_interval_hours() -> float:
+    raw = get_setting("mb_prefetch_interval_hours", "")
+    val: float | None = None
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = None
+    if val is None:
+        val = env_float("MB_PREFETCH_INTERVAL_HOURS", 12.0)
+    return max(1.0, min(168.0, float(val)))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true")
@@ -166,12 +191,44 @@ def main() -> None:
             return
         migrate_legacy_json_if_needed()
 
+        interval_hours = _read_interval_hours()
         queue = get_mb_retry_queue()
         now = time.time()
-        if not args.force and now < queue["retry_after"] and queue["mbids"]:
+        requested = get_setting("mb_prefetch_requested", "0") == "1"
+        last_success_at = _read_float_setting("mb_prefetch_last_success_at", 0.0)
+        lb_retry_after = _read_float_setting("mb_prefetch_retry_after", 0.0)
+        lb_streak = int(_read_float_setting("mb_prefetch_lb_streak", 0.0))
+
+        # 1. Always respect active retry backoff (even for activation-triggered runs)
+        if not args.force and queue["mbids"] and now < queue["retry_after"]:
             until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(queue["retry_after"]))
             log_msg(tr("pf_paused", mins=int((queue["retry_after"] - now) / 60), count=len(queue["mbids"]), until=until))
             return
+
+        # 2. When retry queue is empty, enforce LB failure backoff & global interval (unless --force or requested)
+        if not args.force and not queue["mbids"]:
+            if lb_retry_after > 0 and now < lb_retry_after:
+                log_debug(
+                    f"LB retry backoff active ({int((lb_retry_after - now) / 60)} min left)",
+                    cli_debug=args.debug,
+                )
+                return
+            if not requested and lb_retry_after == 0 and last_success_at > 0:
+                elapsed = now - last_success_at
+                interval_sec = interval_hours * 3600.0
+                if elapsed < interval_sec:
+                    mins_left = max(1, int((interval_sec - elapsed) / 60))
+                    log_debug(
+                        tr("pf_interval_skip", hours=round(interval_hours, 1), mins=mins_left),
+                        cli_debug=args.debug,
+                    )
+                    return
+
+        # Starting an actual prefetch attempt
+        if requested:
+            set_setting("mb_prefetch_requested", "0")
+        set_setting("mb_prefetch_last_run_at", str(now))
+        set_setting("mb_prefetch_last_status", "running")
 
         candidates, seen = [], set()
         for m in queue["mbids"]:
@@ -179,44 +236,76 @@ def main() -> None:
                 seen.add(m)
                 candidates.append(m)
 
-        lb_pairs: list[tuple[str, str]] = []
+        lb_pairs: list[tuple[str, str, str]] = []
         for u in list_users():
             if u.get("service_active") and u.get("lb_user"):
-                lb_pairs.append((u["lb_user"], decrypt_secret(u.get("lb_token_enc") or "", u["username"])))
+                lb_pairs.append((u["username"], u["lb_user"], decrypt_secret(u.get("lb_token_enc") or "", u["username"])))
         if not lb_pairs and env_str("LISTENBRAINZ_USER"):
-            lb_pairs.append((env_str("LISTENBRAINZ_USER"), env_str("LISTENBRAINZ_TOKEN")))
+            lb_pairs.append(("", env_str("LISTENBRAINZ_USER"), env_str("LISTENBRAINZ_TOKEN")))
+
+        if not lb_pairs and not candidates:
+            set_setting("mb_prefetch_last_status", "no_lb_user")
+            log_debug(tr("pf_no_lb_user"), cli_debug=args.debug)
+            return
 
         lb_fetch_failed = False
-        for lb_user, lb_tok in lb_pairs:
+        permanent_user_errors = 0
+        for app_user, lb_user, lb_tok in lb_pairs:
             try:
                 mbids = fetch_listenbrainz_mbids(lb_user, lb_tok, limit, ua)
-                log_debug(f"Fetched {len(mbids)} MBIDs for LB user {lb_user}", cli_debug=args.debug)
+                log_debug(f"Fetched {len(mbids)} MBIDs for LB user {lb_user}", user=app_user, cli_debug=args.debug)
                 for m in mbids:
                     if m not in seen:
                         seen.add(m)
                         candidates.append(m)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (400, 401, 403, 404):
+                    permanent_user_errors += 1
+                    log_msg(tr("pf_user_err", lb_user=lb_user, code=exc.code), level="WARN", user=app_user)
+                else:
+                    lb_fetch_failed = True
+                    log_msg(tr("pf_lb_err", err=f"HTTP {exc.code}"), level="WARN", user=app_user)
             except Exception as exc:
                 lb_fetch_failed = True
                 if _is_timeout_error(exc):
-                    log_msg(tr("pf_conn_timeout", mbid=f"listenbrainz:{lb_user}", err=exc), level="WARN")
+                    log_msg(tr("pf_conn_timeout", mbid=f"listenbrainz:{lb_user}", err=exc), level="WARN", user=app_user)
                 else:
-                    log_msg(tr("pf_lb_err", err=exc), level="WARN")
+                    log_msg(tr("pf_lb_err", err=exc), level="WARN", user=app_user)
 
         if lb_fetch_failed:
+            new_streak = lb_streak + 1
+            delay_min = min(60, retry_delay_minutes * (2 ** max(0, new_streak - 1)))
+            set_setting("mb_prefetch_lb_streak", str(new_streak))
+            set_setting("mb_prefetch_retry_after", str(time.time() + delay_min * 60.0))
             log_msg(tr("pf_stale_warning"), level="WARN")
 
         cached_map = get_mb_cache_bulk(candidates)
         pending = [m for m in candidates if m not in cached_map]
         total_cached = count_mb_cache()
         if not pending:
-            log_msg(tr("pf_actual", count=total_cached))
             set_mb_retry_queue([], 0.0, 0)
+            if lb_fetch_failed:
+                set_setting("mb_prefetch_last_status", "lb_error")
+            elif lb_pairs and permanent_user_errors == len(lb_pairs):
+                set_setting("mb_prefetch_last_success_at", str(time.time()))
+                set_setting("mb_prefetch_retry_after", "0")
+                set_setting("mb_prefetch_lb_streak", "0")
+                set_setting("mb_prefetch_last_status", "lb_user_error")
+            elif lb_pairs:
+                log_msg(tr("pf_actual", count=total_cached))
+                set_setting("mb_prefetch_last_success_at", str(time.time()))
+                set_setting("mb_prefetch_retry_after", "0")
+                set_setting("mb_prefetch_lb_streak", "0")
+                set_setting("mb_prefetch_last_status", "ok")
+            else:
+                set_setting("mb_prefetch_last_status", "no_lb_user")
             return
 
         batch, rest = pending[:batch_size], pending[batch_size:]
         new_entries: dict[str, dict] = {}
         deferred_transient: list[str] = []
         added, retry_gap, idx = 0, max(sleep_sec, 1.6), 0
+        hit_backoff = False
         log_msg(tr("pf_start", cached=total_cached, batch=len(batch), total=len(pending)))
 
         while idx < len(batch):
@@ -265,6 +354,22 @@ def main() -> None:
 
         if new_entries:
             put_mb_cache_entries(new_entries)
+
+        if hit_backoff:
+            set_setting("mb_prefetch_last_status", "retry_backoff")
+        elif lb_fetch_failed:
+            set_setting("mb_prefetch_last_status", "lb_error")
+        elif rest or deferred_transient:
+            set_setting("mb_prefetch_last_status", "partial_pending")
+        elif lb_pairs:
+            # Fully successful run across all active users: start fresh interval_hours countdown!
+            set_setting("mb_prefetch_last_success_at", str(time.time()))
+            set_setting("mb_prefetch_retry_after", "0")
+            set_setting("mb_prefetch_lb_streak", "0")
+            set_setting("mb_prefetch_last_status", "ok")
+        else:
+            set_setting("mb_prefetch_last_status", "partial_pending")
+
         log_msg(tr("pf_done", added=added, total=count_mb_cache()))
 
 
