@@ -42,6 +42,9 @@ INSTALL_LOG_ACTIVE=0
 TMP_FETCH_DIR=""
 DETECTED_TIDAL_COUNTRY=""
 LAST_SNAPSHOT_DIR=""
+DOWNLOADERS_ONLY=0
+ACTIVATE_NAVIDROME=0
+PROVIDERS_DISCLAIMER_ACCEPTED=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -51,6 +54,9 @@ while [[ $# -gt 0 ]]; do
     --localupdate)           MODE="localupdate"; shift ;;
     --restore)               MODE="restore"; shift ;;
     --reconfigure)           MODE="reconfigure"; shift ;;
+    --downloaders-only)      DOWNLOADERS_ONLY=1; shift ;;
+    --activate-navidrome)    ACTIVATE_NAVIDROME=1; shift ;;
+    --reset-admin-password)  MODE="reset_admin_password"; shift ;;
     --reniew-session)        MODE="renew_session"; shift ;;
     --remove)                MODE="remove"; shift ;;
     --lang)
@@ -62,7 +68,7 @@ while [[ $# -gt 0 ]]; do
     --ui-lang)               UI_LANG="${2:-en}"; LANG_PRE_SELECTED=1; shift 2 ;;
     --screen-wrapped)        SCREEN_WRAP_DONE=1; shift ;;
     --bootstrapped-from-git) BOOTSTRAPPED_FROM_GIT=1; shift ;;
-    *) echo "Usage: $0 [--check | --dry-run | --update | --localupdate | --restore | --reconfigure | --reniew-session | --remove | --lang <en|ru>]"; exit 1 ;;
+    *) echo "Usage: $0 [--check | --dry-run | --update | --localupdate | --restore | --reconfigure | --downloaders-only | --activate-navidrome | --reset-admin-password | --reniew-session | --remove | --lang <en|ru>]"; exit 1 ;;
   esac
 done
 
@@ -367,13 +373,23 @@ PY
       warn "$(t "Pruned old backup: ${snaps[$i]}" "Удалён старый бэкап: ${snaps[$i]}")"
     done
   fi
-  local keys=()
-  mapfile -t keys < <(ls -1t "$BACKUP_KEYS_DIR"/.master.key.* 2>/dev/null || true)
-  if [[ ${#keys[@]} -gt 3 ]]; then
-    for ((i=3; i<${#keys[@]}; i++)); do
-      rm -f "${keys[$i]}"
+  local kept_ts="" pruned_ts="" k
+  if [[ ${#snaps[@]} -gt 3 ]]; then
+    for ((i=3; i<${#snaps[@]}; i++)); do
+      pruned_ts="$(basename "${snaps[$i]%/}")"
+      rm -f "$BACKUP_KEYS_DIR/.master.key.${pruned_ts}" 2>/dev/null || true
     done
   fi
+  for ((i=0; i<${#snaps[@]} && i<3; i++)); do
+    kept_ts+=" $(basename "${snaps[$i]%/}") "
+  done
+  for k in "$BACKUP_KEYS_DIR"/.master.key.*; do
+    [[ -e "$k" ]] || continue
+    local kts="${k##*.master.key.}"
+    if [[ "$kept_ts" != *" $kts "* ]]; then
+      rm -f "$k" 2>/dev/null || true
+    fi
+  done
 }
 
 restore_crontab_entry() {
@@ -466,6 +482,7 @@ PY
   if [[ -f "$live_key" ]]; then
     tmp_live_key="$(mktemp)"
     install -m 0600 "$live_key" "$tmp_live_key"
+    trap '[[ -n "${tmp_live_key:-}" ]] && rm -f "$tmp_live_key" || true' RETURN
   fi
 
   mkdir -p "$APP_DIR"
@@ -630,7 +647,9 @@ sync_env_from_example() {
   local drop_nd_pass="1" had_nd_pass="0"
   grep -qE '^ND_PASS=' "$target" 2>/dev/null && had_nd_pass="1"
   local nd_url="${NAVIDROME_URL:-http://127.0.0.1:4533}"
-  if ! check_navidrome_token "$nd_url" "${ND_USER:-}" "${ND_TOKEN:-}" "${ND_SALT:-}"; then
+  if [[ "${APP_MODE:-full}" == "downloaders_only" && "$ACTIVATE_NAVIDROME" -eq 0 ]]; then
+    ok "$(t "APP_MODE=downloaders_only: skipping Navidrome token verification" "APP_MODE=downloaders_only: пропуск проверки токена Navidrome")"
+  elif ! check_navidrome_token "$nd_url" "${ND_USER:-}" "${ND_TOKEN:-}" "${ND_SALT:-}"; then
     warn "$(t "Navidrome Subsonic token (ND_TOKEN/ND_SALT) is missing or invalid." "Токен Navidrome Subsonic API (ND_TOKEN/ND_SALT) отсутствует или недействителен.")"
     if prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}"; then drop_nd_pass="1"; else drop_nd_pass="0"; fi
   elif [[ "$had_nd_pass" == "1" ]]; then
@@ -1123,13 +1142,194 @@ run_yadal_pkce_auth() {
   check_yadal_sessions || print_session_instructions
 }
 
+confirm_providers_disclaimer() {
+  [[ "$PROVIDERS_DISCLAIMER_ACCEPTED" -eq 1 ]] && return 0
+  echo
+  printf "\033[1;33m========================================================================\033[0m\n" >&2
+  if [[ "$UI_LANG" == "ru" ]]; then
+    cat >&2 <<'DISCRU'
+ВАЖНОЕ ПРЕДУПРЕЖДЕНИЕ О ПРАВИЛАХ СЕРВИСОВ И РИСКАХ ДЛЯ АККАУНТОВ
+
+Наше ПО (Daily Discovery) НЕ является средством обхода DRM, систем защиты
+или нарушителем пользовательских соглашений (ToS). Это self-hosted система
+управления плейлистами/библиотекой с опциональной поддержкой внешних
+модулей-адаптеров (yadal, yamdl, gamdl).
+
+Подключение внешних сервисов (TIDAL, Яндекс.Музыка, Apple Music) через
+неофициальные клиенты МОЖЕТ НАРУШАТЬ условия использования этих сервисов
+или применимое законодательство.
+
+Возможные риски для учётных записей:
+  • отзыв токенов/сессий, ограничения частоты запросов (rate-limit) или IP;
+  • временная или постоянная блокировка аккаунта в соответствующем сервисе
+    (для Яндекс.Музыки — потенциальный риск для связанного Яндекс ID;
+     для Apple Music — риск для Apple Account и лимит устройств до 90 дней).
+
+Рекомендация: по возможности используйте отдельные (второстепенные) аккаунты.
+Ответственность за настройку и соблюдение правил сервисов лежит на пользователе.
+DISCRU
+  else
+    cat >&2 <<'DISCEN'
+IMPORTANT NOTICE REGARDING SERVICE TERMS & ACCOUNT RISKS
+
+This software (Daily Discovery) is NOT a DRM circumvention tool, protection
+bypass utility, or Terms-of-Service violator. It is a self-hosted playlist and
+library manager with optional support for external provider adapters
+(yadal, yamdl, gamdl).
+
+Connecting external services (TIDAL, Yandex Music, Apple Music) via third-party
+clients MAY VIOLATE those services' Terms of Service or applicable local laws.
+
+Possible account risks include:
+  • token/session revocation, rate limits, or IP restrictions;
+  • temporary or permanent suspension of the service account
+    (for Yandex Music — potential impact on linked Yandex ID;
+     for Apple Music — impact on Apple Account and 90-day device limits).
+
+Recommendation: where possible, consider using separate/secondary accounts.
+The user assumes sole responsibility for compliance with service terms and laws.
+DISCEN
+  fi
+  printf "\033[1;33m========================================================================\033[0m\n" >&2
+  if ask_yn "$(t 'I understand these risks and wish to proceed with optional provider setup?' 'Я понимаю возможные риски и хочу продолжить настройку опциональных загрузчиков?')" "n"; then
+    PROVIDERS_DISCLAIMER_ACCEPTED=1
+    return 0
+  fi
+  warn "$(t 'Optional downloader installation skipped by user.' 'Установка опциональных загрузчиков пропущена пользователем.')"
+  return 1
+}
+
+prompt_local_admin_auth() {
+  log "$(t 'Built-in local admin account (downloaders-only mode)' 'Встроенная локальная учётная запись администратора (режим «только загрузчики»)')"
+  explain "Password is stored ONLY as a salted scrypt hash in SQLite (local_auth), never in plaintext or .env." "Пароль сохраняется ТОЛЬКО в виде scrypt-хеша с солью в SQLite (local_auth), никогда в открытом виде или .env."
+  local adm_u adm_p1 adm_p2
+  while true; do
+    adm_u="$(ask "$(t 'Local admin username' 'Логин локального администратора')" "admin")"
+    adm_u="$(trim_spaces "$adm_u")"
+    if [[ -z "$adm_u" || "$adm_u" == *" "* || "$adm_u" == *".."* ]]; then
+      warn "$(t 'Invalid username' 'Недопустимое имя пользователя')"
+      continue
+    fi
+    adm_p1="$(ask_secret "$(t 'Local admin password (min 8 chars)' 'Пароль локального администратора (мин. 8 символов)')" "")"
+    if [[ ${#adm_p1} -lt 8 ]]; then
+      warn "$(t 'Password must be at least 8 characters' 'Пароль должен содержать минимум 8 символов')"
+      continue
+    fi
+    adm_p2="$(ask_secret "$(t 'Confirm password' 'Подтвердите пароль')" "")"
+    if [[ "$adm_p1" != "$adm_p2" ]]; then
+      warn "$(t 'Passwords do not match' 'Пароли не совпадают')"
+      continue
+    fi
+    break
+  done
+  printf '%s\n%s\n' "$adm_u" "$adm_p1" | run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c '
+import sys
+from discovery_modules.db import init_db
+from discovery_modules.local_auth import upsert_local_user
+lines = sys.stdin.read().splitlines()
+u, p = lines[0], lines[1]
+init_db()
+upsert_local_user(u, p, is_admin=True, must_change=False)
+'
+  unset adm_p1 adm_p2 || true
+  export LOCAL_ADMIN_USER="$adm_u"
+  ok "$(t "Local admin account '$adm_u' saved (scrypt hash)." "Локальный администратор '$adm_u' сохранён (scrypt-хеш).")"
+}
+
+collect_env_downloaders_only() {
+  local current_svc_user="$SVC_USER" chosen_lang="$UI_LANG"
+  load_env_safe "$APP_DIR/.env"
+  SVC_USER="$current_svc_user"; UI_LANG="$chosen_lang"
+  [[ -n "$DETECTED_TIDAL_COUNTRY" ]] && TIDAL_COUNTRY="$DETECTED_TIDAL_COUNTRY"
+
+  explain "Localhost port for the FastAPI Web UI (proxied via Nginx)." "Локальный порт веб-панели FastAPI (проксируется через Nginx)."
+  local web_port; web_port="$(ask "Web UI port" "${WEB_PORT:-8765}")"
+  local ua_url; ua_url="$(ask "$(t 'Public Site URL (optional, for Nginx/pairing)' 'Публичный URL сайта (опционально, для Nginx/pairing)')" "${SITE_URL:-https://example.com}")"
+  SITE_URL_INPUT="$(normalize_dir_path "$ua_url")"
+
+  local nc_enabled="0" nc_occ="" nc_user="${NEXTCLOUD_USER:-}" nc_music="${NC_PATH_MUSIC:-}" nc_disc="${NC_PATH_DISCOVERY:-}" nc_var="${NC_PATH_VARIOUS:-}" nc_var_alb="${NC_PATH_VARIOUS_ALBUMS:-}"
+  local nc_default="n"; [[ "${NEXTCLOUD_ENABLED:-0}" == "1" ]] && nc_default="y"
+  if ask_yn "$(t 'Enable Nextcloud occ scan?' 'Включить сканирование Nextcloud (occ)?')" "$nc_default"; then
+    nc_enabled="1"
+    local nc_def="${NEXTCLOUD_OCC_CMD:-php /var/www/nextcloud/occ}"
+    if command -v docker >/dev/null 2>&1; then
+      local nc_c; nc_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -i nextcloud | head -n1 || true)"
+      if [[ -n "$nc_c" && -z "${NEXTCLOUD_OCC_CMD:-}" ]]; then nc_def="docker exec -u www-data ${nc_c} php /var/www/html/occ"; fi
+    fi
+    nc_occ="$(ask "occ command" "$nc_def")"
+    nc_user="$(ask "Nextcloud user" "${NEXTCLOUD_USER:-admin}")"
+    nc_music="$(ask_dir "Nextcloud path for music" "$nc_music")"
+    nc_disc="$(ask_dir "Nextcloud path for DailyDiscovery" "$nc_disc")"
+    nc_var="$(ask_dir "Nextcloud path for Various" "$nc_var")"
+    nc_var_alb="$(ask_dir "Nextcloud path for Various Albums" "$nc_var_alb")"
+  fi
+
+  local music_root discovery_dir various_dir various_albums_dir
+  music_root="$(ask_dir "$(t 'Music library directory' 'Директория с музыкальной библиотекой')" "${MUSIC_ROOT:-/srv/music}")"
+  discovery_dir="$(ask_dir "$(t 'DailyDiscovery directory (required for storage check)' 'Директория DailyDiscovery (для структуры папок)')" "${DISCOVERY_DIR:-${music_root}/DailyDiscovery}")"
+  various_dir="$(ask_dir "$(t 'Various directory' 'Директория Various')" "${VARIOUS_DIR:-${music_root}/Various}")"
+  various_albums_dir="$(ask_dir "$(t 'Various Albums directory' 'Директория Various Albums')" "${VARIOUS_ALBUMS_DIR:-${music_root}/Various Albums}")"
+
+  local audio_quality; audio_quality="$(choose_yadal_quality "${YADAL_QUALITY:-hi-res}")"
+  naming_menu "$audio_quality"
+
+  export SVC_USER UI_LANG LANG="$SYS_LOCALE" LC_ALL="$SYS_LOCALE"
+  export APP_MODE="downloaders_only" LOCAL_SESSION_TTL_HOURS="${LOCAL_SESSION_TTL_HOURS:-168}"
+  export STATE_DIR="$STATE_DIR" DB_FILE="$STATE_DIR/daily_discovery.db"
+  export LOGS_DIR="$LOGS_DIR" LOG_FILE="$APP_LOG_FILE"
+  export SITE_URL="$SITE_URL_INPUT" WEB_PORT="$web_port"
+  export YADAL_BIN="$YADAL_BIN_SELECTED" YADAL_INSTALL_SOURCE="$YADAL_INSTALL_SOURCE" YADAL_QUALITY="$audio_quality" TIDAL_COUNTRY="${TIDAL_COUNTRY:-US}"
+  export YAMDL_BIN="$YAMDL_BIN_SELECTED" GAMDL_ENABLED="$GAMDL_ENABLED_VAL"
+  export NEXTCLOUD_ENABLED="$nc_enabled" NEXTCLOUD_OCC_CMD="$nc_occ" NEXTCLOUD_USER="$nc_user"
+  export NC_PATH_MUSIC="$nc_music" NC_PATH_DISCOVERY="$nc_disc" NC_PATH_VARIOUS="$nc_var" NC_PATH_VARIOUS_ALBUMS="$nc_var_alb"
+  export MUSIC_ROOT="$music_root" DISCOVERY_DIR="$discovery_dir" VARIOUS_DIR="$various_dir" VARIOUS_ALBUMS_DIR="$various_albums_dir"
+
+  write_env_file "$APP_DIR/.env" "1"
+  chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"
+  configure_nginx_flow "$web_port"
+}
+
+sync_local_admin_storage_from_env() {
+  local admin_u="${1:-admin}"
+  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" - "$admin_u" <<'PY_SYNC_ST'
+import sys
+from discovery_modules.db import init_db, set_setting, upsert_user_storage, ensure_user
+from discovery_modules.config import env_str
+from discovery_modules.storage import confirm_and_setup_user_storage
+init_db()
+u = sys.argv[1]
+ensure_user(u, is_admin=True, sso_enabled=True)
+mr = env_str("MUSIC_ROOT", "/srv/music")
+dd = env_str("DISCOVERY_DIR", f"{mr}/DailyDiscovery")
+vd = env_str("VARIOUS_DIR", f"{mr}/Various")
+vad = env_str("VARIOUS_ALBUMS_DIR", f"{mr}/Various Albums")
+nc_en = env_str("NEXTCLOUD_ENABLED", "0") == "1"
+nc_cmd = env_str("NEXTCLOUD_OCC_CMD", "")
+if nc_cmd:
+    set_setting("global_nc_enabled", "1" if nc_en else "0")
+    set_setting("global_nc_occ_cmd", nc_cmd)
+ok, msg = confirm_and_setup_user_storage(
+    u, music_root=mr, discovery_dir=dd, various_dir=vd, various_albums_dir=vad,
+    nextcloud_enabled=nc_en, nc_occ_profile="",
+    nc_path_music=env_str("NC_PATH_MUSIC", ""),
+    nc_path_discovery=env_str("NC_PATH_DISCOVERY", ""),
+    nc_path_various=env_str("NC_PATH_VARIOUS", ""),
+    nc_path_various_albums=env_str("NC_PATH_VARIOUS_ALBUMS", ""),
+)
+if not ok:
+    print(f"[WARN] Storage setup incomplete: {msg}")
+    upsert_user_storage(u, music_root=mr, discovery_dir=dd, various_dir=vd, various_albums_dir=vad,
+                        nextcloud_enabled=1 if nc_en else 0, dirs_confirmed=0)
+PY_SYNC_ST
+}
+
 acquire_yadal_binary() {
   detect_repo_url
   local arch pkg_arch; arch="$(uname -m)"
   case "$arch" in x86_64) pkg_arch="amd64" ;; aarch64) pkg_arch="arm64" ;; *) pkg_arch="$arch" ;; esac
 
   echo
-  warn "$(t 'DISCLAIMER: yadal downloads from TIDAL. Usage may violate ToS or local laws; you are solely responsible.' 'ДИСКЛЕЙМЕР: yadal скачивает с TIDAL. Использование может нарушать условия сервиса (ToS) или законы; вся ответственность на вас.')"
+  warn "$(t 'NOTE: Optional TIDAL adapter (yadal) may violate TIDAL Terms of Service and may lead to token revocation or account suspension. Where possible, consider a separate account.' 'ПРИМЕЧАНИЕ: опциональный адаптер TIDAL (yadal) может нарушать правила сервиса и потенциально привести к отзыву токена или блокировке аккаунта. По возможности используйте отдельный аккаунт.')"
   explain "yadal is used for downloading tracks from TIDAL." "yadal используется для скачивания треков и альбомов с TIDAL."
 
   if command -v yadal >/dev/null 2>&1; then
@@ -1239,7 +1439,8 @@ cleanup_yadal_build_env() {
 }
 
 acquire_yamdl_binary() {
-  explain "yamdl (github.com/Stmol/yandex-music-downloader) enables downloading from Yandex Music." "yamdl (github.com/Stmol/yandex-music-downloader) позволяет скачивать музыку из Яндекс.Музыки."
+  explain "yamdl (github.com/Stmol/yandex-music-downloader) enables optional Yandex Music integration." "yamdl (github.com/Stmol/yandex-music-downloader) обеспечивает опциональную интеграцию с Яндекс.Музыкой."
+  security_warn "Using unofficial Yandex Music clients may violate service terms and potentially affect the linked Yandex ID. Also note yamdl passes --token via CLI argv (/proc). Where possible, use a separate account." "Использование неофициальных клиентов Яндекс.Музыки может нарушать правила сервиса и потенциально затронуть связанный Яндекс ID. Учтите также, что yamdl принимает --token через аргумент CLI (/proc). По возможности используйте отдельный аккаунт."
   local arch pkg_arch latest_tag="" cur_ver="" dl_url=""
   arch="$(uname -m)"
   case "$arch" in x86_64) pkg_arch="amd64" ;; aarch64) pkg_arch="arm64" ;; *) pkg_arch="amd64" ;; esac
@@ -1315,7 +1516,8 @@ PY
 }
 
 acquire_gamdl() {
-  explain "gamdl (github.com/glomatico/gamdl) downloads from Apple Music (requires Python >= 3.10 and ffmpeg)." "gamdl (github.com/glomatico/gamdl) скачивает с Apple Music (требуется Python >= 3.10 и ffmpeg)."
+  explain "gamdl (github.com/glomatico/gamdl) enables optional Apple Music integration (requires Python >= 3.10 and ffmpeg)." "gamdl (github.com/glomatico/gamdl) обеспечивает опциональную интеграцию с Apple Music (требуется Python >= 3.10 и ffmpeg)."
+  security_warn "Using third-party Apple Music clients may violate Apple Terms and carry higher risks for your Apple Account (device limits up to 90 days / account lock). Where possible, use a separate account and prefer local apple-auth.json import." "Использование сторонних клиентов Apple Music может нарушать правила Apple и нести повышенные риски для Apple Account (лимиты устройств до 90 дней / блокировка). По возможности используйте отдельный аккаунт и предпочитайте локальный импорт apple-auth.json."
   local cur_g="" latest_g=""
   if [[ -x "$APP_DIR/venv/bin/gamdl" ]]; then
     cur_g="$("$APP_DIR/venv/bin/pip" show gamdl 2>/dev/null | awk '/^Version:/{print $2}' || true)"
@@ -1512,7 +1714,7 @@ location = /run/updatedailydiscovery/api/auth/login {
 
 location ^~ /run/updatedailydiscovery/ {
     sub_filter off;
-    client_max_body_size 16m;
+    client_max_body_size 20m;
     limit_req zone=discovery_auth burst=60 nodelay;
     limit_conn discovery_conn 15;
     limit_req_status 429;
@@ -1636,6 +1838,27 @@ deploy_files_and_perms() {
     mkdir -p "$APP_DIR/docs"; cp -rf "$SRC_DIR/docs/." "$APP_DIR/docs/"
   fi
 
+  # Write version.txt from source git commit message + short SHA
+  if command -v git >/dev/null 2>&1 && git -C "$SRC_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local _v_sha _v_subj _v_line
+    _v_sha="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+    _v_subj="$(git -C "$SRC_DIR" log -1 --format=%s 2>/dev/null || true)"
+    _v_line="$(python3 - "$_v_subj" "$_v_sha" <<'PY_VER'
+import re, sys
+subj, sha = sys.argv[1].strip(), sys.argv[2].strip()
+m = re.search(r"\bv?\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?\b", subj)
+if m:
+    vt = m.group(0)
+    if not vt.startswith("v"):
+        vt = "v" + vt
+    print(f"{vt} ({sha})" if sha else vt)
+else:
+    print(sha or "dev")
+PY_VER
+)"
+    printf "%s\n" "$_v_line" > "$APP_DIR/version.txt"
+    chmod 0640 "$APP_DIR/version.txt" || true
+  fi
   rm -f "$APP_DIR/i18n.py"
   rm -rf "$APP_DIR/__pycache__"
 
@@ -1855,6 +2078,16 @@ EOF
 
   install_logrotate
   systemctl daemon-reload
+  if [[ "${APP_MODE:-full}" == "downloaders_only" ]]; then
+    systemctl stop discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
+    systemctl disable discovery-mb-prefetch.timer 2>/dev/null || true
+    systemctl enable --now discovery-web.service
+    systemctl restart discovery-web.service
+    remove_project_cron_for_user "$SVC_USER" || true
+    ok "$(t 'Standalone mode: web panel active; prefetch timer and discovery cron disabled.' 'Автономный режим: веб-панель активна; таймер прогрева и cron отключены.')"
+    return 0
+  fi
+
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
   systemctl restart discovery-web.service
 
@@ -1927,29 +2160,85 @@ if [[ "$MODE" == "renew_session" ]]; then
   hold_screen_before_exit; exit 0
 fi
 
+if [[ "$MODE" == "reset_admin_password" ]]; then
+  detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"
+  load_env_safe "$APP_DIR/.env"
+  if [[ "${APP_MODE:-full}" != "downloaders_only" ]]; then
+    warn "$(t 'Server is in full Navidrome SSO mode; passwords are managed by Navidrome.' 'Сервер работает в режиме Navidrome SSO; пароли управляются в Navidrome.')"
+    exit 1
+  fi
+  prompt_local_admin_auth
+  systemctl restart discovery-web.service || true
+  exit 0
+fi
+
+activate_navidrome_flow() {
+  detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
+  load_env_safe "$APP_DIR/.env"
+  local prev_local_admin=""
+  prev_local_admin="$(run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import init_db; from discovery_modules.local_auth import get_primary_local_admin; init_db(); print(get_primary_local_admin())" 2>/dev/null || true)"
+  log "$(t 'Activating full Navidrome SSO mode...' 'Активация полного режима с Navidrome SSO...')"
+  export APP_MODE="full"
+  collect_env
+  write_env_file "$APP_DIR/.env" "1"
+  chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"
+  if [[ -n "$prev_local_admin" && -n "${ND_USER:-}" && "$prev_local_admin" != "$ND_USER" ]]; then
+    log "$(t "Migrating storage & encrypted provider sessions: $prev_local_admin -> $ND_USER" "Перенос хранилища и перешифровка сессий провайдеров: $prev_local_admin -> $ND_USER")"
+    run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" - "$prev_local_admin" "$ND_USER" <<'PYMIG'
+import json, sys
+from discovery_modules.local_auth import migrate_user_identity
+print(json.dumps(migrate_user_identity(sys.argv[1], sys.argv[2]), ensure_ascii=False))
+PYMIG
+  fi
+  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.local_auth import disable_local_auth; disable_local_auth()"
+  ok "$(t 'Built-in local authentication disabled; all local sessions revoked. Navidrome SSO is now active.' 'Встроенная локальная аутентификация отключена; все локальные сессии отозваны. Активен Navidrome SSO.')"
+  sync_admin_db_from_env
+  install_units_and_cron
+}
+
 if [[ "$MODE" == "install" ]]; then
   choose_service_user
   [[ "$PKG_MGR" == "apt" ]] && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv curl cron logrotate sudo ca-certificates locales
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
-  acquire_yadal_binary
-  acquire_yamdl_binary
-  acquire_gamdl
-  run_yadal_pkce_auth
-  collect_env
-  run_db_migration "1"
-  sync_admin_db_from_env
-  install_units_and_cron
-  cleanup_yadal_build_env
-  print_final_summary
-  if ask_yn "$(t 'Run --dry-run check now?' 'Запустить проверку --dry-run прямо сейчас?')" "y"; then
-    run_as_svc "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run || true
+  if confirm_providers_disclaimer; then
+    acquire_yadal_binary
+    acquire_yamdl_binary
+    acquire_gamdl
+    run_yadal_pkce_auth
+  fi
+  if [[ "$DOWNLOADERS_ONLY" -eq 1 ]]; then
+    export APP_MODE="downloaders_only"
+    collect_env_downloaders_only
+    run_db_migration "1"
+    prompt_local_admin_auth
+    sync_local_admin_storage_from_env "${LOCAL_ADMIN_USER:-admin}"
+    install_units_and_cron
+    cleanup_yadal_build_env
+    print_final_summary
+  else
+    export APP_MODE="full"
+    collect_env
+    run_db_migration "1"
+    sync_admin_db_from_env
+    install_units_and_cron
+    cleanup_yadal_build_env
+    print_final_summary
+    if ask_yn "$(t 'Run --dry-run check now?' 'Запустить проверку --dry-run прямо сейчас?')" "y"; then
+      run_as_svc "$APP_DIR/venv/bin/python" "$APP_DIR/daily_discovery.py" --dry-run || true
+    fi
   fi
 elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   if [[ "$MODE" == "update" && "$BOOTSTRAPPED_FROM_GIT" -eq 0 ]]; then
     fetch_github_update_src
-    if [[ -f "$SRC_DIR/install.sh" ]]; then chmod 0755 "$SRC_DIR/install.sh"; exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git; fi
+    if [[ -f "$SRC_DIR/install.sh" ]]; then
+      chmod 0755 "$SRC_DIR/install.sh"
+      EXTRA_FWD=()
+      [[ "$ACTIVATE_NAVIDROME" -eq 1 ]] && EXTRA_FWD+=(--activate-navidrome)
+      [[ "$DOWNLOADERS_ONLY" -eq 1 ]] && EXTRA_FWD+=(--downloaders-only)
+      exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git "${EXTRA_FWD[@]}"
+    fi
   fi
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
@@ -1958,18 +2247,42 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
-  check_and_update_yadal
-  acquire_yamdl_binary
-  acquire_gamdl
+  if confirm_providers_disclaimer; then
+    check_and_update_yadal
+    acquire_yamdl_binary
+    acquire_gamdl
+  fi
   sync_env_from_example
   SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   run_db_migration "0"
-  install_units_and_cron
+  if [[ "$ACTIVATE_NAVIDROME" -eq 1 ]]; then
+    activate_navidrome_flow
+  else
+    install_units_and_cron
+  fi
+  trap - ERR
+  print_final_summary
+elif [[ "$ACTIVATE_NAVIDROME" -eq 1 ]]; then
+  detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
+  load_env_safe "$APP_DIR/.env"
+  create_snapshot_backup
+  trap rollback_on_update_err ERR
+  activate_navidrome_flow
   trap - ERR
   print_final_summary
 elif [[ "$MODE" == "reconfigure" ]]; then
   choose_service_user; ensure_system_locale "$UI_LANG"
-  run_yadal_pkce_auth; collect_env; deploy_files_and_perms; run_db_migration "1"; sync_admin_db_from_env; install_units_and_cron; print_final_summary
+  if confirm_providers_disclaimer; then
+    run_yadal_pkce_auth
+  fi
+  if [[ "$DOWNLOADERS_ONLY" -eq 1 ]]; then
+    export APP_MODE="downloaders_only"
+    collect_env_downloaders_only; deploy_files_and_perms; run_db_migration "1"
+    prompt_local_admin_auth; sync_local_admin_storage_from_env "${LOCAL_ADMIN_USER:-admin}"
+    install_units_and_cron; print_final_summary
+  else
+    collect_env; deploy_files_and_perms; run_db_migration "1"; sync_admin_db_from_env; install_units_and_cron; print_final_summary
+  fi
 fi
 
 ok "Done."

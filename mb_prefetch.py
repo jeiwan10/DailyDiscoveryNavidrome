@@ -25,6 +25,7 @@ from discovery_modules.db import (
     set_mb_retry_queue,
 )
 from discovery_modules.i18n import tr
+from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_debug, log_msg
 from discovery_modules.security import decrypt_secret
 
@@ -132,7 +133,14 @@ def resolve_recording(mbid: str, ua: str) -> dict | None:
         return None
     title = (rec.get("title") or "").strip()
     credits = rec.get("artist-credit") or []
-    artist = (credits[0].get("name") or (credits[0].get("artist") or {}).get("name") or "").strip() if credits else ""
+    artist_parts = []
+    for c in credits:
+        if not isinstance(c, dict):
+            continue
+        nm = (c.get("name") or (c.get("artist") or {}).get("name") or "").strip()
+        if nm:
+            artist_parts.append(nm + str(c.get("joinphrase") or ""))
+    artist = "".join(artist_parts).strip()
     isrcs = [c.strip() for c in (rec.get("isrcs") or []) if c and c.strip()]
     return {"artist": artist, "title": title, "isrcs": isrcs} if artist and title else None
 
@@ -142,6 +150,10 @@ def main() -> None:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
+
+    if is_downloaders_only():
+        log_msg("APP_MODE=downloaders_only: mb_prefetch.py is disabled")
+        return
 
     ua = env_str("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)")
     limit = env_int("LISTENBRAINZ_LIMIT", 150)

@@ -21,6 +21,7 @@ from discovery_modules.providers.base import (
     format_artists,
     is_valid_audio_file,
     move_file_unique_atomic,
+    redact_secrets,
     resolve_album_artist,
     run_streaming_command,
     sanitize_path_component,
@@ -202,6 +203,72 @@ class YamdlProvider(BaseProvider):
     def get_auth_status(self, username: str) -> dict:
         tok = get_user_token(username)
         return {"authenticated": bool(tok), "expired": False, "detail": "OAuth token encrypted" if tok else "Not linked"}
+
+    def search(
+        self,
+        query: str,
+        username: str,
+        *,
+        search_type: str = "track",
+        limit: int = 20,
+    ) -> list[dict]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        token = get_user_token(username)
+        if not token:
+            raise PermissionError("Yandex Music authentication required")
+        stype = "album" if search_type == "album" else "track"
+        lim = max(1, min(int(limit), 50))
+        try:
+            from yandex_music import Client
+            client = Client(token).init()
+            res = client.search(q, type_=stype)
+        except Exception as exc:
+            raise RuntimeError(f"Yandex Music search error: {redact_secrets(str(exc), [token])}")
+        if not res:
+            return []
+        results: list[dict] = []
+        if stype == "album":
+            items = (res.albums.results if (res.albums and res.albums.results) else [])
+            for alb in items[:lim]:
+                alb_id = getattr(alb, "id", None)
+                if not alb_id:
+                    continue
+                artists = ", ".join(str(a.name).strip() for a in (getattr(alb, "artists", None) or []) if getattr(a, "name", None))
+                yr = str(getattr(alb, "year", "") or "")
+                results.append({
+                    "provider": self.name,
+                    "kind": "album",
+                    "artist": artists,
+                    "album": str(getattr(alb, "title", "") or "").strip(),
+                    "title": "",
+                    "year": yr if yr.isdigit() and len(yr) == 4 else "",
+                    "url": f"https://music.yandex.ru/album/{alb_id}",
+                })
+        else:
+            items = (res.tracks.results if (res.tracks and res.tracks.results) else [])
+            for trk in items[:lim]:
+                trk_id = getattr(trk, "id", None)
+                if not trk_id:
+                    continue
+                artists = ", ".join(str(a.name).strip() for a in (getattr(trk, "artists", None) or []) if getattr(a, "name", None))
+                albs = getattr(trk, "albums", None) or []
+                alb0 = albs[0] if albs else None
+                alb_title = str(getattr(alb0, "title", "") or "").strip() if alb0 else ""
+                alb_id = getattr(alb0, "id", None) if alb0 else None
+                yr = str(getattr(alb0, "year", "") or "") if alb0 else ""
+                url = f"https://music.yandex.ru/album/{alb_id}/track/{trk_id}" if alb_id else f"https://music.yandex.ru/track/{trk_id}"
+                results.append({
+                    "provider": self.name,
+                    "kind": "track",
+                    "artist": artists,
+                    "album": alb_title,
+                    "title": str(getattr(trk, "title", "") or "").strip(),
+                    "year": yr if yr.isdigit() and len(yr) == 4 else "",
+                    "url": url,
+                })
+        return results
 
     def _find_track_url(self, artist: str, title: str, token: str) -> str | None:
         from yandex_music import Client

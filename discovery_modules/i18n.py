@@ -111,6 +111,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "dl_scan_failed": "Files downloaded, but Nextcloud scan failed. Use Retry Scan.",
         "lang_updated": "Log language changed to: {code}",
         "login_rate_limited": "Too many login attempts. Please try again later.",
+        "standalone_disabled": "This feature is unavailable in downloaders-only mode. Run install.sh --activate-navidrome to enable Navidrome SSO.",
+        "local_auth_invalid": "Invalid username or password.",
     },
     "ru": {
         "pf_no_lb_user": "Не задан пользователь ListenBrainz; пропуск загрузки CF",
@@ -210,6 +212,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "dl_scan_failed": "Файлы скачаны, но сканирование Nextcloud завершилось с ошибкой. Повторите скан.",
         "lang_updated": "Язык новых логов изменён на: {code}",
         "login_rate_limited": "Слишком много попыток входа. Попробуйте позже.",
+        "standalone_disabled": "Эта функция недоступна в режиме «только загрузчики». Выполните install.sh --activate-navidrome для включения Navidrome SSO.",
+        "local_auth_invalid": "Неверное имя пользователя или пароль.",
     },
 }
 

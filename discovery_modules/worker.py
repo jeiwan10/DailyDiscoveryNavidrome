@@ -25,11 +25,14 @@ from discovery_modules.db import (
     get_user_storage,
     init_db,
     mark_interrupted_jobs,
+    update_job_progress,
 )
 from discovery_modules.i18n import lang_context, tr
+from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_msg
 from discovery_modules.providers import get_provider
-from discovery_modules.storage import AUDIO_EXTS, run_nextcloud_scan_for_user
+from discovery_modules.providers.base import redact_secrets
+from discovery_modules.storage import AUDIO_EXTS, is_path_inside, run_nextcloud_scan_for_user
 
 ZIP_ROOT = Path(env_str("YADAL_TMP_DIR", str(STATE_DIR / "dailydiscoveryjobs")))
 ZIP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -38,14 +41,8 @@ _WORKER_EVENT = threading.Event()
 _WORKER_STARTED = False
 _WORKER_THREAD: threading.Thread | None = None
 _WORKER_LOCK = threading.Lock()
-_SECRET_MASK_RE = re.compile(
-    r"((?:--token|Authorization:|Token|Bearer|password|lb_token|nd_token)[\s:=]+)([^\s\"'&]+)",
-    re.IGNORECASE,
-)
-
-
 def _mask_sensitive(text: str) -> str:
-    return _SECRET_MASK_RE.sub(r"\1[REDACTED]", text)
+    return redact_secrets(text)
 
 
 def _safe_job_error(provider_name: str, detail: str) -> str:
@@ -132,19 +129,28 @@ def _cleanup_orphan_zip_dirs() -> None:
     finally:
         conn.close()
     for p in ZIP_ROOT.iterdir():
-        if p.is_dir() and p.name not in active_ids:
-            with contextlib.suppress(OSError):
-                if (time.time() - p.stat().st_mtime) > 120:
-                    shutil.rmtree(p, ignore_errors=True)
+        if p.is_symlink() or not p.is_dir() or p.name in active_ids:
+            continue
+        if not is_path_inside(p, ZIP_ROOT) or p.resolve() == ZIP_ROOT.resolve():
+            continue
+        with contextlib.suppress(OSError):
+            if (time.time() - p.stat().st_mtime) > 120:
+                shutil.rmtree(p, ignore_errors=True)
 
 
 def _exec_discovery_job(job: dict, payload: dict) -> dict:
+    if is_downloaders_only():
+        return {"status": "cancelled", "ok": False}
     username = job["username"]
     is_init = bool(payload.get("init"))
     dry_run = bool(payload.get("dry_run"))
     venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
     py_bin = str(venv_py) if venv_py.is_file() else sys.executable or "/usr/bin/python3"
+    job_id = str(job.get("job_id") or "")
     cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), "--user", username]
+    if job_id:
+        cmd.extend(["--job-id", job_id])
+    update_job_progress(job_id, 5.0, "starting", f"Starting discovery ({username})")
     if is_init:
         cmd.append("--init")
     if dry_run:
@@ -197,11 +203,17 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
     try:
         dl_dir.mkdir(parents=True, exist_ok=True)
         target_map = {
-            "music": (Path(storage.get("music_root") or ""), storage.get("nc_path_music") or ""),
-            "various": (Path(storage.get("various_dir") or ""), storage.get("nc_path_various") or ""),
-            "various_albums": (Path(storage.get("various_albums_dir") or ""), storage.get("nc_path_various_albums") or ""),
+            "music": (str(storage.get("music_root") or "").strip(), storage.get("nc_path_music") or ""),
+            "various": (str(storage.get("various_dir") or "").strip(), storage.get("nc_path_various") or ""),
+            "various_albums": (str(storage.get("various_albums_dir") or "").strip(), storage.get("nc_path_various_albums") or ""),
         }
-        outdir, nc_rel = target_map[target] if target in target_map else (dl_dir, "")
+        if target in target_map:
+            raw_outdir, nc_rel = target_map[target]
+            if not raw_outdir:
+                raise RuntimeError(f"Storage directory for target '{target}' is not configured")
+            outdir = Path(raw_outdir)
+        else:
+            outdir, nc_rel = dl_dir, ""
         outdir.mkdir(parents=True, exist_ok=True)
 
         if target == "zip":
@@ -209,13 +221,18 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             if min_free_mb > 0 and shutil.disk_usage(ZIP_ROOT).free < min_free_mb * 1024 * 1024:
                 raise RuntimeError(f"Insufficient free disk space for ZIP (need >= {min_free_mb} MB)")
 
+        update_job_progress(job_id, 20.0, "downloading", f"{provider_name} → {target}")
         log_msg(tr("web_yadal_start", job=job_id, url=url, outdir=outdir, provider=provider_name), user=username)
         ok, detail = prov.download_url(url, outdir, username, target_mode=target, folder_name=payload.get("folder_name", ""))
+        update_job_progress(job_id, 75.0, "organizing", f"Verifying downloaded files ({provider_name})")
         if not ok:
             raise RuntimeError(_safe_job_error(provider_name, detail))
 
         if target == "zip":
-            files = [p for p in dl_dir.rglob("*") if p.is_file() and p.name != "dl_logs.txt"]
+            files = [
+                p for p in dl_dir.rglob("*")
+                if not p.is_symlink() and p.is_file() and p.name != "dl_logs.txt" and is_path_inside(p, dl_dir)
+            ]
             if not files:
                 raise RuntimeError(tr("web_yadal_nofiles", job=job_id))
             max_zip_mb = max(0, env_int("ZIP_MAX_MB", 2048))
@@ -225,6 +242,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                     raise RuntimeError(f"ZIP exceeds maximum allowed size ({max_zip_mb} MB)")
             zip_filename = f"{_build_zip_basename(dl_dir, files)}.zip"
             zip_path = job_dir / zip_filename
+            update_job_progress(job_id, 85.0, "packing_zip", f"Packing {len(files)} files → {zip_filename}")
             log_msg(tr("web_zip_pack", job=job_id, count=len(files), name=zip_filename), user=username)
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
                 for f in files:
@@ -244,10 +262,11 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
 
         scan_ok = True
         if storage.get("nextcloud_enabled") and nc_rel:
+            update_job_progress(job_id, 88.0, "scanning_nc", f"Nextcloud scan: {nc_rel}")
             scan_ok = run_nextcloud_scan_for_user(storage, [nc_rel], tag=f"DL {job_id}", username=username)
 
         u = get_user(username)
-        if u and u.get("is_admin"):
+        if not is_downloaders_only() and u and u.get("is_admin"):
             _admin_start_scan()
 
         if not scan_ok:
@@ -262,7 +281,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
         log_msg(tr("web_yadal_done", job=job_id), user=username)
         return {"status": "done"}
     finally:
-        if not keep_dir and job_dir.exists():
+        if not keep_dir and job_dir.exists() and is_path_inside(job_dir, ZIP_ROOT) and job_dir.resolve() != ZIP_ROOT.resolve():
             shutil.rmtree(job_dir, ignore_errors=True)
 
 
@@ -285,8 +304,15 @@ def _exec_nextcloud_scan(job: dict, payload: dict) -> dict:
         ],
     }
     paths = [p for p in scope_map.get(scope, []) if p]
+    job_id = str(job.get("job_id") or "")
     log_msg(tr("web_scan_start", scope=scope), user=username)
-    ok = run_nextcloud_scan_for_user(storage, paths, tag="NC", username=username)
+    ok = True
+    total_p = max(1, len(paths))
+    for idx_p, rel_p in enumerate(paths):
+        pct = 10.0 + (idx_p / total_p) * 80.0
+        update_job_progress(job_id, pct, "scanning_nc", f"{idx_p + 1}/{total_p}: {rel_p}")
+        if not run_nextcloud_scan_for_user(storage, [rel_p], tag="NC", username=username):
+            ok = False
     if not ok:
         raise RuntimeError(f"Nextcloud scan finished with warnings (scope={scope})")
     log_msg(tr("web_scan_done"), user=username)

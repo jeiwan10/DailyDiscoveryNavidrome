@@ -12,6 +12,7 @@ import re
 import secrets
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -29,10 +30,12 @@ from discovery_modules.providers.base import (
     TrackQuery,
     ensure_media_permissions,
     is_valid_audio_file,
+    normalize_text as normalize,
     run_streaming_command,
     sanitize_path_component,
 )
 from discovery_modules.security import (
+    create_ephemeral_dir,
     ephemeral_decrypted_file,
     get_user_state_dir,
     read_encrypted_bytes,
@@ -82,11 +85,7 @@ def _gamdl_auth_lock(username: str) -> Iterator[None]:
 
 
 def _make_ram_tempdir(prefix: str) -> Path:
-    shm_root = Path("/dev/shm")
-    base_dir = str(shm_root) if (shm_root.is_dir() and os.access(shm_root, os.W_OK)) else None
-    tmp_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=base_dir))
-    os.chmod(tmp_dir, 0o700)
-    return tmp_dir
+    return create_ephemeral_dir(prefix)
 
 
 def _clean_part(val: str, fallback: str = "Unknown") -> str:
@@ -629,9 +628,56 @@ class GamdlProvider(BaseProvider):
             cmd.extend(["--playready-device-path", prd])
         return cmd, dest, use_flat_staging
 
-    def _itunes_fallback_url(self, artist: str, title: str) -> str | None:
-        from discovery_modules.providers.yadal import normalize
+    def search(
+        self,
+        query: str,
+        username: str,
+        *,
+        search_type: str = "track",
+        limit: int = 20,
+    ) -> list[dict]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        stype = "album" if search_type == "album" else "track"
+        lim = max(1, min(int(limit), 50))
+        country = env_str("GAMDL_STOREFRONT", env_str("TIDAL_COUNTRY", "US")).strip().lower()
+        if not re.fullmatch(r"[a-z]{2}", country):
+            country = "us"
+        params = {
+            "term": q,
+            "media": "music",
+            "entity": "album" if stype == "album" else "song",
+            "country": country,
+            "limit": lim,
+        }
+        req_url = f"https://itunes.apple.com/search?{urlencode(params)}"
+        try:
+            with urllib.request.urlopen(req_url, timeout=12) as resp:
+                items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
+        except Exception as exc:
+            raise RuntimeError(f"Apple Music (iTunes Search) request failed: {exc}")
+        results: list[dict] = []
+        for it in items[:lim]:
+            if not isinstance(it, dict):
+                continue
+            view_url = str(it.get("collectionViewUrl" if stype == "album" else "trackViewUrl") or "").strip()
+            if not view_url.startswith(("https://music.apple.com/", "https://classical.music.apple.com/")):
+                continue
+            raw_date = str(it.get("releaseDate") or "")
+            year_str = raw_date[:4] if len(raw_date) >= 4 and raw_date[:4].isdigit() else ""
+            results.append({
+                "provider": self.name,
+                "kind": stype,
+                "artist": str(it.get("artistName") or "").strip(),
+                "album": str(it.get("collectionName") or "").strip(),
+                "title": "" if stype == "album" else str(it.get("trackName") or "").strip(),
+                "year": year_str,
+                "url": view_url,
+            })
+        return results
 
+    def _itunes_fallback_url(self, artist: str, title: str) -> str | None:
         url = f"https://itunes.apple.com/search?{urlencode({'term': f'{artist} {title}', 'entity': 'song', 'limit': 5})}"
         try:
             with urllib.request.urlopen(url, timeout=10) as resp:
@@ -724,7 +770,7 @@ class GamdlProvider(BaseProvider):
             if timed_out:
                 return False, "timeout (900s)"
             if rc != 0:
-                return False, output.strip() or f"rc={rc}"
+                return False, f"rc={rc}"
 
             if stage is not None:
                 moved = _move_staged_audio_flat(stage, dest)
@@ -775,6 +821,12 @@ class GamdlProvider(BaseProvider):
 # --- Legacy PTY Auth (kept for backwards compatibility) ---
 
 def start_pty_auth(username: str) -> dict:
+    with _GAMDL_LOCK:
+        old_st = _GAMDL_PTY.pop(username, None)
+    if old_st and not old_st.get("done"):
+        with contextlib.suppress(OSError):
+            os.killpg(old_st["proc"].pid, signal.SIGKILL)
+
     tmp_dir = _make_ram_tempdir("dd_gamdl_auth_")
     ap_tmp = tmp_dir / "apple-auth.json"
     enc_p = _enc_auth_path(username)
@@ -790,20 +842,39 @@ def start_pty_auth(username: str) -> dict:
             finally:
                 os.close(fd)
 
-    master_fd, slave_fd = pty.openpty()
-    proc = subprocess.Popen(
-        [_gamdl_bin(), "auth", "--apple-auth-path", str(ap_tmp), "--sign-in-again"],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
-    )
+    master_fd = -1
+    slave_fd = -1
+    try:
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            [_gamdl_bin(), "auth", "--apple-auth-path", str(ap_tmp), "--sign-in-again"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        if master_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(master_fd)
+        if slave_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(slave_fd)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"active": False, "done": True, "ok": False, "output": f"Failed to start auth process: {exc}"}
     os.close(slave_fd)
-    state = {"proc": proc, "fd": master_fd, "output": "", "done": False, "ok": False}
+    state = {"proc": proc, "fd": master_fd, "fd_lock": threading.Lock(), "fd_closed": False, "output": "", "done": False, "ok": False}
 
     def reader() -> None:
+        deadline = time.monotonic() + 600
         try:
             while True:
+                if time.monotonic() >= deadline:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    state["output"] += "\n[AUTH TIMEOUT]\n"
+                    break
                 r, _, _ = select.select([master_fd], [], [], 0.5)
                 if r:
                     try:
@@ -816,8 +887,11 @@ def start_pty_auth(username: str) -> dict:
                 if proc.poll() is not None:
                     break
         finally:
-            with contextlib.suppress(OSError):
-                os.close(master_fd)
+            with state["fd_lock"]:
+                if not state["fd_closed"]:
+                    state["fd_closed"] = True
+                    with contextlib.suppress(OSError):
+                        os.close(master_fd)
             if proc.returncode == 0 and ap_tmp.is_file() and ap_tmp.stat().st_size > 10:
                 new_bytes = ap_tmp.read_bytes()
                 with _gamdl_auth_lock(username):
@@ -840,8 +914,11 @@ def send_pty_input(username: str, text: str) -> dict:
         st = _GAMDL_PTY.get(username)
     if not st or st["done"]:
         return get_pty_status(username)
-    with contextlib.suppress(OSError):
-        os.write(st["fd"], (text + "\n").encode("utf-8"))
+    with st["fd_lock"]:
+        if st.get("fd_closed") or st.get("done"):
+            return get_pty_status(username)
+        with contextlib.suppress(OSError):
+            os.write(st["fd"], (text + "\n").encode("utf-8"))
     time.sleep(1.0)
     return get_pty_status(username)
 

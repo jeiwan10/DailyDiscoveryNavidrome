@@ -246,9 +246,9 @@ def validate_nc_path(rel_path: str) -> tuple[bool, str]:
 
 def _is_forbidden_storage_dir(path: Path) -> bool:
     resolved = path.resolve()
-    app_real = SCRIPT_DIR.resolve()
-    if resolved == app_real or resolved.is_relative_to(app_real):
-        return True
+    for protected_root in (SCRIPT_DIR.resolve(), STATE_DIR.resolve(), LOGS_DIR.resolve()):
+        if resolved == protected_root or resolved.is_relative_to(protected_root):
+            return True
     if resolved in {p.resolve() for p in _FORBIDDEN_CHMOD_ROOTS if p.exists()}:
         return True
     for sys_dir in (Path("/etc"), Path("/usr"), Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64"), Path("/boot"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/root")):
@@ -335,18 +335,33 @@ def _is_non_public_host(host: str) -> bool:
     return not h or h in ("localhost", "127.0.0.1", "::1") or h.startswith("127.")
 
 
+def invalidate_nc_url_cache() -> None:
+    with contextlib.suppress(Exception):
+        c_tmp = get_conn()
+        try:
+            c_tmp.execute("DELETE FROM app_settings WHERE key LIKE 'nc_url_cache:%'")
+        finally:
+            c_tmp.close()
+
+
 def detect_nextcloud_public_url(storage: dict, *, force_refresh: bool = False) -> str:
-    """Resolves public Nextcloud URL via NEXTCLOUD_URL env or `occ config:system:get` (cached in SQLite)."""
-    explicit = env_str("NEXTCLOUD_URL", "") or str(storage.get("nc_url") or "").strip()
+    """Resolves public Nextcloud URL via NEXTCLOUD_PUBLIC_URL/NEXTCLOUD_URL env or `occ config:system:get` (cached in SQLite)."""
+    explicit = (
+        env_str("NEXTCLOUD_PUBLIC_URL", "")
+        or env_str("NEXTCLOUD_URL", "")
+        or str(storage.get("nc_url") or "").strip()
+    )
     if explicit:
         return explicit.rstrip("/")
     if not storage.get("nextcloud_enabled"):
         return ""
-    occ_cmd = resolve_occ_cmd(str(storage.get("nc_occ_cmd") or ""))
+    occ_cmd = resolve_occ_cmd(storage)
     if not occ_cmd:
+        log_debug("Nextcloud public URL detection skipped: no trusted OCC command resolved")
         return ""
-    ok_cmd, _ = validate_occ_command(occ_cmd)
+    ok_cmd, cmd_err = validate_occ_command(occ_cmd)
     if not ok_cmd:
+        log_debug(f"Nextcloud public URL detection skipped: invalid OCC command ({cmd_err})")
         return ""
 
     import hashlib, json
@@ -566,12 +581,7 @@ def confirm_and_setup_user_storage(
                 dirs_confirmed=1,
             )
         if nextcloud_enabled:
-            with contextlib.suppress(Exception):
-                c_tmp = get_conn()
-                try:
-                    c_tmp.execute("DELETE FROM app_settings WHERE key LIKE 'nc_url_cache:%'")
-                finally:
-                    c_tmp.close()
+            invalidate_nc_url_cache()
         ok_msg = "Storage confirmed and configured (1775)."
         _report("done", 100, ok_msg)
         return True, ok_msg

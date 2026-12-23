@@ -158,6 +158,56 @@ def init_db() -> None:
                 error TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs_queue(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS local_auth (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                must_change INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL DEFAULT 0.0,
+                updated_at REAL NOT NULL DEFAULT 0.0
+            );
+
+            CREATE TABLE IF NOT EXISTS local_sessions (
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL REFERENCES local_auth(username) ON DELETE CASCADE,
+                created_at REAL NOT NULL DEFAULT 0.0,
+                expires_at REAL NOT NULL DEFAULT 0.0,
+                last_seen_at REAL NOT NULL DEFAULT 0.0,
+                user_agent TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_local_sess_exp ON local_sessions(expires_at);
+
+            CREATE TABLE IF NOT EXISTS lb_warmup_jobs (
+                job_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'text',
+                status TEXT NOT NULL DEFAULT 'queued',
+                total_items INTEGER NOT NULL DEFAULT 0,
+                processed_items INTEGER NOT NULL DEFAULT 0,
+                submitted_items INTEGER NOT NULL DEFAULT 0,
+                skipped_items INTEGER NOT NULL DEFAULT 0,
+                failed_items INTEGER NOT NULL DEFAULT 0,
+                current_item TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL DEFAULT 0.0,
+                started_at REAL NOT NULL DEFAULT 0.0,
+                finished_at REAL NOT NULL DEFAULT 0.0
+            );
+            CREATE INDEX IF NOT EXISTS idx_lb_warmup_status ON lb_warmup_jobs(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS lb_warmup_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL REFERENCES lb_warmup_jobs(job_id) ON DELETE CASCADE,
+                artist TEXT NOT NULL,
+                title TEXT NOT NULL,
+                album TEXT NOT NULL DEFAULT '',
+                dedup_key TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at REAL NOT NULL DEFAULT 0.0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_lb_warmup_item_dedup ON lb_warmup_items(job_id, dedup_key);
+            CREATE INDEX IF NOT EXISTS idx_lb_warmup_item_status ON lb_warmup_items(job_id, status);
             """
         )
         mf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(managed_files)").fetchall()}
@@ -171,6 +221,13 @@ def init_db() -> None:
         us_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_storage)").fetchall()}
         if "nc_occ_profile" not in us_cols:
             conn.execute("ALTER TABLE user_storage ADD COLUMN nc_occ_profile TEXT NOT NULL DEFAULT '';")
+        jq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs_queue)").fetchall()}
+        if "progress_pct" not in jq_cols:
+            conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_pct REAL NOT NULL DEFAULT 0.0;")
+        if "progress_stage" not in jq_cols:
+            conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_stage TEXT NOT NULL DEFAULT '';")
+        if "progress_detail" not in jq_cols:
+            conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_detail TEXT NOT NULL DEFAULT '';")
     finally:
         conn.close()
 
@@ -650,11 +707,18 @@ def claim_next_job() -> dict | None:
 
 
 def finish_job(job_id: str, status: str, result: dict | None = None, error: str = "") -> None:
+    pct = 100.0 if status in ("done", "ready", "downloaded", "done_scan_failed") else None
     with db_tx() as conn:
-        conn.execute(
-            "UPDATE jobs_queue SET status=?, finished_at=?, result_json=?, error=? WHERE job_id=?",
-            (status, time.time(), json.dumps(result or {}, ensure_ascii=False), error, job_id),
-        )
+        if pct is not None:
+            conn.execute(
+                "UPDATE jobs_queue SET status=?, finished_at=?, result_json=?, error=?, progress_pct=?, progress_stage=? WHERE job_id=?",
+                (status, time.time(), json.dumps(result or {}, ensure_ascii=False), error, pct, status, job_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE jobs_queue SET status=?, finished_at=?, result_json=?, error=?, progress_stage=? WHERE job_id=?",
+                (status, time.time(), json.dumps(result or {}, ensure_ascii=False), error, status, job_id),
+            )
 
 
 def mark_interrupted_jobs() -> None:
@@ -672,7 +736,7 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
     try:
         rows = conn.execute(
             "SELECT job_id, status, result_json FROM jobs_queue "
-            "WHERE status IN ('ready', 'interrupted', 'error', 'cancelled', 'expired', 'downloaded')"
+            "WHERE status IN ('ready', 'downloading', 'interrupted', 'error', 'cancelled', 'expired', 'downloaded')"
         ).fetchall()
     finally:
         conn.close()
@@ -1064,3 +1128,39 @@ def migrate_legacy_json_if_needed(
 
     _migrate_plaintext_sessions(admin_user, force_overwrite=force_session_overwrite)
     return report
+
+
+def update_job_progress(
+    job_id: str,
+    pct: float,
+    stage: str = "",
+    detail: str = "",
+) -> None:
+    if not job_id:
+        return
+    clamped = max(0.0, min(100.0, float(pct)))
+    with contextlib.suppress(Exception):
+        with db_tx() as conn:
+            conn.execute(
+                "UPDATE jobs_queue SET progress_pct=?, progress_stage=?, progress_detail=? WHERE job_id=?",
+                (clamped, str(stage or "")[:64], str(detail or "")[:240], job_id),
+            )
+
+
+def set_storage_progress(username: str, payload: dict) -> None:
+    if not username:
+        return
+    with contextlib.suppress(Exception):
+        set_setting(f"storage_progress:{username}", json.dumps(payload, ensure_ascii=False))
+
+
+def get_storage_progress(username: str) -> dict:
+    if not username:
+        return {"status": "idle", "step": "", "percent": 0, "detail": "", "completed": []}
+    raw = get_setting(f"storage_progress:{username}", "")
+    if raw:
+        with contextlib.suppress(Exception):
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+    return {"status": "idle", "step": "", "percent": 0, "detail": "", "completed": []}

@@ -1,27 +1,33 @@
 const SUPPORTED_LANGS = ["en", "ru"];
 const SUPPORTED_THEMES = ["retro", "light", "dark", "metro", "y2k"];
+const WINDOW_IDS = ["main-window", "downloader-window", "logs-window"];
 
 const I18N = {
   en: {
     title: "Daily Discovery – Web Portal",
     win_main: "📁 Daily Discovery – Control Portal",
+    win_downloader: "⬇ Media Downloader & Search",
     win_logs: "📄 Execution Log (daily_discovery.log)",
     minimize: "Minimize",
     banner_title: "Daily Discovery & Lossless Manager",
     banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl",
-    lang_label: "Page language:",
+    banner_sub_standalone: "Downloaders-Only Mode • yadal / yamdl / gamdl",
+    mode_standalone: "Downloaders Only",
+    lang_label: "Lang:",
     theme_label: "Theme:",
     theme_retro: "Retro XP",
-    theme_light: "Google Light",
-    theme_dark: "Google Dark",
+    theme_light: "Material Light",
+    theme_dark: "Material Dark",
     theme_metro: "Metro Light",
     theme_y2k: "Y2K / Aero",
     tab_control: "Control",
-    tab_profile: "Profile & Activation",
+    tab_profile: "Profile & Storage",
+    tab_warmup: "LB Warm-Up",
     tab_providers: "Downloaders Auth",
     tab_admin: "Admin",
     sec_status: "Discovery Status & Quota",
     sec_playlists: "Playlists",
+    sec_active_jobs: "Active Tasks & Queues",
     btn_rebuild: "Rebuild playlist",
     btn_init: "Initialize all 3 (--init)",
     btn_dryrun: "Preview (--dry-run)",
@@ -29,6 +35,22 @@ const I18N = {
     sec_nc: "Nextcloud Scan (occ files:scan)",
     btn_scan_all: "Scan Nextcloud (all)",
     sec_dl: "Media Download (TIDAL / Yandex / Apple Music)",
+    dl_advanced_title: "Advanced: Search in service",
+    lbl_search_provider: "Search service:",
+    lbl_search_type: "Type:",
+    opt_search_track: "Track",
+    opt_search_album: "Album",
+    lbl_search_query: "Query:",
+    ph_search_query: "Artist, album or track title",
+    btn_search: "Search",
+    col_item: "Artist - Album - Track",
+    col_year: "Year",
+    col_link: "Link",
+    col_dl: "Download",
+    search_empty: "No results found.",
+    search_loading: "Searching...",
+    search_short: "Enter at least 2 characters.",
+    dl_hint: "Search one service at a time or paste any supported URL.",
     lbl_provider: "Provider:",
     opt_auto: "Auto (by URL)",
     lbl_url: "URL or ID:",
@@ -52,6 +74,27 @@ const I18N = {
     activate_explain: "Activation prepares DailyDiscovery, Various, and Various Albums inside your music library (1775) with two-level protection: existing folders and files are NEVER deleted. Until activated, playlist rotation stays paused.",
     btn_activate_svc: "Activate Recommendation Service",
     btn_deactivate_svc: "Stop Recommendations",
+    sec_local_pwd: "Change Local Password",
+    lbl_old_pass: "Current password:",
+    lbl_new_pass: "New password (min 8):",
+    lbl_conf_pass: "Confirm password:",
+    btn_change_pwd: "Change password",
+    pwd_mismatch: "New passwords do not match.",
+    pwd_changed: "Password changed.",
+    sec_warmup_text: "Import Track List",
+    sec_warmup_file: "Upload Playlist File (.m3u, .m3u8, .txt, .csv, .json)",
+    sec_warmup_fav: "Import Favorites (Liked Tracks)",
+    sec_warmup_jobs: "Warm-Up History & Progress",
+    warmup_notice: "Runs in its own isolated background thread and never blocks downloads, Nextcloud scans, or playlist rotation. Requires your ListenBrainz token saved in Profile.",
+    ph_warmup_text: "Artist - Title\nArtist - Album - Title",
+    btn_warmup_start: "Start Warm-Up »",
+    btn_warmup_upload: "Upload & Warm Up",
+    btn_fav_nd: "From Navidrome",
+    btn_fav_tidal: "From TIDAL",
+    btn_fav_yandex: "From Yandex Music",
+    btn_fav_apple: "From Apple Music",
+    warmup_pick_file: "Select a playlist file first.",
+    warmup_started: "Warm-up started in background:",
     sec_storage: "Storage Folders & Confirmation (Admin)",
     storage_notice: "Folders DailyDiscovery, Various, and Various Albums are created ONLY after confirmation (1775). On error, permissions roll back; pre-existing folders are NEVER deleted.",
     btn_confirm_storage: "Confirm & Setup Folders (1775)",
@@ -64,14 +107,17 @@ const I18N = {
     st_status_done: "Storage configured & verified!",
     st_status_err: "Setup failed: ",
     privacy_notice: "Security & Privacy: All tokens/sessions are encrypted per user in state/users/<user>/ and decrypted only in RAM (/dev/shm). Passwords are NEVER saved. See SECURITY.md.",
+    tos_disclaimer_ui: "Notice: This software is NOT a DRM circumvention tool, protection bypass utility, or ToS violator. Using optional third-party provider adapters may violate those services' Terms of Service and may lead to token revocation or account restrictions. Where possible, consider using separate accounts.",
     yadal_auth_desc: "Processed locally by yadal via official TIDAL PKCE OAuth.",
     btn_start_yadal: "Start TIDAL PKCE Auth",
-    yamdl_auth_desc: "Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api.",
+    yamdl_auth_desc: "Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api. Note: yamdl passes --token via CLI argv (/proc). Using unofficial clients may violate service terms and potentially affect the linked Yandex ID.",
     btn_start_yamdl: "Start Yandex Device Auth",
-    gamdl_auth_desc: "Processed directly by gamdl CLI (Kotone/Widevine DRM). Apple password is never stored.",
-    btn_start_gamdl: "Start Apple Music Auth",
+    gamdl_auth_desc: "Processed via gamdl Python API. Apple password and 2FA code are NEVER stored or logged.",
+    btn_start_gamdl: "Sign in to Apple Music",
     sec_debug: "Diagnostics & Debug Mode",
     btn_diag: "Run System Diagnostics",
+    sec_admin_local_users: "Local Accounts (Downloaders-Only Mode)",
+    btn_save_local_user: "Save Local User",
     sec_admin_nc_global: "Global Server Nextcloud OCC",
     lbl_global_nc_en: "Server Nextcloud OCC enabled:",
     lbl_global_nc_cmd: "Default occ command:",
@@ -85,6 +131,8 @@ const I18N = {
     btn_copy: "Copy log",
     btn_dl_log: "Download .txt",
     btn_refresh: "Refresh",
+    btn_logout: "Logout",
+    btn_cancel: "Cancel",
     lbl_mine_only: "My logs",
     lbl_autorefresh: "Auto",
     log_select_hint: "Selection and copying enabled",
@@ -94,6 +142,7 @@ const I18N = {
     log_interval: "Refresh: 2 sec",
     log_empty: "(log is empty)",
     tb_main: "📁 Daily Discovery",
+    tb_downloader: "⬇ Downloader",
     tb_logs: "📄 Log Viewer",
     zip_download: "Download ",
     zip_error: "Download/packaging failed",
@@ -104,10 +153,13 @@ const I18N = {
     dl_done: "Download finished.",
     dl_scan_failed: "Files downloaded, but Nextcloud scan failed.",
     btn_retry_scan: "Retry Nextcloud Scan",
-    job_started: "Queued job ",
+    jobs_empty: "No active or recent tasks.",
+    job_queue_pos: "In queue: #",
     err_start: "Failed to start",
-    login_title: "🔐 Navidrome SSO Login",
-    login_hint: "Sign in with your Navidrome account.",
+    login_title: "🔐 Sign In",
+    login_hint: "Sign in with your account.",
+    login_hint_sso: "Sign in with your Navidrome account.",
+    login_hint_local: "Sign in with your local account (Downloaders-Only mode).",
     login_user: "Username:",
     login_pass: "Password:",
     login_btn: "Sign in »",
@@ -122,7 +174,7 @@ const I18N = {
     act_stopped: "⏸ Recommendations stopped (files kept)",
     act_ready: "Ready! Click below to activate Daily Discovery.",
     act_need_setup: "To activate: 1) Save ListenBrainz user & token above, 2) Log in to at least one downloader.",
-    gamdl_security_warn: "Transparency warning: Apple does not offer OAuth/PKCE for lossless Apple Music (ALAC/FairPlay). In Direct Sign-In, your Apple Account password/2FA pass through this server's RAM once to obtain apple-auth.json, which is then encrypted per user (HKDF-SHA256). Use the alternative local import below if you do not want credentials sent to this server.",
+    gamdl_security_warn: "Transparency warning: Using third-party Apple Music clients may violate Apple Terms and carry higher risks for your Apple Account (device limits up to 90 days). Where possible, use a separate account and prefer local apple-auth.json import below.",
     gamdl_lbl_email: "Apple Account email:",
     gamdl_lbl_pass: "Password:",
     gamdl_lbl_reset_dev: "Reset device identity:",
@@ -144,23 +196,28 @@ const I18N = {
   ru: {
     title: "Daily Discovery – Веб-портал",
     win_main: "📁 Daily Discovery – Панель управления",
+    win_downloader: "⬇ Загрузчик и поиск",
     win_logs: "📄 Журнал выполнения (daily_discovery.log)",
     minimize: "Свернуть",
     banner_title: "Daily Discovery & Lossless Manager",
     banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl",
-    lang_label: "Язык страницы:",
+    banner_sub_standalone: "Режим «только загрузчики» • yadal / yamdl / gamdl",
+    mode_standalone: "Только загрузчики",
+    lang_label: "Язык:",
     theme_label: "Тема:",
     theme_retro: "Retro XP",
-    theme_light: "Google Light",
-    theme_dark: "Google Dark",
+    theme_light: "Material Light",
+    theme_dark: "Material Dark",
     theme_metro: "Metro Light",
     theme_y2k: "Y2K / Aero",
     tab_control: "Управление",
-    tab_profile: "Профиль и активация",
+    tab_profile: "Профиль и папки",
+    tab_warmup: "Прогрев LB",
     tab_providers: "Загрузчики",
     tab_admin: "Админ",
     sec_status: "Статус и квота",
     sec_playlists: "Плейлисты",
+    sec_active_jobs: "Активные задачи и очереди",
     btn_rebuild: "Пересобрать плейлист",
     btn_init: "Инициализировать все 3 (--init)",
     btn_dryrun: "Предпросмотр (--dry-run)",
@@ -168,11 +225,27 @@ const I18N = {
     sec_nc: "Сканирование Nextcloud (occ files:scan)",
     btn_scan_all: "Сканировать Nextcloud (всё)",
     sec_dl: "Загрузка (TIDAL / Яндекс.Музыка / Apple Music)",
+    dl_advanced_title: "Дополнительно: поиск по сервису",
+    lbl_search_provider: "Сервис поиска:",
+    lbl_search_type: "Тип:",
+    opt_search_track: "Трек",
+    opt_search_album: "Альбом",
+    lbl_search_query: "Запрос:",
+    ph_search_query: "Исполнитель, альбом или название трека",
+    btn_search: "Найти",
+    col_item: "Исполнитель - Альбом - Трек",
+    col_year: "Год",
+    col_link: "Ссылка",
+    col_dl: "Скачать",
+    search_empty: "Ничего не найдено.",
+    search_loading: "Поиск...",
+    search_short: "Введите минимум 2 символа.",
+    dl_hint: "Ищите по одному сервису или вставьте любую поддерживаемую ссылку.",
     lbl_provider: "Провайдер:",
     opt_auto: "Авто (по ссылке)",
     lbl_url: "Ссылка или ID:",
     lbl_folder: "Папка (опционально):",
-    ph_folder: "В какую папку добавить песни, если вы качаете их из плейлиста или сборника",
+    ph_folder: "В какую папку добавить песни из плейлиста или сборника",
     ph_url: "https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | isrc:...",
     lbl_target: "Назначение:",
     opt_various: "Various",
@@ -191,6 +264,27 @@ const I18N = {
     activate_explain: "Активация подготовит папки DailyDiscovery, Various и Various Albums внутри вашей библиотеки (права 1775) с двухступенчатой защитой: существующие папки и файлы НИКОГДА не удаляются. Пока вы не нажмёте кнопку, задачи для вашего аккаунта не запускаются.",
     btn_activate_svc: "Активировать рекомендательный сервис",
     btn_deactivate_svc: "Остановить рекомендации",
+    sec_local_pwd: "Смена локального пароля",
+    lbl_old_pass: "Текущий пароль:",
+    lbl_new_pass: "Новый пароль (мин. 8):",
+    lbl_conf_pass: "Подтвердите пароль:",
+    btn_change_pwd: "Сменить пароль",
+    pwd_mismatch: "Новые пароли не совпадают.",
+    pwd_changed: "Пароль изменён.",
+    sec_warmup_text: "Импорт списка треков",
+    sec_warmup_file: "Загрузить файл плейлиста (.m3u, .m3u8, .txt, .csv, .json)",
+    sec_warmup_fav: "Выгрузить любимое (лайки)",
+    sec_warmup_jobs: "История и прогресс прогрева",
+    warmup_notice: "Работает в отдельном фоновом потоке и НЕ влияет на очереди скачиваний, сканы Nextcloud и ротации плейлистов. Требуется сохранённый токен ListenBrainz в профиле.",
+    ph_warmup_text: "Исполнитель - Трек\nИсполнитель - Альбом - Трек",
+    btn_warmup_start: "Запустить прогрев »",
+    btn_warmup_upload: "Загрузить и прогреть",
+    btn_fav_nd: "Из Navidrome",
+    btn_fav_tidal: "Из TIDAL",
+    btn_fav_yandex: "Из Яндекс.Музыки",
+    btn_fav_apple: "Из Apple Music",
+    warmup_pick_file: "Сначала выберите файл плейлиста.",
+    warmup_started: "Прогрев запущен в фоне:",
     sec_storage: "Папки хранения и подтверждение (Админ)",
     storage_notice: "Папки DailyDiscovery, Various и Various Albums создаются ТОЛЬКО после подтверждения (1775). При ошибке права откатываются, ранее существовавшие папки НЕ удаляются.",
     btn_confirm_storage: "Подтвердить и настроить папки (1775)",
@@ -203,14 +297,17 @@ const I18N = {
     st_status_done: "Папки, права и сканирование успешно выполнены!",
     st_status_err: "Ошибка настройки: ",
     privacy_notice: "Безопасность: все токены и сессии зашифрованы в state/users/<user>/ и расшифровываются только в RAM (/dev/shm). Пароли НИКОГДА не сохраняются. Подробнее — в SECURITY.md.",
+    tos_disclaimer_ui: "Примечание: наше ПО НЕ является средством обхода DRM, систем защиты или нарушителем ToS. Использование опциональных сторонних адаптеров может нарушать правила сервисов и потенциально привести к отзыву токенов или ограничениям аккаунта. По возможности используйте отдельные аккаунты.",
     yadal_auth_desc: "Обрабатывается локально бинарником yadal через официальный PKCE OAuth TIDAL.",
     btn_start_yadal: "Авторизация TIDAL (PKCE)",
-    yamdl_auth_desc: "Использует официальный Yandex OAuth Device Flow через MarshalX/yandex-music-api.",
+    yamdl_auth_desc: "Использует официальный Yandex OAuth Device Flow через MarshalX/yandex-music-api. Примечание: yamdl передаёт --token через CLI (/proc). Неофициальные клиенты могут нарушать правила сервиса и потенциально затронуть связанный Яндекс ID.",
     btn_start_yamdl: "Авторизация Яндекс.Музыки",
-    gamdl_auth_desc: "Обрабатывается напрямую через gamdl (Kotone/Widevine DRM). Пароль Apple не сохраняется.",
-    btn_start_gamdl: "Авторизация Apple Music",
+    gamdl_auth_desc: "Обрабатывается через gamdl Python API. Пароль Apple и код 2FA никогда не сохраняются и не логируются.",
+    btn_start_gamdl: "Войти в Apple Music",
     sec_debug: "Диагностика и режим отладки",
     btn_diag: "Запустить диагностику",
+    sec_admin_local_users: "Локальные учётные записи (только загрузчики)",
+    btn_save_local_user: "Сохранить пользователя",
     sec_admin_nc_global: "Глобальный Nextcloud OCC сервера",
     lbl_global_nc_en: "Включить Nextcloud OCC на сервере:",
     lbl_global_nc_cmd: "Команда occ по умолчанию:",
@@ -224,6 +321,8 @@ const I18N = {
     btn_copy: "Копировать лог",
     btn_dl_log: "Скачать .txt",
     btn_refresh: "Обновить",
+    btn_logout: "Выход",
+    btn_cancel: "Отмена",
     lbl_mine_only: "Мои логи",
     lbl_autorefresh: "Авто",
     log_select_hint: "Выделение и копирование включены",
@@ -233,6 +332,7 @@ const I18N = {
     log_interval: "Обновление: 2 сек",
     log_empty: "(лог пуст)",
     tb_main: "📁 Daily Discovery",
+    tb_downloader: "⬇ Загрузчик",
     tb_logs: "📄 Журнал логов",
     zip_download: "Скачать ",
     zip_error: "Ошибка загрузки/упаковки",
@@ -243,10 +343,13 @@ const I18N = {
     dl_done: "Загрузка завершена.",
     dl_scan_failed: "Файлы скачаны, но сканирование Nextcloud завершилось с ошибкой.",
     btn_retry_scan: "Повторить скан Nextcloud",
-    job_started: "Задача в очереди (job ",
+    jobs_empty: "Нет активных или недавних задач.",
+    job_queue_pos: "В очереди: #",
     err_start: "Ошибка запуска",
-    login_title: "🔐 Вход через Navidrome SSO",
-    login_hint: "Войдите под вашей учётной записью Navidrome.",
+    login_title: "🔐 Вход в систему",
+    login_hint: "Войдите под вашей учётной записью.",
+    login_hint_sso: "Войдите под вашей учётной записью Navidrome.",
+    login_hint_local: "Войдите под локальной учётной записью (режим «только загрузчики»).",
     login_user: "Логин:",
     login_pass: "Пароль:",
     login_btn: "Войти »",
@@ -261,7 +364,7 @@ const I18N = {
     act_stopped: "⏸ Рекомендации остановлены (файлы сохранены)",
     act_ready: "Готово! Нажмите кнопку ниже для активации сервиса.",
     act_need_setup: "Для активации: 1) Сохраните логин и токен ListenBrainz выше, 2) Авторизуйтесь хотя бы в одном загрузчике.",
-    gamdl_security_warn: "Предупреждение: у Apple нет OAuth/PKCE для lossless Apple Music (ALAC/FairPlay). При прямом входе пароль Apple ID и код 2FA однократно проходят через RAM этого сервера для получения apple-auth.json (затем файл шифруется ключом HKDF-SHA256). Если не хотите вводить пароль здесь, используйте альтернативный локальный импорт ниже.",
+    gamdl_security_warn: "Предупреждение: сторонние клиенты Apple Music могут нарушать правила Apple и нести повышенные риски для Apple Account (лимиты устройств до 90 дней). По возможности используйте отдельный аккаунт и предпочитайте локальный импорт apple-auth.json ниже.",
     gamdl_lbl_email: "Email Apple Account:",
     gamdl_lbl_pass: "Пароль:",
     gamdl_lbl_reset_dev: "Сбросить ID устройства:",
@@ -284,6 +387,8 @@ const I18N = {
 
 let currentLang = "en";
 let currentTheme = "retro";
+let appMode = "full";
+let appVersion = "";
 let hasExplicitLang = false;
 let hasExplicitThemeInSession = false;
 let nextcloudEnabled = false;
@@ -292,7 +397,8 @@ let lastTask = "idle";
 let lastStartedAt = null;
 let lastQueueLen = 0;
 let lastTruncatedScan = false;
-const activeDownloadJobs = new Map();
+const dismissedJobIds = new Set();
+let cachedAllJobs = [];
 let zTop = 105;
 let lastLogText = null;
 let isAuthed = false;
@@ -301,6 +407,7 @@ let debugMode = false;
 let yadalPoll = null;
 let yamdlPoll = null;
 let gamdlPoll = null;
+let gamdlApiPoll = null;
 let savedStorageState = {};
 const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
 
@@ -327,6 +434,15 @@ function apiFetch(url, opts = {}) {
     headers["X-ND-Token"] = tok;
   }
   return fetch(url, Object.assign({}, opts, { headers }));
+}
+
+function handleUnauthorized(res) {
+  if (res && res.status === 401) {
+    isAuthed = false;
+    showLogin(true);
+    return true;
+  }
+  return false;
 }
 
 function isSafeHttpUrl(rawUrl) {
@@ -363,6 +479,69 @@ function detectLanguage() {
   return SUPPORTED_LANGS.includes(nav) ? nav : "en";
 }
 
+function applyAppModeVisibility() {
+  const standalone = appMode === "downloaders_only";
+  document.body.classList.toggle("mode-standalone", standalone);
+  document.body.classList.toggle("mode-full", !standalone);
+  const modeBadge = document.getElementById("app-mode-badge");
+  if (modeBadge) {
+    modeBadge.style.display = standalone ? "" : "none";
+    modeBadge.textContent = standalone ? t("mode_standalone") : "";
+  }
+  const sub = document.getElementById("banner-subtitle");
+  if (sub) {
+    sub.textContent = standalone ? t("banner_sub_standalone") : t("banner_sub_full");
+  }
+  const loginHint = document.getElementById("login-hint-text");
+  if (loginHint) {
+    loginHint.textContent = standalone ? t("login_hint_local") : t("login_hint_sso");
+  }
+  const verEl = document.getElementById("app-version-label");
+  if (verEl) verEl.textContent = appVersion || "";
+  const mVerEl = document.getElementById("m-app-version");
+  if (mVerEl) mVerEl.textContent = appVersion || "";
+  syncMobileDrawerLinks();
+}
+
+function toggleMobileDrawer(open) {
+  const drawer = document.getElementById("mobile-drawer");
+  const backdrop = document.getElementById("mobile-drawer-backdrop");
+  if (!drawer || !backdrop) return;
+  const shouldOpen = Boolean(open);
+  if (shouldOpen) syncMobileDrawerLinks();
+  drawer.classList.toggle("open", shouldOpen);
+  backdrop.classList.toggle("open", shouldOpen);
+  drawer.setAttribute("aria-hidden", shouldOpen ? "false" : "true");
+  document.body.classList.toggle("drawer-open", shouldOpen);
+}
+
+function syncMobileDrawerLinks() {
+  const nav = document.getElementById("mobile-drawer-links");
+  if (!nav) return;
+  nav.replaceChildren();
+  document.querySelectorAll(".desktop-icons a.desktop-icon").forEach((srcA) => {
+    if (window.getComputedStyle(srcA).display === "none") return;
+    const href = srcA.getAttribute("href") || "";
+    if (!href || href === "#" || !isSafeHttpUrl(href)) return;
+    const a = document.createElement("a");
+    a.className = "mobile-drawer-link";
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    const svg = srcA.querySelector("svg");
+    if (svg) a.appendChild(svg.cloneNode(true));
+    const sp = document.createElement("span");
+    sp.textContent = srcA.querySelector("span")?.textContent || href;
+    a.appendChild(sp);
+    a.addEventListener("click", () => toggleMobileDrawer(false));
+    nav.appendChild(a);
+  });
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") toggleMobileDrawer(false);
+});
+
 async function setTheme(theme, persist = true) {
   const th = SUPPORTED_THEMES.includes(theme) ? theme : "retro";
   if (persist) {
@@ -371,11 +550,11 @@ async function setTheme(theme, persist = true) {
   currentTheme = th;
   SUPPORTED_THEMES.forEach((name) => document.body.classList.remove("theme-" + name));
   document.body.classList.add("theme-" + th);
+  if (typeof toggleMobileDrawer === "function") toggleMobileDrawer(false);
 
-  const mainWin = document.getElementById("main-window");
-  const logsWin = document.getElementById("logs-window");
   if (th !== "retro") {
-    [mainWin, logsWin].forEach((el) => {
+    WINDOW_IDS.forEach((id) => {
+      const el = document.getElementById(id);
       if (!el) return;
       el.style.left = "";
       el.style.top = "";
@@ -387,6 +566,7 @@ async function setTheme(theme, persist = true) {
   }
 
   document.getElementById("theme-select").value = th;
+  const mTh = document.getElementById("m-theme-select"); if (mTh) mTh.value = th;
   if (persist) {
     try {
       localStorage.setItem("dd_theme", th);
@@ -461,9 +641,10 @@ function applyTranslations() {
   document.querySelectorAll("[data-i18n-title]").forEach((el) => {
     el.title = t(el.getAttribute("data-i18n-title"));
   });
+  applyAppModeVisibility();
   updateLiveStatus();
   updateLogStatusBar();
-  renderDownloadJobsBox();
+  renderAllJobsViews();
 }
 
 async function setLanguage(lang, persist = true) {
@@ -474,7 +655,7 @@ async function setLanguage(lang, persist = true) {
       localStorage.setItem("dd_lang", currentLang);
     } catch (e) {}
   }
-  document.getElementById("lang-select").value = currentLang;
+  document.getElementById("lang-select").value = currentLang; { const _ml = document.getElementById("m-lang-select"); if (_ml) _ml.value = currentLang; }
   applyTranslations();
   if (persist && isAuthed) {
     try {
@@ -484,7 +665,7 @@ async function setLanguage(lang, persist = true) {
     } catch (e) {}
   }
   if (isAuthed) {
-    loadConfig();
+    loadConfig({ preserveForms: true });
     refreshLogs(true);
   }
 }
@@ -499,14 +680,17 @@ function focusWindow(id) {
 
 function minimizeWindow(id) {
   if (currentTheme !== "retro") return;
-  document.getElementById(id).style.display = "none";
-  document.getElementById("tb-" + id).classList.remove("active");
+  const el = document.getElementById(id);
+  const tb = document.getElementById("tb-" + id);
+  if (el) el.style.display = "none";
+  if (tb) tb.classList.remove("active");
 }
 
 function toggleWindow(id) {
   if (currentTheme !== "retro") return;
   const el = document.getElementById(id);
   const tb = document.getElementById("tb-" + id);
+  if (!el || !tb) return;
   if (el.style.display === "none") {
     el.style.display = "block";
     tb.classList.add("active");
@@ -516,18 +700,26 @@ function toggleWindow(id) {
   }
 }
 
-async function restoreActiveDownloadJobs() {
+async function logoutUser() {
   try {
-    const res = await apiFetch("./api/tidal/jobs");
-    if (!res.ok) return;
-    const data = await res.json();
-    (data.jobs || []).forEach((j) => {
-      const prev = activeDownloadJobs.get(j.job_id);
-      if (prev && prev.dismissed) return;
-      activeDownloadJobs.set(j.job_id, Object.assign({}, j, { dismissed: false }));
-    });
-    renderDownloadJobsBox();
+    await apiFetch("./api/auth/logout", { method: "POST" });
   } catch (e) {}
+  try {
+    localStorage.removeItem("token");
+  } catch (e) {}
+  clearInterval(yadalPoll);
+  clearInterval(yamdlPoll);
+  clearInterval(gamdlPoll);
+  clearInterval(gamdlApiPoll);
+  isAuthed = false;
+  isAdmin = false;
+  cachedAllJobs = [];
+  dismissedJobIds.clear();
+  lastLogText = null;
+  document.getElementById("logs").textContent = "";
+  renderAllJobsViews();
+  toggleMobileDrawer(false);
+  showLogin(true);
 }
 
 async function checkAuthAndBoot() {
@@ -542,11 +734,16 @@ async function checkAuthAndBoot() {
     const me = await res.json();
     isAuthed = true;
     isAdmin = Boolean(me.is_admin);
+    appMode = me.app_mode || "full";
+    appVersion = me.app_version || appVersion;
     showLogin(false);
-    document.getElementById("user-badge").textContent = me.username + (isAdmin ? " (Admin)" : "") + " • SQLite";
+    const uLabel = me.username + (isAdmin ? " (Admin)" : "");
+    document.getElementById("user-badge").textContent = uLabel;
+    const mUb = document.getElementById("m-user-badge"); if (mUb) mUb.textContent = uLabel;
     document.getElementById("btn-tab-admin").style.display = isAdmin ? "" : "none";
-    await loadConfig();
-    await restoreActiveDownloadJobs();
+    applyAppModeVisibility();
+    await loadConfig({ preserveForms: false });
+    await pollUnifiedJobs();
     await refreshLogs(true);
   } catch (e) {}
 }
@@ -656,20 +853,27 @@ function renderStorageProgress(state, ncEnabled) {
   });
 }
 
-async function loadConfig() {
+async function loadConfig(opts = {}) {
+  const preserveForms = Boolean(opts.preserveForms);
   try {
     const res = await apiFetch("./api/config");
+    if (handleUnauthorized(res)) return;
     if (!res.ok) {
       document.getElementById("status-summary").textContent = "API /api/config error: HTTP " + res.status;
       return;
     }
     const cfg = await res.json();
+    appMode = cfg.app_mode || "full";
+    appVersion = cfg.app_version || appVersion;
+    const standalone = appMode === "downloaders_only";
     nextcloudEnabled = Boolean(cfg.nextcloud_enabled);
+    applyAppModeVisibility();
+
     document.querySelectorAll(".nc-only").forEach((el) => {
       el.style.display = nextcloudEnabled ? "" : "none";
     });
     const ndLink = document.getElementById("nd-desktop-link");
-    if (ndLink) {
+    if (ndLink && !standalone) {
       let ndHref = "/";
       const p = window.location.pathname || "";
       if (p.includes("/run/updatedailydiscovery")) {
@@ -690,7 +894,11 @@ async function loadConfig() {
       }
     }
 
-    document.getElementById("reauth-banner").style.display = cfg.subsonic_ok === false ? "block" : "none";
+    const reauthBanner = document.getElementById("reauth-banner");
+    if (reauthBanner) {
+      reauthBanner.style.display = (!standalone && cfg.subsonic_ok === false) ? "block" : "none";
+    }
+    syncMobileDrawerLinks();
     if (cfg.nd_user) {
       document.getElementById("reauth-user").value = cfg.nd_user;
     }
@@ -718,29 +926,35 @@ async function loadConfig() {
       document.getElementById("quota-label").textContent = `Quota: ${usedMb} MB / ${quotaMb} MB (${pct}%)${diskInfo}`;
     }
     const lastTs = prof.last_run_at ? new Date(prof.last_run_at * 1000).toLocaleString() : "never";
-    document.getElementById("status-summary").textContent = `Last run: ${lastTs} (${prof.last_run_status || "n/a"})`;
+    document.getElementById("status-summary").textContent = standalone
+      ? `Mode: Downloaders Only${diskInfo}`
+      : `Last run: ${lastTs} (${prof.last_run_status || "n/a"})`;
 
-    document.getElementById("prof-active").checked = Boolean(prof.service_active);
-    document.getElementById("prof-lb-user").value = prof.lb_user || "";
-    document.getElementById("prof-prio").value = (prof.provider_priority || ["yadal", "yamdl", "gamdl"]).join(",");
-    document.getElementById("prof-weekly").checked = Boolean(prof.weekly_playlists_enabled);
+    if (!preserveForms) {
+      document.getElementById("prof-active").checked = Boolean(prof.service_active);
+      document.getElementById("prof-lb-user").value = prof.lb_user || "";
+      document.getElementById("prof-prio").value = (prof.provider_priority || ["yadal", "yamdl", "gamdl"]).join(",");
+      document.getElementById("prof-weekly").checked = Boolean(prof.weekly_playlists_enabled);
+    }
 
     document.getElementById("admin-storage-fieldset").style.display = isAdmin ? "" : "none";
     const st = prof.storage || {};
     savedStorageState = st;
     if (isAdmin) {
-      document.getElementById("st-music").value = st.music_root || "";
-      document.getElementById("st-disc").value = st.discovery_dir || "";
-      document.getElementById("st-var").value = st.various_dir || "";
-      document.getElementById("st-varalb").value = st.various_albums_dir || "";
-      document.getElementById("st-nc").checked = Boolean(st.nextcloud_enabled);
-      populateOccProfileSelect("st-nc-profile", cfg.occ_profile_names || [], st.nc_occ_profile || "");
-      document.getElementById("st-nc-m").value = st.nc_path_music || "";
-      document.getElementById("st-nc-d").value = st.nc_path_discovery || "";
-      document.getElementById("st-nc-v").value = st.nc_path_various || "";
-      document.getElementById("st-nc-va").value = st.nc_path_various_albums || "";
-      if (st.nextcloud_enabled) {
-        prefillNextcloudFieldsIfChecked();
+      if (!preserveForms) {
+        document.getElementById("st-music").value = st.music_root || "";
+        document.getElementById("st-disc").value = st.discovery_dir || "";
+        document.getElementById("st-var").value = st.various_dir || "";
+        document.getElementById("st-varalb").value = st.various_albums_dir || "";
+        document.getElementById("st-nc").checked = Boolean(st.nextcloud_enabled);
+        populateOccProfileSelect("st-nc-profile", cfg.occ_profile_names || [], st.nc_occ_profile || "");
+        document.getElementById("st-nc-m").value = st.nc_path_music || "";
+        document.getElementById("st-nc-d").value = st.nc_path_discovery || "";
+        document.getElementById("st-nc-v").value = st.nc_path_various || "";
+        document.getElementById("st-nc-va").value = st.nc_path_various_albums || "";
+        if (st.nextcloud_enabled) {
+          prefillNextcloudFieldsIfChecked();
+        }
       }
       const libs = cfg.suggested_libraries || [];
       document.getElementById("suggested-libs").textContent = libs.length
@@ -753,7 +967,9 @@ async function loadConfig() {
     overviewEl.replaceChildren();
     alertsEl.replaceChildren();
 
-    overviewEl.appendChild(makeBadge(`Navidrome API: ${cfg.subsonic_ok ? "OK" : "ERROR"}`, Boolean(cfg.subsonic_ok)));
+    if (!standalone) {
+      overviewEl.appendChild(makeBadge(`Navidrome API: ${cfg.subsonic_ok ? "OK" : "ERROR"}`, Boolean(cfg.subsonic_ok)));
+    }
 
     let anyProvAuth = false;
     (cfg.providers || []).forEach((p) => {
@@ -781,7 +997,7 @@ async function loadConfig() {
     });
 
     const uAct = document.getElementById("user-activate-fieldset");
-    if (uAct) {
+    if (uAct && !standalone) {
       uAct.style.display = "";
       const isRunningForUser = Boolean(prof.service_active) && Boolean(st && st.dirs_confirmed);
       const canAct = anyProvAuth && Boolean(prof.lb_user) && Boolean(prof.has_lb_token);
@@ -805,7 +1021,7 @@ async function loadConfig() {
 
     if (!hasExplicitLang && cfg.default_lang && SUPPORTED_LANGS.includes(cfg.default_lang)) {
       currentLang = cfg.default_lang;
-      document.getElementById("lang-select").value = currentLang;
+      document.getElementById("lang-select").value = currentLang; { const _ml = document.getElementById("m-lang-select"); if (_ml) _ml.value = currentLang; }
       applyTranslations();
     }
     if (!hasExplicitThemeInSession && prof.ui_theme && SUPPORTED_THEMES.includes(prof.ui_theme)) {
@@ -823,6 +1039,7 @@ async function loadConfig() {
 
 async function activateUserService() {
   const res = await apiFetch("./api/user/activate", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   alert(d.message || d.detail || (d.ok ? "Activated!" : "Error"));
   loadConfig();
@@ -831,151 +1048,321 @@ async function activateUserService() {
 async function deactivateUserService() {
   if (!confirm("Stop recommendations for your account? Files will NOT be deleted.")) return;
   const res = await apiFetch("./api/user/deactivate", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   alert(d.message || d.detail || (d.ok ? "Stopped" : "Error"));
   loadConfig();
+  pollUnifiedJobs();
 }
 
 async function triggerRebuild(isInit, isDryRun, isNoDownload = false) {
   const res = await apiFetch(`./api/rebuild?init=${isInit ? 1 : 0}&dry_run=${isDryRun ? 1 : 0}&no_download=${isNoDownload ? 1 : 0}`, { method: "POST" });
-  if (res.status === 401) {
-    showLogin(true);
-    return;
-  }
+  if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   alert((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""));
+  await pollUnifiedJobs();
   refreshLogs(true);
 }
 
 async function triggerScan(scope) {
   const res = await apiFetch("./api/nextcloud/scan?scope=" + encodeURIComponent(scope), { method: "POST" });
-  if (res.status === 401) {
-    showLogin(true);
-    return;
-  }
+  if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   alert(data.message || data.detail || t("err_start"));
+  await pollUnifiedJobs();
   refreshLogs(true);
 }
 
-function renderDownloadJobsBox() {
-  const box = document.getElementById("zipBox");
-  if (!box) return;
-  box.replaceChildren();
-  activeDownloadJobs.forEach((job, jobId) => {
-    if (job.dismissed) return;
-    const row = document.createElement("div");
-    row.className = "dl-job-item";
-    row.style.cssText = "display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:6px;";
+async function cancelJob(jobId) {
+  const res = await apiFetch("./api/jobs/" + encodeURIComponent(jobId) + "/cancel", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(d.detail || "Cancel failed");
+  }
+  await pollUnifiedJobs();
+}
 
-    const st = job.status || "queued";
-    const label = document.createElement("span");
-    label.textContent = `[${jobId}${job.provider ? " • " + job.provider : ""}] `;
-    row.appendChild(label);
+function buildJobCard(job) {
+  const card = document.createElement("div");
+  card.className = "job-card";
+  const st = String(job.status || "queued");
+  const pct = Math.max(0, Math.min(100, Number(job.progress_pct || 0)));
 
-    if (st === "ready" || st === "downloading") {
-      const qs = job.download_ticket ? ("?ticket=" + encodeURIComponent(job.download_ticket)) : "";
-      const link = document.createElement("a");
-      link.className = "btn-retro btn-primary";
-      link.href = `./api/tidal/zip/${encodeURIComponent(jobId)}${qs}`;
-      link.textContent = t("zip_download") + (job.zip_filename || "download.zip");
-      row.appendChild(link);
-    } else if (st === "queued" || st === "running") {
-      const span = document.createElement("span");
-      span.textContent = t("zip_building");
-      row.appendChild(span);
-    } else if (st === "done") {
-      const span = document.createElement("span");
-      span.textContent = t("dl_done");
-      row.appendChild(span);
-    } else if (st === "done_scan_failed") {
-      const warn = document.createElement("span");
-      warn.textContent = t("dl_scan_failed");
-      const retryBtn = document.createElement("button");
-      retryBtn.type = "button";
-      retryBtn.className = "btn-retro btn-tonal";
-      retryBtn.textContent = t("btn_retry_scan");
-      retryBtn.addEventListener("click", () => triggerScan(job.scope || "all"));
-      row.appendChild(warn);
-      row.appendChild(retryBtn);
-    } else if (st === "error") {
-      const span = document.createElement("span");
-      span.textContent = t("zip_error") + (job.error ? ` (${job.error})` : "");
-      row.appendChild(span);
-    } else if (st === "interrupted") {
-      const span = document.createElement("span");
-      span.textContent = t("zip_interrupted");
-      row.appendChild(span);
-    } else if (st === "cancelled") {
-      const span = document.createElement("span");
-      span.textContent = t("zip_cancelled");
-      row.appendChild(span);
+  const head = document.createElement("div");
+  head.className = "job-card-head";
+  const titleSpan = document.createElement("span");
+  const extraLabel = [job.provider, job.target].filter(Boolean).join(" → ");
+  titleSpan.textContent = `[${job.job_id}] ${job.job_type}` + (extraLabel ? ` (${extraLabel})` : "");
+  const stSpan = document.createElement("span");
+  stSpan.textContent = st === "queued" && job.queue_pos > 0
+    ? `${t("job_queue_pos")}${job.queue_pos}`
+    : `${st} • ${Math.round(pct)}%`;
+  head.appendChild(titleSpan);
+  head.appendChild(stSpan);
+  card.appendChild(head);
+
+  const pWrap = document.createElement("div");
+  pWrap.className = "progress-wrap job-progress-wrap";
+  const pBar = document.createElement("div");
+  pBar.className = `progress-bar job-progress-bar st-${st}`;
+  pBar.style.width = `${st === "running" && pct < 5 ? 5 : pct}%`;
+  pWrap.appendChild(pBar);
+  card.appendChild(pWrap);
+
+  const metaParts = [];
+  if (job.progress_stage && job.progress_stage !== st) metaParts.push(job.progress_stage);
+  if (job.progress_detail) metaParts.push(job.progress_detail);
+  if (job.job_type === "lb_warmup") {
+    metaParts.push(`${job.submitted_items || 0} ok / ${job.failed_items || 0} err / ${job.total_items || 0} total`);
+  }
+  if (job.error) metaParts.push(job.error);
+  if (metaParts.length) {
+    const meta = document.createElement("div");
+    meta.className = "job-card-meta";
+    meta.textContent = metaParts.join(" — ");
+    card.appendChild(meta);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "job-actions";
+
+  if ((st === "ready" || st === "downloading") && job.download_ticket) {
+    const link = document.createElement("a");
+    link.className = "btn-retro btn-primary";
+    link.href = `./api/tidal/zip/${encodeURIComponent(job.job_id)}?ticket=${encodeURIComponent(job.download_ticket)}`;
+    link.textContent = t("zip_download") + (job.zip_filename || "download.zip");
+    actions.appendChild(link);
+  }
+  if (st === "done_scan_failed") {
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn-retro btn-tonal";
+    retryBtn.textContent = t("btn_retry_scan");
+    retryBtn.addEventListener("click", () => triggerScan(job.scope || "all"));
+    actions.appendChild(retryBtn);
+  }
+  if (job.can_cancel) {
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn-retro btn-danger";
+    cancelBtn.textContent = t("btn_cancel");
+    cancelBtn.addEventListener("click", () => cancelJob(job.job_id));
+    actions.appendChild(cancelBtn);
+  }
+  if (!["queued", "running"].includes(st)) {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn-retro btn-tonal";
+    closeBtn.textContent = "✕";
+    closeBtn.style.padding = "2px 8px";
+    closeBtn.addEventListener("click", () => {
+      dismissedJobIds.add(job.job_id);
+      renderAllJobsViews();
+    });
+    actions.appendChild(closeBtn);
+  }
+
+  if (actions.childNodes.length) {
+    card.appendChild(actions);
+  }
+  return card;
+}
+
+function renderAllJobsViews() {
+  const unifiedEl = document.getElementById("unified-jobs-list");
+  const zipBox = document.getElementById("zipBox");
+  const warmupEl = document.getElementById("warmup-jobs-list");
+
+  const visible = cachedAllJobs.filter((j) => !dismissedJobIds.has(j.job_id) || ["queued", "running"].includes(j.status));
+
+  if (unifiedEl) {
+    unifiedEl.replaceChildren();
+    if (!visible.length) {
+      const em = document.createElement("div");
+      em.className = "status-meta";
+      em.textContent = t("jobs_empty");
+      unifiedEl.appendChild(em);
     } else {
-      const span = document.createElement("span");
-      span.textContent = t("zip_expired");
-      row.appendChild(span);
+      visible.forEach((j) => unifiedEl.appendChild(buildJobCard(j)));
     }
+  }
 
-    if (st !== "queued" && st !== "running") {
-      const closeBtn = document.createElement("button");
-      closeBtn.type = "button";
-      closeBtn.className = "btn-retro btn-tonal";
-      closeBtn.textContent = "✕";
-      closeBtn.style.padding = "2px 8px";
-      closeBtn.addEventListener("click", () => {
-        job.dismissed = true;
-        renderDownloadJobsBox();
+  if (zipBox) {
+    zipBox.replaceChildren();
+    visible
+      .filter((j) => j.job_type === "provider_download")
+      .forEach((j) => zipBox.appendChild(buildJobCard(j)));
+  }
+
+  if (warmupEl) {
+    warmupEl.replaceChildren();
+    const wJobs = cachedAllJobs.filter((j) => j.job_type === "lb_warmup");
+    if (!wJobs.length) {
+      const em = document.createElement("div");
+      em.className = "status-meta";
+      em.textContent = t("jobs_empty");
+      warmupEl.appendChild(em);
+    } else {
+      wJobs.forEach((j) => warmupEl.appendChild(buildJobCard(j)));
+    }
+  }
+}
+
+async function pollUnifiedJobs() {
+  if (!isAuthed) return;
+  try {
+    const res = await apiFetch("./api/jobs?limit=30");
+    if (handleUnauthorized(res) || !res.ok) return;
+    const data = await res.json();
+    cachedAllJobs = Array.isArray(data.jobs) ? data.jobs : [];
+    lastQueueLen = Number(data.queue_len || 0);
+    updateLiveStatus();
+    renderAllJobsViews();
+  } catch (e) {}
+}
+
+async function loadWarmupJobs() {
+  if (!isAuthed || appMode === "downloaders_only") return;
+  await pollUnifiedJobs();
+}
+
+// --- Search inside Downloader Advanced Block ---
+document.getElementById("searchForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const provider = document.getElementById("search-provider").value;
+  const stype = document.getElementById("search-type").value;
+  const q = (document.getElementById("search-query").value || "").trim();
+  const statusEl = document.getElementById("search-status");
+  const wrapEl = document.getElementById("search-results-wrap");
+  const tbody = document.getElementById("search-results-body");
+
+  if (q.length < 2) {
+    statusEl.textContent = t("search_short");
+    return;
+  }
+  statusEl.textContent = t("search_loading");
+  wrapEl.style.display = "none";
+  tbody.replaceChildren();
+
+  try {
+    const url = `./api/providers/${encodeURIComponent(provider)}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(stype)}&limit=20`;
+    const res = await apiFetch(url);
+    if (handleUnauthorized(res)) return;
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) {
+      statusEl.textContent = "✖ " + (d.detail || "Search failed");
+      return;
+    }
+    const items = d.results || [];
+    if (!items.length) {
+      statusEl.textContent = t("search_empty");
+      return;
+    }
+    statusEl.textContent = `${provider}: ${items.length}`;
+    items.forEach((it) => {
+      const tr = document.createElement("tr");
+      const label = [it.artist, it.album, it.title].filter(Boolean).join(" - ");
+      const tdName = document.createElement("td");
+      tdName.textContent = label || it.url;
+
+      const tdYear = document.createElement("td");
+      tdYear.textContent = it.year || "-";
+
+      const tdLink = document.createElement("td");
+      if (isSafeHttpUrl(it.url)) {
+        const a = document.createElement("a");
+        a.href = it.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = "↗";
+        a.title = it.url;
+        tdLink.appendChild(a);
+      }
+
+      const tdBtn = document.createElement("td");
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn-retro btn-primary";
+      dlBtn.textContent = t("col_dl");
+      dlBtn.addEventListener("click", () => {
+        document.getElementById("dl-provider").value = it.provider || provider;
+        document.getElementById("tidal-url").value = it.url;
+        document.getElementById("dlForm").dispatchEvent(new Event("submit", { cancelable: true }));
       });
-      row.appendChild(closeBtn);
-    }
+      tdBtn.appendChild(dlBtn);
 
-    box.appendChild(row);
-  });
+      tr.appendChild(tdName);
+      tr.appendChild(tdYear);
+      tr.appendChild(tdLink);
+      tr.appendChild(tdBtn);
+      tbody.appendChild(tr);
+    });
+    wrapEl.style.display = "block";
+  } catch (err) {
+    statusEl.textContent = "✖ " + err;
+  }
+});
+
+// --- ListenBrainz Warm-Up ---
+document.getElementById("warmupTextForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msgEl = document.getElementById("warmup-status-msg");
+  const fd = new FormData();
+  fd.append("text", document.getElementById("warmup-text").value);
+  fd.append("source", "text");
+  const res = await apiFetch("./api/lb/warmup/start", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (msgEl) {
+    msgEl.textContent = res.ok && d.ok
+      ? `✔ ${t("warmup_started")} ${d.job.job_id} (${d.job.total_items})`
+      : `✖ ${d.detail || "Error"}`;
+  }
+  await pollUnifiedJobs();
+});
+
+async function uploadWarmupFile() {
+  const inp = document.getElementById("warmup-file");
+  const msgEl = document.getElementById("warmup-status-msg");
+  if (!inp || !inp.files || !inp.files[0]) {
+    if (msgEl) msgEl.textContent = t("warmup_pick_file");
+    return;
+  }
+  const fd = new FormData();
+  fd.append("file", inp.files[0]);
+  const res = await apiFetch("./api/lb/warmup/upload", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  inp.value = "";
+  if (msgEl) {
+    msgEl.textContent = res.ok && d.ok
+      ? `✔ ${t("warmup_started")} ${d.job.job_id} (${d.job.total_items})`
+      : `✖ ${d.detail || "Error"}`;
+  }
+  await pollUnifiedJobs();
 }
 
-async function pollDownloadJobs() {
-  if (!isAuthed || activeDownloadJobs.size === 0) return;
-  let changed = false;
-  for (const [jobId, job] of activeDownloadJobs.entries()) {
-    if (job.dismissed) continue;
-    if (!["queued", "running", "ready", "downloading"].includes(job.status)) continue;
-    try {
-      const res = await apiFetch("./api/tidal/status/" + encodeURIComponent(jobId));
-      if (res.status === 404) {
-        if (job.status !== "expired") {
-          job.status = "expired";
-          changed = true;
-        }
-        continue;
-      }
-      if (!res.ok) continue;
-      const data = await res.json();
-      if (
-        data.status !== job.status ||
-        data.zip_filename !== job.zip_filename ||
-        data.download_ticket !== job.download_ticket ||
-        data.error !== job.error
-      ) {
-        job.status = data.status;
-        job.zip_filename = data.zip_filename;
-        job.download_ticket = data.download_ticket;
-        job.error = data.error || "";
-        job.scan_failed = Boolean(data.scan_failed);
-        job.scope = data.scope || "";
-        changed = true;
-      }
-    } catch (e) {}
+async function startWarmupFavorites(source) {
+  const msgEl = document.getElementById("warmup-status-msg");
+  if (msgEl) msgEl.textContent = "...";
+  const res = await apiFetch(`./api/lb/warmup/favorites/${encodeURIComponent(source)}/start`, { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (msgEl) {
+    msgEl.textContent = res.ok && d.ok
+      ? `✔ ${t("warmup_started")} ${d.job.job_id} (${d.job.total_items})`
+      : `✖ ${d.detail || "Error"}`;
   }
-  if (changed) {
-    renderDownloadJobsBox();
-  }
+  await pollUnifiedJobs();
 }
 
+// --- Logs & Poll Loop ---
 async function refreshLogs(force = false) {
   if (!isAuthed) return;
   const autoRefreshEl = document.getElementById("autoRefresh");
   if (!force && autoRefreshEl && !autoRefreshEl.checked) {
-    await pollDownloadJobs();
+    await pollUnifiedJobs();
     return;
   }
   try {
@@ -985,11 +1372,7 @@ async function refreshLogs(force = false) {
     const mine = document.getElementById("log-mine-only").checked ? 1 : 0;
     const lvl = document.getElementById("log-level-filter").value || "ALL";
     const res = await apiFetch(`./api/logs?lines=200&mine=${mine}&level=${encodeURIComponent(lvl)}`);
-    if (res.status === 401) {
-      isAuthed = false;
-      showLogin(true);
-      return;
-    }
+    if (handleUnauthorized(res)) return;
     if (!res.ok) return;
     const data = await res.json();
     lastRunning = Boolean(data.running);
@@ -1009,22 +1392,25 @@ async function refreshLogs(force = false) {
         pre.scrollTop = atBottom ? pre.scrollHeight : prevTop;
       }
     }
-    await pollDownloadJobs();
+    await pollUnifiedJobs();
   } catch (e) {}
 }
 
+// --- Provider Auth ---
 async function startYadalAuth() {
   document.getElementById("yadal-auth-box").style.display = "block";
   const res = await apiFetch("./api/providers/yadal/auth/start", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   updateYadalBox(await res.json());
   clearInterval(yadalPoll);
   yadalPoll = setInterval(async () => {
     const r = await apiFetch("./api/providers/yadal/auth/status");
+    if (handleUnauthorized(r)) { clearInterval(yadalPoll); return; }
     const s = await r.json();
     updateYadalBox(s);
     if (s.done) {
       clearInterval(yadalPoll);
-      loadConfig();
+      loadConfig({ preserveForms: true });
     }
   }, 2000);
 }
@@ -1049,20 +1435,23 @@ async function sendYadalInput() {
   const fd = new FormData();
   fd.append("text", document.getElementById("yadal-redirect-input").value);
   const res = await apiFetch("./api/providers/yadal/auth/input", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   updateYadalBox(await res.json());
 }
 
 async function startYamdlAuth() {
   const res = await apiFetch("./api/providers/yamdl/auth/start", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   updateYamdlBox(await res.json());
   clearInterval(yamdlPoll);
   yamdlPoll = setInterval(async () => {
     const r = await apiFetch("./api/providers/yamdl/auth/status");
+    if (handleUnauthorized(r)) { clearInterval(yamdlPoll); return; }
     const s = await r.json();
     updateYamdlBox(s);
     if (s.done) {
       clearInterval(yamdlPoll);
-      loadConfig();
+      loadConfig({ preserveForms: true });
     }
   }, 2000);
 }
@@ -1097,9 +1486,7 @@ function updateYamdlBox(d) {
     copyBtn.className = "btn-retro btn-primary";
     copyBtn.textContent = "Copy code";
     copyBtn.addEventListener("click", () => {
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(String(d.user_code));
-      }
+      if (navigator.clipboard) navigator.clipboard.writeText(String(d.user_code));
     });
 
     card.appendChild(row1);
@@ -1114,15 +1501,17 @@ function updateYamdlBox(d) {
 async function startGamdlAuth() {
   document.getElementById("gamdl-auth-box").style.display = "block";
   const res = await apiFetch("./api/providers/gamdl/auth/start", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   document.getElementById("gamdl-pty-out").textContent = (await res.json()).output || "";
   clearInterval(gamdlPoll);
   gamdlPoll = setInterval(async () => {
     const r = await apiFetch("./api/providers/gamdl/auth/status");
+    if (handleUnauthorized(r)) { clearInterval(gamdlPoll); return; }
     const s = await r.json();
     document.getElementById("gamdl-pty-out").textContent = s.output || "";
     if (s.done) {
       clearInterval(gamdlPoll);
-      loadConfig();
+      loadConfig({ preserveForms: true });
     }
   }, 2000);
 }
@@ -1133,10 +1522,9 @@ async function sendGamdlInput() {
   fd.append("text", inp.value);
   inp.value = "";
   const res = await apiFetch("./api/providers/gamdl/auth/input", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   document.getElementById("gamdl-pty-out").textContent = (await res.json()).output || "";
 }
-
-let gamdlApiPoll = null;
 
 function renderGamdlApiStatus(st) {
   const statusEl = document.getElementById("gamdl-api-status");
@@ -1150,8 +1538,7 @@ function renderGamdlApiStatus(st) {
   if (submitBtn) submitBtn.disabled = isActive;
   twoFaBox.style.display = (isActive && st.step === "two_factor") ? "block" : "none";
   if (isActive && st.step === "two_factor") {
-    const codeInp = document.getElementById("gamdl-2fa-code");
-    if (codeInp) codeInp.focus();
+    document.getElementById("gamdl-2fa-code")?.focus();
   }
 
   statusEl.replaceChildren();
@@ -1169,12 +1556,13 @@ async function pollGamdlApiAuth() {
   gamdlApiPoll = setInterval(async () => {
     try {
       const r = await apiFetch("./api/providers/gamdl/auth/session/status");
+      if (handleUnauthorized(r)) { clearInterval(gamdlApiPoll); return; }
       if (!r.ok) return;
       const st = await r.json();
       renderGamdlApiStatus(st);
       if (st.done) {
         clearInterval(gamdlApiPoll);
-        loadConfig();
+        loadConfig({ preserveForms: true });
       }
     } catch (_) {}
   }, 1500);
@@ -1186,11 +1574,13 @@ async function submitGamdl2fa() {
   fd.append("code", codeEl.value);
   codeEl.value = "";
   const res = await apiFetch("./api/providers/gamdl/auth/session/submit", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   renderGamdlApiStatus(await res.json().catch(() => ({})));
 }
 
 async function cancelGamdlApiAuth() {
   const res = await apiFetch("./api/providers/gamdl/auth/session/cancel", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   renderGamdlApiStatus(await res.json().catch(() => ({})));
   clearInterval(gamdlApiPoll);
 }
@@ -1199,6 +1589,7 @@ async function verifyGamdlSession() {
   const statusEl = document.getElementById("gamdl-api-status");
   if (statusEl) statusEl.textContent = t("gamdl_verifying");
   const res = await apiFetch("./api/providers/gamdl/auth/verify", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (statusEl) {
     statusEl.replaceChildren();
@@ -1221,13 +1612,14 @@ async function uploadGamdlAuthFile() {
   const fd = new FormData();
   fd.append("file", inp.files[0]);
   const res = await apiFetch("./api/providers/gamdl/auth/import", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   inp.value = "";
   if (statusEl) {
     statusEl.replaceChildren();
     if (res.ok && d.ok) {
       statusEl.appendChild(makeBadge("✔ " + (d.message || "Imported"), true));
-      loadConfig();
+      loadConfig({ preserveForms: true });
     } else {
       statusEl.appendChild(makeBadge("✖ " + (d.error || d.detail || "Import failed"), false));
     }
@@ -1239,11 +1631,10 @@ async function startGamdlPairing() {
   const copyBtn = document.getElementById("gamdl-pair-copy");
   const statusEl = document.getElementById("gamdl-import-status");
   const res = await apiFetch("./api/providers/gamdl/auth/pair/start", { method: "POST" });
+  if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok) {
-    if (statusEl) {
-      statusEl.replaceChildren(makeBadge("✖ " + (d.detail || "Error"), false));
-    }
+    if (statusEl) statusEl.replaceChildren(makeBadge("✖ " + (d.detail || "Error"), false));
     return;
   }
   if (cmdEl) {
@@ -1275,6 +1666,7 @@ async function copyGamdlPairCmd() {
   } catch (_) {}
 }
 
+// --- Admin ---
 function buildAdminTable(headers) {
   const tbl = document.createElement("table");
   tbl.className = "admin-tbl";
@@ -1288,10 +1680,53 @@ function buildAdminTable(headers) {
   return tbl;
 }
 
+async function loadLocalUsersAdmin() {
+  if (appMode !== "downloaders_only" || !isAdmin) return;
+  const res = await apiFetch("./api/admin/local-users");
+  if (handleUnauthorized(res) || !res.ok) return;
+  const d = await res.json();
+  const wrap = document.getElementById("local-users-wrap");
+  if (!wrap) return;
+  const tbl = buildAdminTable(["Username", "Admin", "Action"]);
+  (d.users || []).forEach((u) => {
+    const tr = document.createElement("tr");
+    const tdU = document.createElement("td");
+    tdU.textContent = u.username;
+    const tdA = document.createElement("td");
+    tdA.textContent = u.is_admin ? "YES" : "NO";
+    const tdAct = document.createElement("td");
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-retro btn-danger";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      if (!confirm(`Delete local user '${u.username}'?`)) return;
+      const r = await apiFetch("./api/admin/local-users/" + encodeURIComponent(u.username), { method: "DELETE" });
+      if (handleUnauthorized(r)) return;
+      const dj = await r.json().catch(() => ({}));
+      if (!r.ok) alert(dj.detail || "Error");
+      loadLocalUsersAdmin();
+    });
+    tdAct.appendChild(delBtn);
+    tr.appendChild(tdU);
+    tr.appendChild(tdA);
+    tr.appendChild(tdAct);
+    tbl.appendChild(tr);
+  });
+  wrap.replaceChildren(tbl);
+}
+
 async function loadAdminOverview() {
   const res = await apiFetch("./api/admin/overview");
-  if (!res.ok) return;
+  if (handleUnauthorized(res) || !res.ok) return;
   const d = await res.json();
+  if (d.app_mode) {
+    appMode = d.app_mode;
+    applyAppModeVisibility();
+  }
+  if (appMode === "downloaders_only") {
+    loadLocalUsersAdmin();
+  }
   let occProfileNames = [];
   if (d.global_nextcloud) {
     document.getElementById("glob-nc-en").checked = Boolean(d.global_nextcloud.enabled);
@@ -1300,9 +1735,7 @@ async function loadAdminOverview() {
     occProfileNames = Object.keys(profMap).sort();
     const lines = occProfileNames.map((k) => `${k}=${profMap[k]}`);
     const profArea = document.getElementById("glob-nc-profiles");
-    if (profArea) {
-      profArea.value = lines.join("\n");
-    }
+    if (profArea) profArea.value = lines.join("\n");
   }
   populateOccProfileSelect("adm-nc-profile", occProfileNames, document.getElementById("adm-nc-profile")?.value || "");
 
@@ -1335,10 +1768,10 @@ async function loadAdminOverview() {
   usersWrap.replaceChildren(uTbl);
 
   const jobsWrap = document.getElementById("admin-jobs-wrap");
-  const jTbl = buildAdminTable(["ID", "User", "Type", "Status"]);
+  const jTbl = buildAdminTable(["ID", "User", "Type", "Status", "Progress"]);
   (d.jobs || []).slice(0, 15).forEach((j) => {
     const tr = document.createElement("tr");
-    [j.job_id, j.username, j.job_type, j.status].forEach((val) => {
+    [j.job_id, j.username, j.job_type, j.status, `${Math.round(Number(j.progress_pct || 0))}%`].forEach((val) => {
       const td = document.createElement("td");
       td.textContent = String(val || "");
       tr.appendChild(td);
@@ -1387,6 +1820,7 @@ async function toggleDebugMode() {
   const fd = new FormData();
   fd.append("enabled", debugMode ? "0" : "1");
   const res = await apiFetch("./api/debug/toggle", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   debugMode = Boolean((await res.json()).debug_logging);
   document.getElementById("btn-debug-toggle").textContent = "Debug: " + (debugMode ? "ON" : "OFF");
   refreshLogs(true);
@@ -1394,11 +1828,13 @@ async function toggleDebugMode() {
 
 async function runDiagnostics() {
   const res = await apiFetch("./api/debug/diagnostics");
+  if (handleUnauthorized(res)) return;
   const el = document.getElementById("diag-out");
   el.style.display = "block";
   el.textContent = (await res.json()).report || "";
 }
 
+// --- Forms ---
 document.getElementById("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errEl = document.getElementById("login-err");
@@ -1423,6 +1859,7 @@ document.getElementById("reauthForm").addEventListener("submit", async (e) => {
   const fd = new FormData(e.target);
   document.getElementById("reauth-pass").value = "";
   const res = await apiFetch("./api/navidrome/reauth", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
     alert(data.detail || t("login_failed"));
@@ -1432,39 +1869,68 @@ document.getElementById("reauthForm").addEventListener("submit", async (e) => {
   loadConfig();
 });
 
+document.getElementById("localPwdForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const oldEl = document.getElementById("lp-old");
+  const newEl = document.getElementById("lp-new");
+  const confEl = document.getElementById("lp-conf");
+  if (newEl.value !== confEl.value) {
+    alert(t("pwd_mismatch"));
+    return;
+  }
+  const fd = new FormData();
+  fd.append("old_password", oldEl.value);
+  fd.append("new_password", newEl.value);
+  oldEl.value = "";
+  newEl.value = "";
+  confEl.value = "";
+  const res = await apiFetch("./api/auth/change-password", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    alert(d.detail || "Error");
+    return;
+  }
+  if (d.token) {
+    try { localStorage.setItem("token", d.token); } catch (_) {}
+  }
+  alert(t("pwd_changed"));
+});
+
+document.getElementById("localUserForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  if (!document.getElementById("lu-admin").checked) fd.set("is_admin", "0");
+  document.getElementById("lu-pass").value = "";
+  const res = await apiFetch("./api/admin/local-users", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  alert(d.ok ? "Local user saved" : (d.detail || "Error"));
+  loadLocalUsersAdmin();
+});
+
 document.getElementById("dlForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const res = await apiFetch("./api/tidal/download", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
     alert(data.message || data.detail || t("err_start"));
     return;
   }
-  activeDownloadJobs.set(data.job_id, {
-    job_id: data.job_id,
-    target: data.target,
-    provider: data.provider || "",
-    status: "queued",
-    zip_filename: "",
-    download_ticket: null,
-    error: "",
-    dismissed: false,
-  });
-  renderDownloadJobsBox();
+  dismissedJobIds.delete(data.job_id);
+  await pollUnifiedJobs();
   refreshLogs(true);
 });
 
 document.getElementById("profileForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
-  if (!document.getElementById("prof-active").checked) {
-    fd.set("service_active", "0");
-  }
-  if (!document.getElementById("prof-weekly").checked) {
-    fd.set("weekly_playlists_enabled", "0");
-  }
+  if (!document.getElementById("prof-active").checked) fd.set("service_active", "0");
+  if (!document.getElementById("prof-weekly").checked) fd.set("weekly_playlists_enabled", "0");
   document.getElementById("prof-lb-token").value = "";
   const res = await apiFetch("./api/user/profile", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   alert(data.ok ? "Profile saved" : (data.detail || "Error"));
   loadConfig();
@@ -1474,13 +1940,9 @@ document.getElementById("storageForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!confirm("Confirm creating/configuring DailyDiscovery, Various, Various Albums (1775)?")) return;
   const ncChecked = document.getElementById("st-nc").checked;
-  if (ncChecked) {
-    prefillNextcloudFieldsIfChecked();
-  }
+  if (ncChecked) prefillNextcloudFieldsIfChecked();
   const fd = new FormData(e.target);
-  if (!ncChecked) {
-    fd.set("nextcloud_enabled", "0");
-  }
+  if (!ncChecked) fd.set("nextcloud_enabled", "0");
   const submitBtn = document.getElementById("btn-confirm-storage");
   submitBtn.disabled = true;
   renderStorageProgress({ status: "running", step: "validating", percent: 12, completed: [] }, ncChecked);
@@ -1490,15 +1952,14 @@ document.getElementById("storageForm").addEventListener("submit", async (e) => {
       const pr = await apiFetch("./api/user/storage/progress");
       if (pr.ok) {
         const pst = await pr.json();
-        if (pst.status && pst.status !== "idle") {
-          renderStorageProgress(pst, ncChecked);
-        }
+        if (pst.status && pst.status !== "idle") renderStorageProgress(pst, ncChecked);
       }
     } catch (_) {}
   }, 250);
 
   try {
     const res = await apiFetch("./api/user/storage/confirm", { method: "POST", body: fd });
+    if (handleUnauthorized(res)) return;
     const data = await res.json().catch(() => ({}));
     clearInterval(pollTimer);
     if (res.ok && data.ok) {
@@ -1526,12 +1987,9 @@ document.getElementById("storageForm").addEventListener("submit", async (e) => {
 document.getElementById("globalNcForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
-  if (!document.getElementById("glob-nc-en").checked) {
-    fd.set("enabled", "0");
-  }
+  if (!document.getElementById("glob-nc-en").checked) fd.set("enabled", "0");
   const profObj = {};
-  const rawLines = (document.getElementById("glob-nc-profiles")?.value || "").split(/\r?\n/);
-  rawLines.forEach((ln) => {
+  (document.getElementById("glob-nc-profiles")?.value || "").split(/\r?\n/).forEach((ln) => {
     const idx = ln.indexOf("=");
     if (idx > 0) {
       const k = ln.slice(0, idx).trim();
@@ -1541,6 +1999,7 @@ document.getElementById("globalNcForm").addEventListener("submit", async (e) => 
   });
   fd.set("profiles_json", JSON.stringify(profObj));
   const res = await apiFetch("./api/admin/nextcloud/global", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   alert(data.ok ? "Global Nextcloud OCC saved" : (data.detail || "Error"));
   loadConfig();
@@ -1549,28 +2008,20 @@ document.getElementById("globalNcForm").addEventListener("submit", async (e) => 
 
 document.getElementById("adminUserForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (document.getElementById("adm-nc").checked) {
-    prefillAdminUserNcIfChecked();
-  }
+  if (document.getElementById("adm-nc").checked) prefillAdminUserNcIfChecked();
   const fd = new FormData(e.target);
-  if (!document.getElementById("adm-sso").checked) {
-    fd.set("sso_enabled", "0");
-  }
-  if (!document.getElementById("adm-active").checked) {
-    fd.set("service_active", "0");
-  }
-  if (!document.getElementById("adm-nc").checked) {
-    fd.set("nextcloud_enabled", "0");
-  }
+  if (!document.getElementById("adm-sso").checked) fd.set("sso_enabled", "0");
+  if (!document.getElementById("adm-active").checked) fd.set("service_active", "0");
+  if (!document.getElementById("adm-nc").checked) fd.set("nextcloud_enabled", "0");
   ["music_root", "discovery_dir", "various_dir", "various_albums_dir"].forEach((k) => {
-    if (!String(fd.get(k) || "").trim()) {
-      fd.delete(k);
-    }
+    if (!String(fd.get(k) || "").trim()) fd.delete(k);
   });
   const res = await apiFetch("./api/admin/user", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   alert(data.ok ? "User updated" : (data.detail || "Error"));
   loadAdminOverview();
+  loadConfig({ preserveForms: true });
 });
 
 document.getElementById("login-submit-btn").disabled = false;
@@ -1581,18 +2032,14 @@ if (_gamdlApiForm) {
     e.preventDefault();
     const passEl = document.getElementById("gamdl-password");
     const fd = new FormData(e.target);
-    if (!document.getElementById("gamdl-reset-device").checked) {
-      fd.set("reset_device", "0");
-    }
+    if (!document.getElementById("gamdl-reset-device").checked) fd.set("reset_device", "0");
     passEl.value = "";
     const res = await apiFetch("./api/providers/gamdl/auth/session/start", { method: "POST", body: fd });
+    if (handleUnauthorized(res)) return;
     const st = await res.json().catch(() => ({}));
     renderGamdlApiStatus(st);
-    if (!st.done) {
-      pollGamdlApiAuth();
-    } else if (st.ok) {
-      loadConfig();
-    }
+    if (!st.done) pollGamdlApiAuth();
+    else if (st.ok) loadConfig({ preserveForms: true });
   });
   const _gamdlApiBtn = document.getElementById("gamdl-api-submit");
   if (_gamdlApiBtn) _gamdlApiBtn.disabled = false;
@@ -1634,12 +2081,13 @@ function downloadLogs() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// --- Retro XP Window Dragging & Persistence ---
 const WIN_POS_KEY = "dd_win_pos";
 
 function saveWindowPositions() {
   if (currentTheme !== "retro") return;
   const pos = {};
-  ["main-window", "logs-window"].forEach((id) => {
+  WINDOW_IDS.forEach((id) => {
     const el = document.getElementById(id);
     if (el && el.style.left && el.style.top) {
       pos[id] = { left: parseInt(el.style.left, 10) || 0, top: parseInt(el.style.top, 10) || 0 };
@@ -1656,7 +2104,7 @@ function restoreWindowPositions() {
   try {
     pos = JSON.parse(localStorage.getItem(WIN_POS_KEY) || "{}");
   } catch (e) {}
-  ["main-window", "logs-window"].forEach((id) => {
+  WINDOW_IDS.forEach((id) => {
     const el = document.getElementById(id);
     const saved = pos[id];
     if (!el || !saved) return;
@@ -1704,8 +2152,9 @@ window.addEventListener("resize", restoreWindowPositions);
 
 function updateClock() {
   const now = new Date();
-  document.getElementById("tray-clock").textContent =
-    String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
+  const clkTxt = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
+  document.getElementById("tray-clock").textContent = clkTxt;
+  const mClk = document.getElementById("mobile-clock"); if (mClk) mClk.textContent = clkTxt;
   updateLiveStatus();
 }
 

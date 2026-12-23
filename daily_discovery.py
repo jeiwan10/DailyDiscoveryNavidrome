@@ -25,10 +25,12 @@ from discovery_modules.db import (
     migrate_legacy_json_if_needed,
     normalize_managed_path,
     register_managed_file,
+    update_job_progress,
     update_user_profile,
     upsert_playlist_state,
 )
 from discovery_modules.i18n import lang_context, tr
+from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_debug, log_msg
 from discovery_modules.providers import TrackQuery, download_with_fallback
 from discovery_modules.storage import (
@@ -230,7 +232,16 @@ def get_currently_playing_songs(creds: dict, max_minutes: int = 15) -> tuple[set
         entries = [entries]
     ids, paths, norms = set(), set(), set()
     for e in entries:
-        if e.get("id") and (e.get("minutesAgo") is None or int(e["minutesAgo"]) <= max_minutes):
+        if not e.get("id"):
+            continue
+        m_ago = e.get("minutesAgo")
+        if m_ago is not None:
+            try:
+                if int(m_ago) > max_minutes:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        if True:
             ids.add(str(e["id"]))
             if e.get("path"):
                 paths.add((e["path"] or "").replace("\\", "/"))
@@ -878,8 +889,16 @@ def choose_targets_for_update(username: str, existing_map: dict[str, str], activ
     return []
 
 
-def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = False, no_download: bool = False) -> str:
+def _report_progress(job_id: str, pct: float, stage: str, detail: str = "") -> None:
+    if job_id:
+        update_job_progress(job_id, pct, stage, detail)
+
+
+def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = False, no_download: bool = False, job_id: str = "") -> str:
     """Returns 'ok', 'partial_error', 'skipped_busy', 'no_tracks', 'empty_library', 'skipped', or 'error'."""
+    if is_downloaders_only():
+        log_msg("APP_MODE=downloaders_only: skipping playlist discovery run", user=username)
+        return "skipped"
     if not DB_FILE.is_file():
         log_msg("Database is not initialized yet.", level="ERROR", user=username)
         return "error"
@@ -908,6 +927,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 update_user_profile(username, last_run_at=time.time(), last_run_status="missing_nd_token")
             return "error"
 
+        _report_progress(job_id, 8.0, "starting", f"Checking active playback ({username})")
         active_ids, active_rel_paths, active_norms = get_currently_playing_songs(creds, env_int("NOW_PLAYING_MAX_MINUTES", 15))
         if active_ids is None:
             log_msg(tr("dd_api_error", endpoint="getNowPlaying", err="aborting run"), level="ERROR", user=username)
@@ -919,6 +939,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         if dirs_ok:
             discovery_dir = Path(storage["discovery_dir"])
             active_abs_paths = {normalize_managed_path(music_root / p) for p in active_rel_paths}
+            _report_progress(job_id, 15.0, "feedback", "Processing starred & expired tracks")
             confirmed_unstarred, song_id_to_path, incomplete_scan = process_discovery_feedback(
                 username, bool(user_obj.get("is_admin")), creds, storage, active_ids, dry_run
             )
@@ -928,6 +949,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
 
             quota_val = user_obj.get("quota_gb")
             quota_gb = max(0.0, float(quota_val)) if quota_val is not None else 5.0
+            _report_progress(job_id, 25.0, "quota", "Checking storage quota")
             if not incomplete_scan:
                 quota_changed = enforce_user_quota(
                     username,
@@ -944,6 +966,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                     run_nextcloud_scan_for_user(storage, [storage.get("nc_path_discovery", "")], username=username)
 
         try:
+            _report_progress(job_id, 35.0, "local_pool", "Loading local library")
             existing_map = get_existing_playlists_by_name(creds)
             targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init)
             local_pool = get_random_local_songs(creds, count=max(6500, env_int("TOTAL_TRACKS", 150) * max(1, len(targets)) * 4))
@@ -963,6 +986,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             index_library_songs(local_pool, music_root)
 
         if user_obj.get("weekly_playlists_enabled"):
+            _report_progress(job_id, 45.0, "weekly", "Syncing ListenBrainz weekly playlists")
             sync_listenbrainz_weekly(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", creds, existing_map, local_pool, active_ids, dry_run)
 
         if not targets:
@@ -983,7 +1007,10 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         busy_skips = 0
         empty_tracks = 0
 
-        for pl_name in targets:
+        total_targets = max(1, len(targets))
+        for t_idx, pl_name in enumerate(targets):
+            base_p = 50.0 + (t_idx / total_targets) * 40.0
+            _report_progress(job_id, base_p, "building", f"{pl_name} ({t_idx + 1}/{total_targets})")
             track_ids, _ = build_playlist_tracks(
                 username, user_obj, storage, creds, local_pool, recs,
                 shared_norms, shared_artists, run_deadline, blacklist, dl_counter,
@@ -1005,6 +1032,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 updated_count += 1
                 continue
             try:
+                _report_progress(job_id, min(97.0, 50.0 + ((t_idx + 0.85) / total_targets) * 45.0), "syncing", f"Syncing {pl_name}")
                 pid = sync_playlist(pl_name, track_ids, existing_map, creds)
                 if pid:
                     existing_map[pl_name] = pid
@@ -1030,6 +1058,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         else:
             res_status = "skipped_busy"
 
+        _report_progress(job_id, 100.0, res_status, f"Finished ({res_status})")
         if not dry_run:
             update_user_profile(username, last_run_at=time.time(), last_run_status=res_status)
         return res_status
@@ -1043,10 +1072,15 @@ def main() -> None:
     parser.add_argument("--cron", action="store_true")
     parser.add_argument("--user", type=str, default="", help="Run only for specific username")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
+    parser.add_argument("--job-id", type=str, default="", help="Optional jobs_queue ID for progress reporting")
     args = parser.parse_args()
 
     if args.debug:
         os.environ["LOG_LEVEL"] = "DEBUG"
+
+    if is_downloaders_only():
+        log_msg("APP_MODE=downloaders_only: daily_discovery.py is disabled")
+        sys.exit(0)
 
     if args.cron and env_int("CRON_SLEEP_MAX_SEC", 129600) > 0:
         delay = random.randint(0, env_int("CRON_SLEEP_MAX_SEC", 129600))
@@ -1065,7 +1099,7 @@ def main() -> None:
             migrate_legacy_json_if_needed()
 
         if args.user:
-            status = run_for_user(args.user.strip(), force_init=args.init, dry_run=dry_run, no_download=args.no_download)
+            status = run_for_user(args.user.strip(), force_init=args.init, dry_run=dry_run, no_download=args.no_download, job_id=args.job_id.strip())
             exit_map = {
                 "ok": 0,
                 "error": 2,

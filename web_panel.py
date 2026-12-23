@@ -3,19 +3,21 @@ import base64
 import collections
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -33,6 +35,8 @@ from discovery_modules.db import (
     get_job,
     get_playlist_state,
     get_setting,
+    get_storage_progress as get_storage_progress_db,
+    set_storage_progress as set_storage_progress_db,
     get_user,
     get_user_storage,
     list_jobs,
@@ -43,8 +47,31 @@ from discovery_modules.db import (
     upsert_user_storage,
 )
 from discovery_modules.i18n import SUPPORTED_LANGS, UI_LANG, lang_context, tr
+from discovery_modules.lb_warmup import (
+    MAX_UPLOAD_BYTES as LB_WARMUP_MAX_BYTES,
+    cancel_warmup_job,
+    enqueue_warmup_job,
+    ensure_warmup_worker_started,
+    fetch_favorites as fetch_lb_favorites,
+    list_warmup_jobs,
+    parse_playlist_bytes,
+    parse_text_tracks,
+)
+from discovery_modules.local_auth import (
+    authenticate_local_user,
+    create_local_session,
+    delete_local_user,
+    get_app_mode,
+    is_downloaders_only,
+    list_local_users,
+    revoke_all_local_sessions,
+    revoke_local_session,
+    upsert_local_user,
+    verify_local_session,
+    verify_password,
+)
 from discovery_modules.logger import is_debug_enabled, log_debug, log_msg
-from discovery_modules.providers import get_all_providers
+from discovery_modules.providers import get_all_providers, get_provider
 from discovery_modules.providers import gamdl as gamdl_mod
 from discovery_modules.providers import yadal as yadal_mod
 from discovery_modules.providers import yamdl as yamdl_mod
@@ -54,6 +81,7 @@ from discovery_modules.storage import (
     discover_navidrome_libraries,
     get_dir_size_bytes,
     get_trusted_occ_profiles,
+    invalidate_nc_url_cache,
     is_path_inside,
     validate_nc_path,
     validate_occ_command,
@@ -75,16 +103,64 @@ _PREFIX_RE = re.compile(r"^/[A-Za-z0-9_/-]*$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 MAX_LOG_SCAN_BYTES = 2 * 1024 * 1024
 
+_ENV_WRITE_LOCK = threading.Lock()
 _STORAGE_PROGRESS_LOCK = threading.Lock()
-_STORAGE_PROGRESS: dict[str, dict] = {}
 
+_MAX_RATE_KEYS = 4096
 _LOGIN_RATE_LOCK = threading.Lock()
 _LOGIN_IP_HITS: dict[str, collections.deque[float]] = {}
 _LOGIN_USER_FAILS: dict[tuple[str, str], collections.deque[float]] = {}
+_PAIR_RATE_LOCK = threading.Lock()
+_PAIR_IP_HITS: dict[str, collections.deque[float]] = {}
+_SEARCH_RATE_LOCK = threading.Lock()
+_SEARCH_USER_HITS: dict[str, collections.deque[float]] = {}
+_ALLOWED_SEARCH_HOSTS = {
+    "yadal": {"tidal.com", "listen.tidal.com"},
+    "yamdl": {"music.yandex.ru", "music.yandex.com", "music.yandex.by", "music.yandex.kz"},
+    "gamdl": {"music.apple.com", "classical.music.apple.com"},
+}
 
 app = FastAPI(title="Daily Discovery Control")
 router = APIRouter()
 
+
+_VERSION_CACHE = {"ts": 0.0, "val": ""}
+_COMMIT_VER_RE = re.compile(r"\bv?\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?\b")
+
+def get_app_version_info() -> str:
+    now = time.monotonic()
+    if _VERSION_CACHE["val"] and (now - _VERSION_CACHE["ts"]) < 60.0:
+        return _VERSION_CACHE["val"]
+    ver_file = SCRIPT_DIR / "version.txt"
+    val = ""
+    if ver_file.is_file():
+        with contextlib.suppress(OSError):
+            raw = ver_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            if raw and raw[0].strip():
+                val = raw[0].strip()[:64]
+    if not val:
+        sha = ""
+        subj = ""
+        with contextlib.suppress(Exception):
+            r_sha = subprocess.run(["git", "-C", str(SCRIPT_DIR), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=2)
+            if r_sha.returncode == 0:
+                sha = r_sha.stdout.strip()
+        with contextlib.suppress(Exception):
+            r_sub = subprocess.run(["git", "-C", str(SCRIPT_DIR), "log", "-1", "--format=%s"], capture_output=True, text=True, timeout=2)
+            if r_sub.returncode == 0:
+                subj = r_sub.stdout.strip()
+        if subj:
+            m = _COMMIT_VER_RE.search(subj)
+            if m:
+                vtag = m.group(0)
+                if not vtag.startswith("v"):
+                    vtag = "v" + vtag
+                val = f"{vtag} ({sha})" if sha else vtag
+        if not val:
+            val = sha or env_str("APP_VERSION", "dev")
+    _VERSION_CACHE["ts"] = now
+    _VERSION_CACHE["val"] = val
+    return val
 
 def _navidrome_url() -> str:
     return env_str("NAVIDROME_URL", "http://127.0.0.1:4533").rstrip("/")
@@ -94,6 +170,7 @@ def _navidrome_url() -> str:
 def on_startup() -> None:
     migrate_legacy_json_if_needed()
     ensure_worker_started()
+    ensure_warmup_worker_started()
 
 
 def _decode_jwt_payload(token: str) -> dict:
@@ -211,48 +288,48 @@ def _escape_env_double(val: str) -> str:
 
 
 def _update_env_keys(updates: dict[str, str], drop_keys: set[str] | None = None) -> None:
-    env_path = (SCRIPT_DIR / ".env").resolve()
-    lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.exists() else []
-    drop = drop_keys or set()
-    out: list[str] = []
-    seen: set[str] = set()
-    for line in lines:
-        s = line.strip()
-        if s and not s.startswith("#") and "=" in s:
-            k = s.split("=", 1)[0].strip()
-            if k in drop:
-                continue
-            if k in updates:
-                out.append(f'{k}="{_escape_env_double(updates[k])}"')
-                seen.add(k)
-                continue
-        out.append(line)
-    for k, v in updates.items():
-        if k not in seen:
-            out.append(f'{k}="{_escape_env_double(v)}"')
+    with _ENV_WRITE_LOCK:
+        env_path = (SCRIPT_DIR / ".env").resolve()
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.exists() else []
+        drop = drop_keys or set()
+        out: list[str] = []
+        seen: set[str] = set()
+        for line in lines:
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k = s.split("=", 1)[0].strip()
+                if k in drop:
+                    continue
+                if k in updates:
+                    out.append(f'{k}="{_escape_env_double(updates[k])}"')
+                    seen.add(k)
+                    continue
+            out.append(line)
+        for k, v in updates.items():
+            if k not in seen:
+                out.append(f'{k}="{_escape_env_double(v)}"')
 
-    payload = ("\n".join(out).rstrip() + "\n").encode("utf-8")
-    tmp_path = env_path.with_name(f".env.tmp.{os.getpid()}")
-    try:
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        payload = ("\n".join(out).rstrip() + "\n").encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(env_path.parent))
+        tmp_path = Path(tmp_name)
         try:
-            os.write(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, env_path)
-        with contextlib.suppress(OSError):
-            os.chmod(env_path, 0o600)
-    except OSError:
-        with contextlib.suppress(OSError):
-            if tmp_path.exists():
-                tmp_path.unlink()
-        raise
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, env_path)
+            with contextlib.suppress(OSError):
+                os.chmod(env_path, 0o600)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
-    for k, v in updates.items():
-        os.environ[k] = v
-    for k in drop:
-        os.environ.pop(k, None)
+        for k, v in updates.items():
+            os.environ[k] = v
+        for k in drop:
+            os.environ.pop(k, None)
 
 
 def _update_env_navidrome_auth(user: str, token: str, salt: str) -> None:
@@ -268,8 +345,21 @@ def _extract_bearer_token(request: Request) -> str:
     return nd_token
 
 
+def require_full_mode() -> None:
+    if is_downloaders_only():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=tr("standalone_disabled"))
+
+
 def check_auth(request: Request) -> dict:
     nd_token = _extract_bearer_token(request)
+    if is_downloaders_only():
+        local_info = verify_local_session(nd_token) if nd_token else None
+        if not local_info:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        uname = local_info["username"]
+        ensure_user(uname, is_admin=bool(local_info["is_admin"]), sso_enabled=True)
+        return {"username": uname, "is_admin": bool(local_info["is_admin"]), "nd_token": nd_token, "auth_type": "local"}
+
     nd_info = _verify_navidrome_token(nd_token) if nd_token else None
     if not nd_info:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Navidrome session required")
@@ -297,18 +387,46 @@ def check_admin(user: dict = Depends(check_auth)) -> dict:
     return user
 
 
+def _normalize_ip(raw: str) -> str:
+    cand = (raw or "").strip()
+    if not cand:
+        return ""
+    try:
+        return str(ipaddress.ip_address(cand))
+    except ValueError:
+        return ""
+
+
 def _client_ip(request: Request) -> str:
     peer = request.client.host if request.client else "unknown"
     if peer in ("127.0.0.1", "::1"):
-        fwd = (request.headers.get("x-real-ip") or request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        if fwd:
-            return fwd
-    return peer
+        real_ip = _normalize_ip(request.headers.get("x-real-ip") or "")
+        if real_ip:
+            return real_ip
+        xff = request.headers.get("x-forwarded-for") or ""
+        if xff:
+            parts = [_normalize_ip(p) for p in xff.split(",")]
+            parts = [p for p in parts if p]
+            if parts:
+                return parts[-1]
+    return _normalize_ip(peer) or peer
+
+
+def _prune_rate_map(mapping: dict, now: float, window_sec: float) -> None:
+    stale = [k for k, dq in mapping.items() if not dq or (now - dq[-1]) > window_sec]
+    for k in stale:
+        mapping.pop(k, None)
+    if len(mapping) >= _MAX_RATE_KEYS:
+        oldest = sorted(mapping.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[: max(1, len(mapping) - _MAX_RATE_KEYS + 1)]
+        for k, _ in oldest:
+            mapping.pop(k, None)
 
 
 def _check_login_rate_limit(ip: str, username: str) -> None:
     now = time.monotonic()
     with _LOGIN_RATE_LOCK:
+        _prune_rate_map(_LOGIN_IP_HITS, now, 60.0)
+        _prune_rate_map(_LOGIN_USER_FAILS, now, 300.0)
         dq_ip = _LOGIN_IP_HITS.setdefault(ip, collections.deque())
         while dq_ip and now - dq_ip[0] > 60.0:
             dq_ip.popleft()
@@ -322,6 +440,18 @@ def _check_login_rate_limit(ip: str, username: str) -> None:
             raise HTTPException(status_code=429, detail=tr("login_rate_limited"))
 
         dq_ip.append(now)
+
+
+def _check_pairing_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    with _PAIR_RATE_LOCK:
+        _prune_rate_map(_PAIR_IP_HITS, now, 300.0)
+        dq = _PAIR_IP_HITS.setdefault(ip, collections.deque())
+        while dq and now - dq[0] > 300.0:
+            dq.popleft()
+        if len(dq) >= 10:
+            raise HTTPException(status_code=429, detail="Too many pairing attempts. Please try again later.")
+        dq.append(now)
 
 
 def _record_login_failure(ip: str, username: str) -> None:
@@ -532,6 +662,26 @@ def navidrome_login(request: Request, username: str = Form(...), password: str =
     uname_in = username.strip()
     _check_login_rate_limit(ip, uname_in)
 
+    if is_downloaders_only():
+        local_u = authenticate_local_user(uname_in, password)
+        if not local_u:
+            _record_login_failure(ip, uname_in)
+            raise HTTPException(status_code=401, detail=tr("local_auth_invalid"))
+        _clear_login_failures(ip, uname_in)
+        uname = local_u["username"]
+        is_admin = bool(local_u["is_admin"])
+        ensure_user(uname, is_admin=is_admin, sso_enabled=True)
+        ua = request.headers.get("user-agent") or ""
+        tok, exp = create_local_session(uname, ua)
+        return JSONResponse({
+            "ok": True,
+            "token": tok,
+            "username": uname,
+            "is_admin": is_admin,
+            "app_mode": "downloaders_only",
+            "expires_at": exp,
+        })
+
     req = urllib.request.Request(
         f"{_navidrome_url()}/auth/login",
         data=json.dumps({"username": uname_in, "password": password}).encode("utf-8"),
@@ -574,12 +724,85 @@ def navidrome_login(request: Request, username: str = Form(...), password: str =
         with contextlib.suppress(OSError):
             _update_env_navidrome_auth(uname, sub_tok, sub_salt)
 
-    return JSONResponse({"ok": True, "token": data.get("token"), "username": uname, "is_admin": is_admin})
+    return JSONResponse({"ok": True, "token": data.get("token"), "username": uname, "is_admin": is_admin, "app_mode": "full"})
 
 
 @router.get("/api/auth/me")
 def auth_me(user: dict = Depends(check_auth)) -> JSONResponse:
-    return JSONResponse({"ok": True, "username": user["username"], "is_admin": user["is_admin"]})
+    return JSONResponse({"ok": True, "username": user["username"], "is_admin": user["is_admin"], "app_mode": get_app_mode(), "app_version": get_app_version_info()})
+
+
+@router.post("/api/auth/logout")
+def auth_logout(request: Request) -> JSONResponse:
+    tok = _extract_bearer_token(request)
+    if is_downloaders_only() and tok:
+        revoke_local_session(tok)
+    return JSONResponse({"ok": True})
+
+
+@router.post("/api/auth/change-password")
+def auth_change_password(
+    old_password: str = Form(...),
+    new_password: str = Form(...),
+    request: Request = None,
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    if not is_downloaders_only():
+        raise HTTPException(status_code=409, detail="Password change is managed by Navidrome in full mode.")
+    uname = user["username"]
+    if not authenticate_local_user(uname, old_password):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    try:
+        upsert_local_user(uname, new_password, must_change=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    revoke_all_local_sessions(uname)
+    ua = request.headers.get("user-agent") if request else ""
+    new_tok, exp = create_local_session(uname, ua or "")
+    log_msg("Local password changed", user=uname)
+    return JSONResponse({"ok": True, "token": new_tok, "expires_at": exp})
+
+
+@router.get("/api/admin/local-users")
+def admin_get_local_users(_: dict = Depends(check_admin)) -> JSONResponse:
+    if not is_downloaders_only():
+        raise HTTPException(status_code=409, detail="Local users are used only in downloaders-only mode.")
+    return JSONResponse({"users": list_local_users()})
+
+
+@router.post("/api/admin/local-users")
+def admin_upsert_local_user(
+    username: str = Form(...),
+    password: str = Form(""),
+    is_admin: str = Form("0"),
+    _: dict = Depends(check_admin),
+) -> JSONResponse:
+    if not is_downloaders_only():
+        raise HTTPException(status_code=409, detail="Local users are used only in downloaders-only mode.")
+    try:
+        upsert_local_user(
+            username.strip(),
+            password if password != "" else None,
+            is_admin=is_admin in ("1", "true", "on"),
+            must_change=False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(f"Admin updated local user '{username.strip()}'")
+    return JSONResponse({"ok": True})
+
+
+@router.delete("/api/admin/local-users/{target_username}")
+def admin_delete_local_user(target_username: str, admin: dict = Depends(check_admin)) -> JSONResponse:
+    if not is_downloaders_only():
+        raise HTTPException(status_code=409, detail="Local users are used only in downloaders-only mode.")
+    target = target_username.strip()
+    if target == admin["username"]:
+        raise HTTPException(status_code=400, detail="Cannot delete your own active admin account.")
+    if not delete_local_user(target):
+        raise HTTPException(status_code=404, detail="Local user not found.")
+    log_msg(f"Admin deleted local user '{target}'")
+    return JSONResponse({"ok": True})
 
 
 @router.post("/api/settings/lang")
@@ -612,7 +835,8 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
     uname = user["username"]
     u = get_user(uname) or {}
     storage = get_user_storage(uname)
-    subsonic_ok = _ping_subsonic(uname, u.get("nd_token") or "", u.get("nd_salt") or "")
+    standalone = is_downloaders_only()
+    subsonic_ok = None if standalone else _ping_subsonic(uname, u.get("nd_token") or "", u.get("nd_salt") or "")
     quota_val = u.get("quota_gb")
     quota_gb = float(quota_val) if quota_val is not None else 5.0
 
@@ -648,13 +872,15 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
     glob_nc_en = (glob_nc_raw == "1") if glob_nc_raw != "" else env_bool("NEXTCLOUD_ENABLED", False)
     nc_enabled = bool(storage.get("nextcloud_enabled")) if storage.get("dirs_confirmed") else (bool(storage.get("nextcloud_enabled")) or glob_nc_en)
 
-    nd_url = _navidrome_url()
-    site_url = env_str("SITE_URL", "")
-    nd_pub = env_str("NAVIDROME_PUBLIC_URL", "")
-    if not nd_pub and site_url and site_url.rstrip("/") != "https://example.com":
-        nd_pub = site_url.rstrip("/")
-    if not nd_pub and not any(x in nd_url for x in ("127.0.0.1", "localhost", "::1")):
-        nd_pub = nd_url
+    nd_pub = ""
+    if not standalone:
+        nd_url = _navidrome_url()
+        site_url = env_str("SITE_URL", "")
+        nd_pub = env_str("NAVIDROME_PUBLIC_URL", "")
+        if not nd_pub and site_url and site_url.rstrip("/") != "https://example.com":
+            nd_pub = site_url.rstrip("/")
+        if not nd_pub and not any(x in nd_url for x in ("127.0.0.1", "localhost", "::1")):
+            nd_pub = nd_url
     nc_pub = detect_nextcloud_public_url(storage) if nc_enabled else ""
 
     safe_storage = {
@@ -668,6 +894,8 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
 
     occ_profile_names = sorted(get_trusted_occ_profiles().keys())
     return JSONResponse({
+        "app_mode": get_app_mode(),
+        "app_version": get_app_version_info(),
         "nextcloud_enabled": nc_enabled,
         "navidrome_public_url": nd_pub,
         "nextcloud_public_url": nc_pub,
@@ -678,7 +906,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
         "is_admin": user["is_admin"],
         "debug_logging": is_debug_enabled(),
         "providers": providers_info,
-        "suggested_libraries": discover_navidrome_libraries() if user["is_admin"] else [],
+        "suggested_libraries": discover_navidrome_libraries() if (user["is_admin"] and not standalone) else [],
         "disk": disk,
         "playlist_state": get_playlist_state(uname),
         "user_profile": {
@@ -700,6 +928,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
 
 @router.post("/api/navidrome/reauth")
 def navidrome_reauth(username: str = Form(...), password: str = Form(...), user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
     target_user = username.strip()
     if target_user != user["username"] and not user["is_admin"]:
         raise HTTPException(status_code=403, detail="Cannot update another user's token")
@@ -736,7 +965,7 @@ def save_user_profile(
         kwargs["lb_token"] = lb_token.strip()
     update_user_profile(uname, **kwargs)
 
-    if service_active is not None:
+    if service_active is not None and not is_downloaders_only():
         want_active = service_active in ("1", "true", "on")
         ok, msg = _set_user_service_state(uname, want_active, is_admin_actor=user["is_admin"])
         if not ok:
@@ -748,6 +977,7 @@ def save_user_profile(
 
 @router.post("/api/user/activate")
 def activate_user_service(user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
     ok, msg = _set_user_service_state(user["username"], True, is_admin_actor=False)
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
@@ -756,17 +986,14 @@ def activate_user_service(user: dict = Depends(check_auth)) -> JSONResponse:
 
 @router.post("/api/user/deactivate")
 def deactivate_user_service(user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
     _, msg = _set_user_service_state(user["username"], False, is_admin_actor=user["is_admin"])
     return JSONResponse({"ok": True, "message": msg})
 
 
 @router.get("/api/user/storage/progress")
 def get_storage_progress(user: dict = Depends(check_auth)) -> JSONResponse:
-    with _STORAGE_PROGRESS_LOCK:
-        entry = _STORAGE_PROGRESS.get(user["username"])
-        if not entry:
-            return JSONResponse({"status": "idle", "step": "", "percent": 0, "detail": "", "completed": []})
-        return JSONResponse(dict(entry))
+    return JSONResponse(get_storage_progress_db(user["username"]))
 
 
 @router.post("/api/user/storage/confirm")
@@ -792,18 +1019,18 @@ def confirm_user_storage(
 
     def on_progress(step: str, pct: int, detail: str) -> None:
         with _STORAGE_PROGRESS_LOCK:
-            prev = _STORAGE_PROGRESS.get(uname, {}).get("step", "")
+            prev = str(get_storage_progress_db(uname).get("step") or "")
             if prev and prev != step and prev not in ("done", "error") and prev not in completed_steps:
                 completed_steps.append(prev)
             st_flag = "done" if step == "done" else ("error" if step == "error" else "running")
-            _STORAGE_PROGRESS[uname] = {
+            set_storage_progress_db(uname, {
                 "status": st_flag,
                 "step": step,
                 "percent": pct,
                 "detail": detail,
                 "completed": list(completed_steps),
                 "updated_at": time.time(),
-            }
+            })
 
     on_progress("validating", 10, "Starting storage verification...")
     ok, msg = confirm_and_setup_user_storage(
@@ -826,6 +1053,74 @@ def confirm_user_storage(
 
 
 # --- Provider Web Auth ---
+
+def _check_search_rate_limit(username: str) -> None:
+    now = time.monotonic()
+    with _SEARCH_RATE_LOCK:
+        _prune_rate_map(_SEARCH_USER_HITS, now, 60.0)
+        dq = _SEARCH_USER_HITS.setdefault(username, collections.deque())
+        while dq and now - dq[0] > 60.0:
+            dq.popleft()
+        if len(dq) >= 30:
+            raise HTTPException(status_code=429, detail="Too many search requests. Please wait a moment.")
+        dq.append(now)
+
+
+@router.get("/api/providers/{provider}/search")
+def provider_search(
+    provider: str,
+    q: str = "",
+    type: str = "track",
+    limit: int = 20,
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    pname = (provider or "").strip().lower()
+    if pname not in ("yadal", "yamdl", "gamdl"):
+        raise HTTPException(status_code=400, detail="Unknown provider")
+    q_clean = (q or "").strip()
+    if len(q_clean) < 2 or len(q_clean) > 200:
+        raise HTTPException(status_code=400, detail="Search query must be 2..200 characters")
+    stype = (type or "track").strip().lower()
+    if stype not in ("track", "album"):
+        raise HTTPException(status_code=400, detail="Search type must be 'track' or 'album'")
+    lim = max(1, min(int(limit), 50))
+    _check_search_rate_limit(user["username"])
+
+    prov = get_provider(pname)
+    if not prov:
+        raise HTTPException(status_code=404, detail="Provider not found")
+    try:
+        raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    except Exception as exc:
+        log_msg(f"Search failed ({pname}): {exc}", level="WARN", user=user["username"])
+        raise HTTPException(status_code=502, detail=f"{pname} search failed")
+
+    allowed_hosts = _ALLOWED_SEARCH_HOSTS[pname]
+    safe_results: list[dict] = []
+    for item in raw_results:
+        url = str(item.get("url") or "").strip()
+        sp = urlsplit(url)
+        if sp.scheme != "https" or (sp.hostname or "").lower() not in allowed_hosts:
+            continue
+        safe_results.append({
+            "provider": pname,
+            "kind": stype,
+            "artist": str(item.get("artist") or "")[:200],
+            "album": str(item.get("album") or "")[:200],
+            "title": str(item.get("title") or "")[:200],
+            "year": str(item.get("year") or "")[:4],
+            "url": url,
+        })
+    return JSONResponse({
+        "ok": True,
+        "provider": pname,
+        "type": stype,
+        "query": q_clean,
+        "results": safe_results,
+    })
+
 
 @router.post("/api/providers/yadal/auth/start")
 def yadal_auth_start(user: dict = Depends(check_auth)) -> JSONResponse:
@@ -869,11 +1164,17 @@ def gamdl_auth_status(user: dict = Depends(check_auth)) -> JSONResponse:
 
 def _resolve_public_base_url(request: Request) -> str:
     site = env_str("SITE_URL", "").rstrip("/")
-    prefix = (request.headers.get("x-forwarded-prefix") or "").rstrip("/")
+    prefix = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/")
+    if prefix and not _PREFIX_RE.fullmatch(prefix):
+        prefix = ""
     if site and site != "https://example.com":
         return f"{site}{prefix}" if prefix and not site.endswith(prefix) else site
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = "https"
     host = (request.headers.get("host") or request.url.netloc).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", host):
+        host = request.url.netloc
     return f"{proto}://{host}{prefix}"
 
 
@@ -926,6 +1227,7 @@ def gamdl_pair_start(request: Request, user: dict = Depends(check_auth)) -> JSON
 async def gamdl_auth_import(request: Request, file: UploadFile = File(...)) -> JSONResponse:
     pair_tok = (request.headers.get("x-pairing-token") or "").strip()
     if pair_tok:
+        _check_pairing_rate_limit(_client_ip(request))
         target_user = gamdl_mod.consume_pairing_token(pair_tok)
         if not target_user:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired pairing token")
@@ -946,6 +1248,101 @@ async def gamdl_auth_import(request: Request, file: UploadFile = File(...)) -> J
 def gamdl_auth_verify(user: dict = Depends(check_auth)) -> JSONResponse:
     res = gamdl_mod.verify_auth_snapshot(user["username"])
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+# --- ListenBrainz Warm-Up (isolated background thread) ---
+
+@router.post("/api/lb/warmup/start")
+def lb_warmup_start(
+    text: str = Form(""),
+    source: str = Form("text"),
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    require_full_mode()
+    items = parse_text_tracks(text)
+    if not items:
+        raise HTTPException(status_code=400, detail="No valid 'Artist - Title' lines found.")
+    try:
+        job = enqueue_warmup_job(user["username"], source.strip() or "text", items)
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return JSONResponse({"ok": True, "job": job})
+
+
+@router.post("/api/lb/warmup/upload")
+async def lb_warmup_upload(
+    file: UploadFile = File(...),
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    require_full_mode()
+    raw = await file.read(LB_WARMUP_MAX_BYTES + 1)
+    if len(raw) > LB_WARMUP_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Playlist file exceeds 5 MB limit.")
+    try:
+        items = parse_playlist_bytes(file.filename or "playlist.txt", raw)
+        job = enqueue_warmup_job(user["username"], "file", items)
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return JSONResponse({"ok": True, "job": job})
+
+
+@router.get("/api/lb/warmup/favorites/{source}")
+def lb_warmup_preview_favorites(source: str, user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
+    try:
+        items = fetch_lb_favorites(source, user["username"])
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        log_msg(f"LB warm-up favorites fetch failed ({source}): {exc}", level="WARN", user=user["username"])
+        raise HTTPException(status_code=502, detail=f"Failed to fetch favorites from {source}")
+    return JSONResponse({"ok": True, "source": source, "count": len(items), "items": items[:500]})
+
+
+@router.post("/api/lb/warmup/favorites/{source}/start")
+def lb_warmup_start_favorites(source: str, user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
+    try:
+        items = fetch_lb_favorites(source, user["username"])
+        job = enqueue_warmup_job(user["username"], f"fav:{source}", items)
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return JSONResponse({"ok": True, "job": job})
+
+
+@router.get("/api/lb/warmup/jobs")
+def lb_warmup_jobs(all: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
+    uname = None if (all == 1 and user["is_admin"]) else user["username"]
+    return JSONResponse({"jobs": list_warmup_jobs(username=uname, limit=20)})
+
+
+@router.post("/api/lb/warmup/jobs/{job_id}/cancel")
+def lb_warmup_cancel(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
+    try:
+        ok = cancel_warmup_job(job_id, user["username"], is_admin=bool(user["is_admin"]))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    if not ok:
+        raise HTTPException(status_code=404, detail="Warm-up job not found or already finished")
+    return JSONResponse({"ok": True})
 
 
 # --- Logs & Queue ---
@@ -996,6 +1393,7 @@ def _enqueue_checked(username: str, job_type: str, payload: dict) -> str:
 
 @router.post("/api/rebuild")
 def rebuild(init: int = 0, dry_run: int = 0, no_download: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
     job_id = _enqueue_checked(user["username"], "discovery_run", {"init": init == 1, "dry_run": dry_run == 1, "no_download": no_download == 1})
     u_obj = get_user(user["username"]) or {}
     with lang_context(u_obj.get("ui_lang") or None):
@@ -1039,6 +1437,117 @@ def media_download(
         {"url": normalized_url, "target": target, "provider": chosen_prov, "folder_name": folder_name.strip()},
     )
     return JSONResponse({"ok": True, "job_id": job_id, "target": target, "provider": chosen_prov})
+
+
+@router.get("/api/jobs")
+def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_auth)) -> JSONResponse:
+    cleanup_expired_zip_jobs(ZIP_ROOT)
+    lim = max(1, min(int(limit), 100))
+    show_all = (all == 1 and bool(user.get("is_admin")))
+    uname = user["username"]
+    now = time.time()
+
+    conn = get_conn()
+    try:
+        q_rows = conn.execute(
+            "SELECT job_id FROM jobs_queue WHERE status='queued' ORDER BY created_at ASC"
+        ).fetchall()
+        queue_pos_map = {str(r["job_id"]): idx + 1 for idx, r in enumerate(q_rows)}
+        queue_total = len(q_rows)
+    finally:
+        conn.close()
+
+    rows = list_jobs(username=None if show_all else uname, limit=lim)
+    out: list[dict] = []
+    for r in rows:
+        st = str(r.get("status") or "")
+        payload = json.loads(r.get("payload_json") or "{}")
+        res = json.loads(r.get("result_json") or "{}")
+        jtype = str(r.get("job_type") or "")
+        created_at = float(r.get("created_at") or 0.0)
+        finished_at = float(r.get("finished_at") or 0.0)
+        is_active = st in ("queued", "running", "ready", "downloading", "done_scan_failed")
+        is_recent = (now - (finished_at or created_at)) < (900 if payload.get("target") == "zip" else 1800)
+        if not (is_active or is_recent):
+            continue
+
+        jid = str(r["job_id"])
+        pct = float(r.get("progress_pct") or 0.0)
+        if st in ("done", "ready", "downloaded", "done_scan_failed"):
+            pct = 100.0
+        can_ticket = st in ("ready", "downloading") and (str(r.get("username")) == uname or bool(user.get("is_admin")))
+        out.append({
+            "job_id": jid,
+            "username": str(r.get("username") or ""),
+            "job_type": jtype,
+            "provider": str(payload.get("provider") or ""),
+            "target": str(payload.get("target") or payload.get("scope") or ""),
+            "status": st,
+            "progress_pct": round(max(0.0, min(100.0, pct)), 1),
+            "progress_stage": str(r.get("progress_stage") or st),
+            "progress_detail": str(r.get("progress_detail") or ""),
+            "queue_pos": queue_pos_map.get(jid, 0),
+            "queue_total": queue_total,
+            "zip_filename": res.get("zip_filename"),
+            "download_ticket": res.get("ticket") if can_ticket else None,
+            "error": str(r.get("error") or ""),
+            "scan_failed": bool(res.get("scan_failed")),
+            "scope": str(res.get("scope") or payload.get("scope") or ""),
+            "can_cancel": st == "queued",
+            "created_at": created_at,
+            "started_at": float(r.get("started_at") or 0.0),
+            "finished_at": finished_at,
+        })
+
+    if not is_downloaders_only():
+        for wj in list_warmup_jobs(username=None if show_all else uname, limit=10):
+            w_active = wj["status"] in ("queued", "running")
+            w_recent = (now - (wj.get("finished_at") or wj.get("created_at") or 0.0)) < 1800
+            if not (w_active or w_recent):
+                continue
+            wj["queue_pos"] = 0
+            wj["queue_total"] = 0
+            wj["target"] = wj.get("source") or ""
+            wj["provider"] = "listenbrainz"
+            wj["can_cancel"] = wj["status"] in ("queued", "running")
+            out.append(wj)
+
+    out.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
+    return JSONResponse({"jobs": out[:lim], "queue_len": queue_total})
+
+
+@router.post("/api/jobs/{job_id}/cancel")
+def cancel_any_job(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
+    jid = (job_id or "").strip()
+    if jid.startswith("lbw_"):
+        if is_downloaders_only():
+            raise HTTPException(status_code=409, detail=tr("standalone_disabled"))
+        try:
+            ok = cancel_warmup_job(jid, user["username"], is_admin=bool(user["is_admin"]))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        if not ok:
+            raise HTTPException(status_code=404, detail="Warm-up job not found or already finished")
+        return JSONResponse({"ok": True})
+
+    if not _JOB_ID_RE.match(jid):
+        raise HTTPException(status_code=400, detail="Invalid job_id")
+    with db_tx() as conn:
+        row = conn.execute("SELECT username, status FROM jobs_queue WHERE job_id=?", (jid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if str(row["username"]) != user["username"] and not user["is_admin"]:
+            raise HTTPException(status_code=403, detail="Cannot cancel another user's job")
+        st = str(row["status"])
+        if st == "running":
+            raise HTTPException(status_code=409, detail="Running main-queue job cannot be cancelled mid-operation")
+        if st != "queued":
+            raise HTTPException(status_code=409, detail=f"Job is already '{st}'")
+        conn.execute(
+            "UPDATE jobs_queue SET status='cancelled', progress_stage='cancelled', finished_at=? WHERE job_id=?",
+            (time.time(), jid),
+        )
+    return JSONResponse({"ok": True})
 
 
 @router.get("/api/tidal/jobs")
@@ -1169,7 +1678,8 @@ def _sync_navidrome_users_into_db(nd_token: str) -> None:
 
 @router.get("/api/admin/overview")
 def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
-    _sync_navidrome_users_into_db(admin.get("nd_token") or "")
+    if not is_downloaders_only():
+        _sync_navidrome_users_into_db(admin.get("nd_token") or "")
 
     users_list = []
     for u in list_users():
@@ -1195,6 +1705,7 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
     glob_nc_en = (glob_nc_raw == "1") if glob_nc_raw != "" else env_bool("NEXTCLOUD_ENABLED", False)
     glob_occ_cmd = get_setting("global_nc_occ_cmd", "") or env_str("NEXTCLOUD_OCC_CMD", "")
     return JSONResponse({
+        "app_mode": get_app_mode(),
         "users": users_list,
         "jobs": list_jobs(limit=25),
         "disk": disk,
@@ -1240,6 +1751,7 @@ def admin_save_global_nextcloud(
     set_setting("global_nc_enabled", en_val)
     set_setting("global_nc_occ_cmd", cmd_val)
     set_setting("nc_occ_profiles", json.dumps(clean_profs, ensure_ascii=False))
+    invalidate_nc_url_cache()
     with contextlib.suppress(OSError):
         _update_env_keys({"NEXTCLOUD_ENABLED": en_val, "NEXTCLOUD_OCC_CMD": cmd_val})
     log_msg(f"Admin updated global Nextcloud OCC (enabled={en_val}, profiles={len(clean_profs)})")
@@ -1360,6 +1872,8 @@ def admin_update_user(
             if nc_updates:
                 upsert_user_storage(target, conn=conn, **nc_updates)
 
+    if nc_fields_given or validated_storage is not None:
+        invalidate_nc_url_cache()
     log_msg(f"Admin updated user config for '{target}'")
     return JSONResponse({"ok": True})
 
@@ -1373,14 +1887,19 @@ def toggle_debug(enabled: str = Form(...), _: dict = Depends(check_admin)) -> JS
 
 
 @router.get("/api/debug/diagnostics")
-def debug_diagnostics(_: dict = Depends(check_admin)) -> JSONResponse:
+def debug_diagnostics(admin: dict = Depends(check_admin)) -> JSONResponse:
+    adm_st = get_user_storage(admin["username"])
+    nc_diag_url = detect_nextcloud_public_url(adm_st, force_refresh=True) if adm_st.get("nextcloud_enabled") else "(disabled)"
     lines = [
         f"=== Daily Discovery Diagnostics ({time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}) ===",
+        f"App version: {get_app_version_info()}",
+        f"App mode: {get_app_mode()}",
         f"Python: {os.sys.version.split()[0]}",
         f"Debug logging: {is_debug_enabled()}",
         f"MB cache entries: {count_mb_cache()}",
         f"Lock state: {get_lock_info(LOCK_FILE)}",
         f"Worker state: {get_worker_status()}",
+        f"Nextcloud public URL (admin): {nc_diag_url or '(not detected)'}",
     ]
     for p in get_all_providers():
         lines.append(f"Provider {p.name}: available={p.is_available()}")

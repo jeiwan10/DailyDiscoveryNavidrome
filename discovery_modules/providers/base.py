@@ -204,6 +204,26 @@ def move_file_unique_atomic(src: Path, dst_dir: Path, base_stem: str, suffix: st
                 raise
 
 
+_NORM_VER_KW = (
+    r"(?:feat\.?|ft\.?|featuring|remaster(?:ed)?|mix|remix|version|edit|live|"
+    r"acoustic|instrumental|deluxe|radio|mono|stereo|explicit|clean|demo|dub|extended|single|album)"
+)
+_NORM_PAREN_RE = re.compile(rf"[\(\[][^\)\]]*\b{_NORM_VER_KW}\b[^\)\]]*[\)\]]", re.IGNORECASE)
+_NORM_DASH_RE = re.compile(rf"\s+-\s+.*\b{_NORM_VER_KW}\b.*$", re.IGNORECASE)
+_NORM_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\b.*$", re.IGNORECASE)
+
+
+def normalize_text(text: str) -> str:
+    val = (text or "").strip()
+    if not val:
+        return ""
+    val = _NORM_PAREN_RE.sub("", val)
+    val = _NORM_DASH_RE.sub("", val)
+    val = _NORM_FEAT_RE.sub("", val)
+    cleaned = "".join(ch if ch.isalnum() else " " for ch in val.casefold())
+    return " ".join(cleaned.split())
+
+
 def is_valid_audio_file(path: Path) -> bool:
     try:
         return path.is_file() and not path.is_symlink() and path.suffix.lower() in AUDIO_EXTS and path.stat().st_size > 0
@@ -330,3 +350,13 @@ class BaseProvider(ABC):
         folder_name: str = "",
     ) -> tuple[bool, str]:
         ...
+
+    def search(
+        self,
+        query: str,
+        username: str,
+        *,
+        search_type: str = "track",
+        limit: int = 20,
+    ) -> list[dict]:
+        return []
