@@ -189,6 +189,79 @@ def validate_auth_snapshot(raw_bytes: bytes) -> tuple[bool, str, dict]:
         return False, "gamdl SDK rejected the apple-auth.json snapshot.", {}
 
 
+def _extract_storefront_from_raw(raw_bytes: bytes) -> str:
+    try:
+        import plistlib
+        doc = json.loads(raw_bytes.decode("utf-8"))
+        files = doc.get("files") or {}
+        b64_plist = files.get("store-account-session.plist")
+        if b64_plist:
+            pl = plistlib.loads(base64.b64decode(b64_plist))
+            for k in ("countryCode", "accountCountry", "storefrontCountryCode", "isoCountryCode"):
+                v = pl.get(k)
+                if isinstance(v, str) and re.fullmatch(r"[A-Za-z]{2}", v.strip()):
+                    return v.strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def get_user_gamdl_storefront(username: str, requested_storefront: str = "") -> str:
+    from discovery_modules.db import get_setting, set_setting
+    req = (requested_storefront or "").strip().lower()
+    if req and req != "auto":
+        if re.fullmatch(r"[a-z]{2}", req):
+            if username:
+                set_setting(f"gamdl_storefront_manual:{username}", req)
+            return req
+    if username:
+        manual = get_setting(f"gamdl_storefront_manual:{username}", "").strip().lower()
+        if manual and re.fullmatch(r"[a-z]{2}", manual):
+            return manual
+        detected = get_setting(f"gamdl_storefront:{username}", "").strip().lower()
+        if detected and re.fullmatch(r"[a-z]{2}", detected):
+            return detected
+    env_sf = env_str("GAMDL_STOREFRONT", "").strip().lower()
+    if env_sf and re.fullmatch(r"[a-z]{2}", env_sf):
+        return env_sf
+    tidal_cc = env_str("TIDAL_COUNTRY", "").strip().lower()
+    if tidal_cc and re.fullmatch(r"[a-z]{2}", tidal_cc):
+        return tidal_cc
+    return "us"
+
+
+def _expand_numeral_variants(q: str) -> list[str]:
+    variants = [q]
+    for arab, rom in [("2", "ii"), ("3", "iii"), ("1", "i"), ("4", "iv"), ("5", "v")]:
+        pat_arab = rf"\b{arab}\b"
+        if re.search(pat_arab, q, re.I):
+            variants.append(re.sub(pat_arab, rom, q, flags=re.I))
+        pat_rom = rf"\b{rom}\b"
+        if re.search(pat_rom, q, re.I):
+            variants.append(re.sub(pat_rom, arab, q, flags=re.I))
+    seen = set()
+    out = []
+    for v in variants:
+        clean_v = " ".join(v.split())
+        if clean_v.lower() not in seen:
+            seen.add(clean_v.lower())
+            out.append(clean_v)
+    return out
+
+
+def _relaxed_query_variants(q: str) -> list[str]:
+    words = q.split()
+    if len(words) < 3:
+        return []
+    relaxed = []
+    if len(words) == 3:
+        relaxed.append(f"{words[1]} {words[2]}")
+        relaxed.append(f"{words[0]} {words[1]}")
+    elif len(words) >= 4:
+        relaxed.append(" ".join(words[1:]))
+        relaxed.append(" ".join(words[:-1]))
+    return [r for r in relaxed if r.strip()]
+
 def import_auth_snapshot(username: str, raw_bytes: bytes) -> dict:
     """Validate offline and store apple-auth.json encrypted in state/users/<user>/."""
     ok, msg, meta = validate_auth_snapshot(raw_bytes)
@@ -197,6 +270,10 @@ def import_auth_snapshot(username: str, raw_bytes: bytes) -> dict:
     enc_p = _enc_auth_path(username)
     with _gamdl_auth_lock(username):
         write_encrypted_bytes(enc_p, raw_bytes, username=username)
+    sf_extracted = _extract_storefront_from_raw(raw_bytes)
+    if sf_extracted:
+        from discovery_modules.db import set_setting
+        set_setting(f"gamdl_storefront:{username}", sf_extracted)
     log_msg("[gamdl] Imported and encrypted apple-auth.json snapshot", user=username)
     return {
         "ok": True,
@@ -247,6 +324,9 @@ def verify_auth_snapshot(username: str) -> dict:
         with _gamdl_auth_lock(username):
             with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=True) as auth_tmp:
                 res = asyncio.run(_check(auth_tmp))
+        if res.get("storefront"):
+            from discovery_modules.db import set_setting
+            set_setting(f"gamdl_storefront:{username}", str(res["storefront"]).strip().lower())
         log_msg(
             f"[gamdl] Session verified (subscription={res['active_subscription']}, storefront={res['storefront']})",
             user=username,
@@ -441,6 +521,9 @@ def start_api_auth(
                 return
             with _gamdl_auth_lock(username):
                 write_encrypted_bytes(enc_p, new_bytes, username=username)
+            if storefront:
+                from discovery_modules.db import set_setting
+                set_setting(f"gamdl_storefront:{username}", storefront.strip().lower())
             state["ok"] = True
             state["step"] = "done"
             state["storefront"] = storefront
@@ -635,28 +718,66 @@ class GamdlProvider(BaseProvider):
         *,
         search_type: str = "track",
         limit: int = 20,
+        storefront: str = "",
     ) -> list[dict]:
         q = (query or "").strip()
         if not q:
             return []
         stype = "album" if search_type == "album" else "track"
         lim = max(1, min(int(limit), 50))
-        country = env_str("GAMDL_STOREFRONT", env_str("TIDAL_COUNTRY", "US")).strip().lower()
-        if not re.fullmatch(r"[a-z]{2}", country):
-            country = "us"
-        params = {
-            "term": q,
-            "media": "music",
-            "entity": "album" if stype == "album" else "song",
-            "country": country,
-            "limit": lim,
-        }
-        req_url = f"https://itunes.apple.com/search?{urlencode(params)}"
-        try:
-            with urllib.request.urlopen(req_url, timeout=12) as resp:
-                items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
-        except Exception as exc:
-            raise RuntimeError(f"Apple Music (iTunes Search) request failed: {exc}")
+        country = get_user_gamdl_storefront(username, storefront)
+
+        def _do_fetch(term_str: str) -> list[dict]:
+            params = {
+                "term": term_str,
+                "media": "music",
+                "entity": "album" if stype == "album" else "song",
+                "country": country,
+                "limit": lim,
+            }
+            req_url = f"https://itunes.apple.com/search?{urlencode(params)}"
+            try:
+                with urllib.request.urlopen(req_url, timeout=12) as resp:
+                    return json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
+            except Exception:
+                return []
+
+        seen_ids = set()
+        items = []
+
+        # 1. Collect from all numeral variants (e.g. confessions 2 AND confessions ii)
+        for cand in _expand_numeral_variants(q):
+            for it in _do_fetch(cand):
+                iid = it.get("collectionId" if stype == "album" else "trackId")
+                if iid and iid not in seen_ids:
+                    seen_ids.add(iid)
+                    items.append(it)
+
+        # 2. For multi-word queries (>=3 words), also query relaxed bigrams (e.g. "долина умерла")
+        if len(q.split()) >= 3:
+            for rel in _relaxed_query_variants(q):
+                for it in _do_fetch(rel):
+                    iid = it.get("collectionId" if stype == "album" else "trackId")
+                    if iid and iid not in seen_ids:
+                        seen_ids.add(iid)
+                        items.append(it)
+
+        # 3. Score candidates by token overlap so exact/title matches rank highest
+        q_tokens = set(re.findall(r"\w+", q.lower()))
+        for arab, rom in [("2", "ii"), ("3", "iii"), ("1", "i"), ("4", "iv"), ("5", "v")]:
+            if arab in q_tokens: q_tokens.add(rom)
+            if rom in q_tokens: q_tokens.add(arab)
+
+        def _item_score(it: dict) -> tuple:
+            a = str(it.get("artistName") or "").lower()
+            t = str(it.get("trackName") or it.get("collectionName") or "").lower()
+            text = f"{a} {t}"
+            matched = sum(1 for tok in q_tokens if tok in text)
+            exact_title = 1 if q.lower() in t else 0
+            return (matched, exact_title, -len(t))
+
+        items.sort(key=_item_score, reverse=True)
+
         results: list[dict] = []
         for it in items[:lim]:
             if not isinstance(it, dict):
@@ -677,24 +798,42 @@ class GamdlProvider(BaseProvider):
             })
         return results
 
-    def _itunes_fallback_url(self, artist: str, title: str) -> str | None:
-        url = f"https://itunes.apple.com/search?{urlencode({'term': f'{artist} {title}', 'entity': 'song', 'limit': 5})}"
-        try:
-            with urllib.request.urlopen(url, timeout=10) as resp:
-                items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
-            ta, tt = normalize(artist), normalize(title)
-            for it in items:
-                if tt in normalize(it.get("trackName") or "") and ta in normalize(it.get("artistName") or ""):
-                    return it.get("trackViewUrl")
-        except Exception:
-            pass
+    def _itunes_fallback_url(self, artist: str, title: str, username: str = "") -> str | None:
+        country = get_user_gamdl_storefront(username)
+        ta, tt = normalize(artist), normalize(title)
+        clean_q = f"{artist} {title}".strip()
+
+        for cand in _expand_numeral_variants(clean_q):
+            url = f"https://itunes.apple.com/search?{urlencode({'term': cand, 'entity': 'song', 'country': country, 'limit': 5})}"
+            try:
+                with urllib.request.urlopen(url, timeout=10) as resp:
+                    items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
+                for it in items:
+                    it_title = normalize(it.get("trackName") or "")
+                    it_artist = normalize(it.get("artistName") or "")
+                    if (tt in it_title or it_title in tt) and (ta in it_artist or it_artist in ta):
+                        return it.get("trackViewUrl")
+            except Exception:
+                pass
+
+        for rel in _relaxed_query_variants(clean_q):
+            url = f"https://itunes.apple.com/search?{urlencode({'term': rel, 'entity': 'song', 'country': country, 'limit': 5})}"
+            try:
+                with urllib.request.urlopen(url, timeout=10) as resp:
+                    items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
+                for it in items:
+                    v_url = it.get("trackViewUrl")
+                    if v_url:
+                        return v_url
+            except Exception:
+                pass
         return None
 
     def download_track(self, query: TrackQuery, outdir: Path, username: str, *, dry_run: bool = False) -> DownloadResult:
         enc_p = _enc_auth_path(username)
         if not enc_p.is_file():
             return DownloadResult(ok=False, failed=True, provider=self.name, error="Apple auth not configured")
-        target_arg = f"isrc:{query.isrcs[0]}" if query.isrcs else self._itunes_fallback_url(query.artist, query.title)
+        target_arg = f"isrc:{query.isrcs[0]}" if query.isrcs else self._itunes_fallback_url(query.artist, query.title, username=username)
         if not target_arg:
             return DownloadResult(ok=False, not_found=True, provider=self.name)
         outdir.mkdir(parents=True, exist_ok=True)

@@ -177,7 +177,52 @@ textarea.input-retro { resize: vertical; line-height: 1.35; }
 table.admin-tbl { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 10px; }
 table.admin-tbl th, table.admin-tbl td { border: 1px solid #aaa; padding: 4px 6px; text-align: left; vertical-align: middle; }
 table.admin-tbl th { background: #ded9cd; }
-table.search-tbl td { word-break: break-word; }
+table.search-tbl {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+table.search-tbl th:nth-child(1), table.search-tbl td:nth-child(1) {
+  width: auto;
+  min-width: 120px;
+}
+table.search-tbl th:nth-child(2), table.search-tbl td:nth-child(2) {
+  width: 52px;
+  text-align: center;
+  white-space: nowrap;
+}
+table.search-tbl th:nth-child(3), table.search-tbl td:nth-child(3) {
+  width: 38px;
+  text-align: center;
+  white-space: nowrap;
+}
+table.search-tbl th:nth-child(4), table.search-tbl td:nth-child(4) {
+  width: 82px;
+  text-align: center;
+  white-space: nowrap;
+}
+.search-item-cell {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: thin;
+  padding-bottom: 2px;
+}
+.search-item-cell::-webkit-scrollbar {
+  height: 4px;
+}
+.search-item-cell::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.45);
+  border-radius: 4px;
+}
+.btn-search-dl {
+  padding: 3px 8px !important;
+  font-size: 11px !important;
+  white-space: nowrap !important;
+  width: 100% !important;
+}
 
 /* Storage Setup Progress Box */
 .storage-progress-box {

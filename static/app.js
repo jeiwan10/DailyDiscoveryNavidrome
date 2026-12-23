@@ -38,6 +38,8 @@ const I18N = {
     dl_advanced_title: "Advanced: Search in service",
     lbl_search_provider: "Search service:",
     lbl_search_type: "Type:",
+    lbl_search_storefront: "Catalog region:",
+    opt_storefront_auto: "Profile / Auto",
     opt_search_track: "Track",
     opt_search_album: "Album",
     lbl_search_query: "Query:",
@@ -259,6 +261,8 @@ const I18N = {
     dl_advanced_title: "Дополнительно: поиск по сервису",
     lbl_search_provider: "Сервис поиска:",
     lbl_search_type: "Тип:",
+    lbl_search_storefront: "Регион каталога:",
+    opt_storefront_auto: "Профиль / Авто",
     opt_search_track: "Трек",
     opt_search_album: "Альбом",
     lbl_search_query: "Запрос:",
@@ -1042,6 +1046,12 @@ async function loadConfig(opts = {}) {
         anyProvAuth = true;
       }
       overviewEl.appendChild(makeBadge(`${p.name}: ${p.authenticated ? "OK" : "NO"}`, Boolean(p.authenticated)));
+      if (p.name === "gamdl" && p.storefront) {
+        const optAuto = document.getElementById("opt-storefront-auto");
+        if (optAuto) {
+          optAuto.textContent = `${t("opt_storefront_auto")} (${p.storefront.toUpperCase()})`;
+        }
+      }
 
       const lineEl = document.getElementById(p.name + "-status-line");
       if (lineEl) {
@@ -1293,6 +1303,15 @@ async function loadWarmupJobs() {
 }
 
 // --- Search inside Downloader Advanced Block ---
+function syncSearchStorefrontVisibility() {
+  const pSel = document.getElementById("search-provider");
+  const sfRow = document.getElementById("search-storefront-row");
+  if (pSel && sfRow) {
+    sfRow.style.display = (pSel.value === "gamdl") ? "" : "none";
+  }
+}
+document.getElementById("search-provider")?.addEventListener("change", syncSearchStorefrontVisibility);
+
 document.getElementById("searchForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const provider = document.getElementById("search-provider").value;
@@ -1311,7 +1330,9 @@ document.getElementById("searchForm").addEventListener("submit", async (e) => {
   tbody.replaceChildren();
 
   try {
-    const url = `./api/providers/${encodeURIComponent(provider)}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(stype)}&limit=20`;
+    const sfVal = document.getElementById("search-storefront")?.value || "";
+    const sfQuery = (provider === "gamdl" && sfVal && sfVal !== "auto") ? `&storefront=${encodeURIComponent(sfVal)}` : "";
+    const url = `./api/providers/${encodeURIComponent(provider)}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(stype)}&limit=20${sfQuery}`;
     const res = await apiFetch(url);
     if (handleUnauthorized(res)) return;
     const d = await res.json().catch(() => ({}));
@@ -1329,7 +1350,11 @@ document.getElementById("searchForm").addEventListener("submit", async (e) => {
       const tr = document.createElement("tr");
       const label = [it.artist, it.album, it.title].filter(Boolean).join(" - ");
       const tdName = document.createElement("td");
-      tdName.textContent = label || it.url;
+      const scrollCell = document.createElement("div");
+      scrollCell.className = "search-item-cell";
+      scrollCell.textContent = label || it.url;
+      scrollCell.title = label || it.url;
+      tdName.appendChild(scrollCell);
 
       const tdYear = document.createElement("td");
       tdYear.textContent = it.year || "-";
@@ -1348,7 +1373,7 @@ document.getElementById("searchForm").addEventListener("submit", async (e) => {
       const tdBtn = document.createElement("td");
       const dlBtn = document.createElement("button");
       dlBtn.type = "button";
-      dlBtn.className = "btn-retro btn-primary";
+      dlBtn.className = "btn-retro btn-primary btn-search-dl";
       dlBtn.textContent = t("col_dl");
       dlBtn.addEventListener("click", () => {
         document.getElementById("dl-provider").value = it.provider || provider;

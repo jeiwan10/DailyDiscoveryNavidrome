@@ -936,7 +936,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             st = p.get_auth_status(uname)
         except Exception as exc:
             st = {"authenticated": False, "expired": False, "detail": f"err: {exc}"}
-        providers_info.append({
+        p_item = {
             "name": p.name,
             "display_name": p.display_name,
             "repo_url": p.repo_url,
@@ -945,7 +945,11 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             "authenticated": bool(st.get("authenticated", False)),
             "expired": bool(st.get("expired", False)),
             "detail": st.get("detail", ""),
-        })
+        }
+        if p.name == "gamdl":
+            from discovery_modules.providers.gamdl import get_user_gamdl_storefront
+            p_item["storefront"] = get_user_gamdl_storefront(uname)
+        providers_info.append(p_item)
 
     disk = None
     if user["is_admin"] or quota_gb <= 0:
@@ -1216,6 +1220,7 @@ def provider_search(
     q: str = "",
     type: str = "track",
     limit: int = 20,
+    storefront: str = "",
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     pname = (provider or "").strip().lower()
@@ -1234,7 +1239,10 @@ def provider_search(
     if not prov:
         raise HTTPException(status_code=404, detail="Provider not found")
     try:
-        raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim)
+        if pname == "gamdl":
+            raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim, storefront=storefront.strip())
+        else:
+            raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim)
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
     except Exception as exc:
