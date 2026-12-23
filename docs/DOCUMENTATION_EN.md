@@ -13,51 +13,51 @@ Daily Discovery orchestrates local Subsonic/Navidrome libraries, ListenBrainz co
 
 ```mermaid
 flowchart TB
-    subgraph ClientLayer [Client & Network Layer]
-        Browser[Desktop / Mobile Browser]
-        Proxy[Nginx Reverse Proxy / SSL Termination]
+    subgraph ClientLayer ["Client & Network Layer"]
+        Browser["Desktop / Mobile Browser"]
+        Proxy["Nginx Reverse Proxy / SSL Termination"]
     end
 
-    subgraph ServiceLayer [Application Runtime (/opt/daily_discovery)]
-        FastAPI[FastAPI Web Portal / web_panel.py :8765]
-        WorkerThread[Background Task Worker / dd-worker]
-        WarmupThread[ListenBrainz Warm-Up Thread / dd-lb-warmup]
-        TimerCron[Systemd Timer *:0/20 & Weekly Cron]
+    subgraph ServiceLayer ["Application Runtime (/opt/daily_discovery)"]
+        FastAPI["FastAPI Web Portal / web_panel.py :8765"]
+        WorkerThread["Background Task Worker / dd-worker"]
+        WarmupThread["ListenBrainz Warm-Up Thread / dd-lb-warmup"]
+        TimerCron["Systemd Timer *:0/20 & Weekly Cron"]
     end
 
-    subgraph StorageLayer [Persistence & Execution Enclaves]
-        SQLite[(SQLite WAL Database / daily_discovery.db)]
-        RAMFS[Ephemeral Encrypted Enclave / /dev/shm 0700]
-        MusicStorage[Music Library Storage / 1775 Sticky Bit]
+    subgraph StorageLayer ["Persistence & Execution Enclaves"]
+        SQLite[("SQLite WAL Database / daily_discovery.db")]
+        RAMFS["Ephemeral Encrypted Enclave / /dev/shm 0700"]
+        MusicStorage["Music Library Storage / 1775 Sticky Bit"]
     end
 
-    subgraph ExternalServices [External Integrations]
-        Navidrome[Navidrome Server / Subsonic REST API]
-        ListenBrainz[ListenBrainz API / cf & submit-listens]
-        MusicBrainz[MusicBrainz Web Service / WS2]
-        Nextcloud[Nextcloud Instance / occ files:scan]
-        Downloaders[CLI Adapters / yadal, yamdl, gamdl]
+    subgraph ExternalServices ["External Integrations"]
+        Navidrome["Navidrome Server / Subsonic REST API"]
+        ListenBrainz["ListenBrainz API / cf & submit-listens"]
+        MusicBrainz["MusicBrainz Web Service / WS2"]
+        Nextcloud["Nextcloud Instance / occ files:scan"]
+        Downloaders["CLI Adapters / yadal, yamdl, gamdl"]
     end
 
-    Browser -->|HTTPS| Proxy
-    Proxy -->|HTTP + Rate Limits| FastAPI
-    FastAPI -->|SSO / JWT Verify| Navidrome
-    FastAPI -->|Enqueue Jobs / Queries| SQLite
-    FastAPI -->|Wake Worker| WorkerThread
-    FastAPI -->|Wake Warm-Up| WarmupThread
+    Browser -->|"HTTPS"| Proxy
+    Proxy -->|"HTTP + Rate Limits"| FastAPI
+    FastAPI -->|"SSO / JWT Verify"| Navidrome
+    FastAPI -->|"Enqueue Jobs / Queries"| SQLite
+    FastAPI -->|"Wake Worker"| WorkerThread
+    FastAPI -->|"Wake Warm-Up"| WarmupThread
     
-    WorkerThread -->|Consume Jobs| SQLite
-    WorkerThread -->|Execute Python Scripts| TimerCron
-    TimerCron -->|daily_discovery.py| Navidrome
-    TimerCron -->|daily_discovery.py| MusicStorage
-    TimerCron -->|mb_prefetch.py| ListenBrainz
-    TimerCron -->|mb_prefetch.py| MusicBrainz
+    WorkerThread -->|"Consume Jobs"| SQLite
+    WorkerThread -->|"Execute Python Scripts"| TimerCron
+    TimerCron -->|"daily_discovery.py"| Navidrome
+    TimerCron -->|"daily_discovery.py"| MusicStorage
+    TimerCron -->|"mb_prefetch.py"| ListenBrainz
+    TimerCron -->|"mb_prefetch.py"| MusicBrainz
     
-    WorkerThread -->|Run Downloads| Downloaders
-    Downloaders -->|Decrypt Auth Token| RAMFS
-    RAMFS -.->|HKDF-SHA256 Encrypted| SQLite
-    WorkerThread -->|Trigger OCC Scan| Nextcloud
-    WarmupThread -->|Import Listens Batch| ListenBrainz
+    WorkerThread -->|"Run Downloads"| Downloaders
+    Downloaders -->|"Decrypt Auth Token"| RAMFS
+    RAMFS -.->|"HKDF-SHA256 Encrypted"| SQLite
+    WorkerThread -->|"Trigger OCC Scan"| Nextcloud
+    WarmupThread -->|"Import Listens Batch"| ListenBrainz
 ```
 
 ---
@@ -279,10 +279,10 @@ sequenceDiagram
     participant ND as Navidrome (Subsonic API)
     participant FS as Local Filesystem
 
-    D->>DB: Check service_active & dirs_confirmed
+    D->>DB: Check service_active and dirs_confirmed
     D->>ND: getNowPlaying (check active tracks)
     D->>ND: search3 (page all discovery_dir songs)
-    D->>FS: Feedback Loop: move starred -> Various, unlink expired -> delete
+    D->>FS: Feedback Loop: move starred to Various, unlink expired to delete
     D->>FS: Enforce Quota (FIFO eviction of unstarred files)
     D->>DB: Read playlist_state (resolve saved playlist_id)
     D->>ND: getPlaylists (filter owner == username)
@@ -294,7 +294,7 @@ sequenceDiagram
     end
     D->>DB: resolve_effective_playlist_params(username)
     D->>ND: getRandomSongs (pool local tracks)
-    D->>ND: Sync Weekly Exploration & Jams (search3 strict match)
+    D->>ND: Sync Weekly Exploration and Jams (search3 strict match)
     D->>FS: Fill tracks: Local pool + Deduplication (os.link) + Downloaders
     D->>ND: sync_playlist (updatePlaylist chunked)
     D->>DB: Update playlist_state & jobs_queue (progress_pct=100)
@@ -333,33 +333,33 @@ rec_count = eff_total - local_count
 
 ```mermaid
 stateDiagram-v2
-    [*] --> IdleTick: Systemd Timer (*:0/20)
-    IdleTick --> CheckLock: Evaluate flock(LOCK_FILE)
-    CheckLock --> ExitLocked: Lock held by daily_discovery.py
+    [*] --> IdleTick: Systemd Timer tick (every 20 min)
+    IdleTick --> CheckLock: Evaluate flock LOCK_FILE
+    CheckLock --> ExitLocked: Lock held by another task
     CheckLock --> CheckMode: Acquired lock
     
     CheckMode --> ExitStandalone: APP_MODE == downloaders_only
     CheckMode --> EvaluateBackoff: APP_MODE == full
     
-    EvaluateBackoff --> WaitRetryQueue: now < retry_after (GLOBAL_503 active)
-    EvaluateBackoff --> EvaluateInterval: retry_queue empty
+    EvaluateBackoff --> WaitRetryQueue: Active MusicBrainz retry backoff
+    EvaluateBackoff --> EvaluateInterval: Retry queue is empty
     
-    EvaluateInterval --> IntervalActive: elapsed < interval_hours & not requested
-    EvaluateInterval --> StartRun: elapsed >= interval_hours OR requested == 1
+    EvaluateInterval --> IntervalActive: Interval active and not requested
+    EvaluateInterval --> StartRun: Interval elapsed OR requested == 1
     
     StartRun --> FetchListenBrainz: Query CF recommendations per user
-    FetchListenBrainz --> HandleUserErrors: Permanent errors (400/401/403/404) -> Log WARN, continue other users
-    FetchListenBrainz --> HandleTransientErrors: Network/Rate limit -> Set lb_retry_after (exponential backoff)
+    FetchListenBrainz --> HandleUserErrors: User errors (400-404) Log WARN
+    FetchListenBrainz --> HandleTransientErrors: Network or 429 error Exponential backoff
     
-    FetchListenBrainz --> QueryMusicBrainz: Resolve missing MBIDs (batch_size=25)
-    QueryMusicBrainz --> Hit503: HTTP 503 x-ratelimit-who == global
-    Hit503 --> RecordBackoff: Set retry_queue & streak backoff
+    FetchListenBrainz --> QueryMusicBrainz: Resolve missing MBIDs in batches
+    QueryMusicBrainz --> Hit503: HTTP 503 global rate limit
+    Hit503 --> RecordBackoff: Set retry_queue and backoff streak
     
     QueryMusicBrainz --> SaveEntries: Write resolved entries to mb_cache
-    SaveEntries --> CheckFullSuccess: All MBIDs resolved & no transient errors?
+    SaveEntries --> CheckFullSuccess: All MBIDs resolved without network errors?
     
-    CheckFullSuccess --> ResetCycle: Yes -> Set last_success_at = now, clear requested, reset streaks
-    CheckFullSuccess --> KeepPending: No (remaining queue or transient failure) -> Keep interval timer intact
+    CheckFullSuccess --> ResetCycle: Yes (last_success_at = now)
+    CheckFullSuccess --> KeepPending: No (pending items or transient errors)
     
     ResetCycle --> [*]
     KeepPending --> [*]
@@ -397,35 +397,35 @@ Runs on a dedicated daemon thread (`dd-lb-warmup`) and separate SQLite tables (`
 
 ```mermaid
 flowchart LR
-    subgraph MasterKeyStorage [Filesystem 0600]
-        MKFile[.master.key / DD_MASTER_KEY_FILE]
+    subgraph MasterKeyStorage ["Filesystem 0600"]
+        MKFile[".master.key / DD_MASTER_KEY_FILE"]
     end
 
-    subgraph Derivation [RAM Key Derivation]
-        HKDF[HKDF-SHA256 Salt = Username]
-        FernetKey[Per-User Fernet Key]
+    subgraph Derivation ["RAM Key Derivation"]
+        HKDF["HKDF-SHA256 Salt = Username"]
+        FernetKey["Per-User Fernet Key"]
     end
 
-    subgraph UserEncryptedFiles [state/users/username/ 0600]
-        YadalEnc[yadal_session.enc]
-        YamdlEnc[yamdl_token.enc]
-        GamdlEnc[gamdl_auth.enc]
+    subgraph UserEncryptedFiles ["state/users/username/ 0600"]
+        YadalEnc["yadal_session.enc"]
+        YamdlEnc["yamdl_token.enc"]
+        GamdlEnc["gamdl_auth.enc"]
     end
 
-    subgraph RAMExecution [Enclave /dev/shm 0700]
-        SessionTmp[Decrypted session.json / apple-auth.json]
-        Process[Downloader CLI Process / start_new_session]
+    subgraph RAMExecution ["Enclave /dev/shm 0700"]
+        SessionTmp["Decrypted session.json / apple-auth.json"]
+        Process["Downloader CLI Process / start_new_session"]
     end
 
-    MKFile -->|Master Secret| HKDF
+    MKFile -->|"Master Secret"| HKDF
     HKDF --> FernetKey
-    FernetKey -->|Decrypt on demand| SessionTmp
-    UserEncryptedFiles -->|Ciphertext| FernetKey
-    SessionTmp -->|Passed via CLI flag| Process
-    Process -->|Write-back refreshed token| SessionTmp
-    SessionTmp -->|Re-encrypt on exit| FernetKey
-    FernetKey -->|Save Ciphertext| UserEncryptedFiles
-    RAMExecution -.->|shutil.rmtree in finally| Destroyed((Purged))
+    FernetKey -->|"Decrypt on demand"| SessionTmp
+    UserEncryptedFiles -->|"Ciphertext"| FernetKey
+    SessionTmp -->|"Passed via CLI flag"| Process
+    Process -->|"Write-back refreshed token"| SessionTmp
+    SessionTmp -->|"Re-encrypt on exit"| FernetKey
+    FernetKey -->|"Save Ciphertext"| UserEncryptedFiles
+    RAMExecution -.->|"shutil.rmtree in finally"| Destroyed(("Purged"))
 ```
 
 - **Per-User Encryption at Rest:** Every secret is encrypted using Fernet with keys derived via `HKDF-SHA256(master_key, salt=username.encode())`.

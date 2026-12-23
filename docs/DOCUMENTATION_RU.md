@@ -13,51 +13,51 @@ Daily Discovery объединяет локальные библиотеки Sub
 
 ```mermaid
 flowchart TB
-    subgraph ClientLayer [Клиентский и сетевой уровень]
-        Browser[Десктопный / мобильный браузер]
-        Proxy[Nginx Reverse Proxy / SSL-терминация]
+    subgraph ClientLayer ["Клиентский и сетевой уровень"]
+        Browser["Десктопный / мобильный браузер"]
+        Proxy["Nginx Reverse Proxy / SSL-терминация"]
     end
 
-    subgraph ServiceLayer [Среда выполнения приложения (/opt/daily_discovery)]
-        FastAPI[FastAPI Веб-портал / web_panel.py :8765]
-        WorkerThread[Фоновый воркер задач / dd-worker]
-        WarmupThread[Поток прогрева ListenBrainz / dd-lb-warmup]
-        TimerCron[Таймер Systemd *:0/20 и еженедельный Cron]
+    subgraph ServiceLayer ["Среда выполнения приложения (/opt/daily_discovery)"]
+        FastAPI["FastAPI Веб-портал / web_panel.py :8765"]
+        WorkerThread["Фоновый воркер задач / dd-worker"]
+        WarmupThread["Поток прогрева ListenBrainz / dd-lb-warmup"]
+        TimerCron["Таймер Systemd *:0/20 и еженедельный Cron"]
     end
 
-    subgraph StorageLayer [Хранение данных и безопасность]
-        SQLite[(База данных SQLite WAL / daily_discovery.db)]
-        RAMFS[Эфемерный анклав в памяти / /dev/shm 0700]
-        MusicStorage[Хранилище музыки / Права 1775 Sticky Bit]
+    subgraph StorageLayer ["Хранение данных и безопасность"]
+        SQLite[("База данных SQLite WAL / daily_discovery.db")]
+        RAMFS["Эфемерный анклав в памяти / /dev/shm 0700"]
+        MusicStorage["Хранилище музыки / Права 1775 Sticky Bit"]
     end
 
-    subgraph ExternalServices [Внешние сервисы и утилиты]
-        Navidrome[Сервер Navidrome / Subsonic REST API]
-        ListenBrainz[ListenBrainz API / cf и submit-listens]
-        MusicBrainz[MusicBrainz Web Service / WS2]
-        Nextcloud[Экземпляр Nextcloud / occ files:scan]
-        Downloaders[CLI-адаптеры / yadal, yamdl, gamdl]
+    subgraph ExternalServices ["Внешние сервисы и утилиты"]
+        Navidrome["Сервер Navidrome / Subsonic REST API"]
+        ListenBrainz["ListenBrainz API / cf и submit-listens"]
+        MusicBrainz["MusicBrainz Web Service / WS2"]
+        Nextcloud["Экземпляр Nextcloud / occ files:scan"]
+        Downloaders["CLI-адаптеры / yadal, yamdl, gamdl"]
     end
 
-    Browser -->|HTTPS| Proxy
-    Proxy -->|HTTP + Rate-limiting| FastAPI
-    FastAPI -->|SSO / Проверка JWT| Navidrome
-    FastAPI -->|Очередь задач / Запросы| SQLite
-    FastAPI -->|Пробуждение воркера| WorkerThread
-    FastAPI -->|Пробуждение прогрева| WarmupThread
+    Browser -->|"HTTPS"| Proxy
+    Proxy -->|"HTTP + Rate-limit"| FastAPI
+    FastAPI -->|"SSO / Проверка JWT"| Navidrome
+    FastAPI -->|"Очередь задач / Запросы"| SQLite
+    FastAPI -->|"Пробуждение воркера"| WorkerThread
+    FastAPI -->|"Пробуждение прогрева"| WarmupThread
     
-    WorkerThread -->|Обработка задач| SQLite
-    WorkerThread -->|Вызов скриптов Python| TimerCron
-    TimerCron -->|daily_discovery.py| Navidrome
-    TimerCron -->|daily_discovery.py| MusicStorage
-    TimerCron -->|mb_prefetch.py| ListenBrainz
-    TimerCron -->|mb_prefetch.py| MusicBrainz
+    WorkerThread -->|"Обработка задач"| SQLite
+    WorkerThread -->|"Вызов скриптов Python"| TimerCron
+    TimerCron -->|"daily_discovery.py"| Navidrome
+    TimerCron -->|"daily_discovery.py"| MusicStorage
+    TimerCron -->|"mb_prefetch.py"| ListenBrainz
+    TimerCron -->|"mb_prefetch.py"| MusicBrainz
     
-    WorkerThread -->|Запуск загрузок| Downloaders
-    Downloaders -->|Расшифровка токена| RAMFS
-    RAMFS -.->|HKDF-SHA256 Шифрование| SQLite
-    WorkerThread -->|Вызов occ scan| Nextcloud
-    WarmupThread -->|Импорт истории прослушиваний| ListenBrainz
+    WorkerThread -->|"Запуск загрузок"| Downloaders
+    Downloaders -->|"Расшифровка токена"| RAMFS
+    RAMFS -.->|"HKDF-SHA256 Шифрование"| SQLite
+    WorkerThread -->|"Вызов occ scan"| Nextcloud
+    WarmupThread -->|"Импорт истории прослушиваний"| ListenBrainz
 ```
 
 ---
@@ -282,7 +282,7 @@ sequenceDiagram
     D->>DB: Проверка service_active и dirs_confirmed
     D->>ND: getNowPlaying (проверка активных треков)
     D->>ND: search3 (сканирование папки discovery_dir)
-    D->>FS: Цикл обработки: лайки -> в Various, устаревшие -> удаление
+    D->>FS: Цикл обработки: лайки переносятся в Various, устаревшие удаляются
     D->>FS: Проверка квоты (удаление нелайкнутых файлов по FIFO)
     D->>DB: Чтение playlist_state (получение сохранённого playlist_id)
     D->>ND: getPlaylists (фильтрация owner == username)
@@ -333,33 +333,33 @@ rec_count = eff_total - local_count
 
 ```mermaid
 stateDiagram-v2
-    [*] --> IdleTick: Срабатывание таймера systemd (*:0/20)
-    IdleTick --> CheckLock: Проверка flock(LOCK_FILE)
-    CheckLock --> ExitLocked: Блокировка занята daily_discovery.py
+    [*] --> IdleTick: Срабатывание таймера systemd раз в 20 мин
+    IdleTick --> CheckLock: Проверка flock LOCK_FILE
+    CheckLock --> ExitLocked: Блокировка занята другим процессом
     CheckLock --> CheckMode: Блокировка успешно захвачена
     
-    CheckMode --> ExitStandalone: APP_MODE == downloaders_only
-    CheckMode --> EvaluateBackoff: APP_MODE == full
+    CheckMode --> ExitStandalone: Режим downloaders_only
+    CheckMode --> EvaluateBackoff: Режим full
     
-    EvaluateBackoff --> WaitRetryQueue: now < retry_after (активен GLOBAL_503)
-    EvaluateBackoff --> EvaluateInterval: retry_queue пуста
+    EvaluateBackoff --> WaitRetryQueue: Активна пауза повторов MusicBrainz
+    EvaluateBackoff --> EvaluateInterval: Очередь повторов пуста
     
-    EvaluateInterval --> IntervalActive: прошло < interval_hours и нет флага requested
-    EvaluateInterval --> StartRun: прошло >= interval_hours ИЛИ requested == 1
+    EvaluateInterval --> IntervalActive: Интервал 12ч не истек и нет запроса
+    EvaluateInterval --> StartRun: Интервал истек ИЛИ есть флаг requested
     
-    StartRun --> FetchListenBrainz: Запрос рекомендаций CF для каждого пользователя
-    FetchListenBrainz --> HandleUserErrors: Постоянные ошибки (400/401/403/404) -> Лог WARN, продолжение для остальных
-    FetchListenBrainz --> HandleTransientErrors: Ошибки сети / лимитов -> Установка lb_retry_after (экспоненциальный backoff)
+    StartRun --> FetchListenBrainz: Запрос рекомендаций CF пользователей
+    FetchListenBrainz --> HandleUserErrors: Ошибки аккаунта (400-404) Лог WARN
+    FetchListenBrainz --> HandleTransientErrors: Ошибки сети или 429 Экспоненциальный backoff
     
-    FetchListenBrainz --> QueryMusicBrainz: Разрешение недостающих MBID (пачками по 25)
-    QueryMusicBrainz --> Hit503: Получен HTTP 503 x-ratelimit-who == global
-    Hit503 --> RecordBackoff: Запись паузы в retry_queue и увеличение серии
+    FetchListenBrainz --> QueryMusicBrainz: Разрешение MBID пачками по 25
+    QueryMusicBrainz --> Hit503: Получен HTTP 503 global
+    Hit503 --> RecordBackoff: Запись паузы в очередь повторов
     
-    QueryMusicBrainz --> SaveEntries: Запись успешных результатов в mb_cache
-    SaveEntries --> CheckFullSuccess: Все MBID разрешены и не было сетевых сбоев?
+    QueryMusicBrainz --> SaveEntries: Сохранение записей в mb_cache
+    SaveEntries --> CheckFullSuccess: Полный успех без сетевых сбоев?
     
-    CheckFullSuccess --> ResetCycle: Да -> last_success_at = now, сброс флага requested и серий ошибок
-    CheckFullSuccess --> KeepPending: Нет (хвост очереди или сбой) -> Таймер интервала не обновляется
+    CheckFullSuccess --> ResetCycle: Да (last_success_at = now)
+    CheckFullSuccess --> KeepPending: Нет (хвост пачки или сбой сети)
     
     ResetCycle --> [*]
     KeepPending --> [*]
@@ -397,35 +397,35 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-    subgraph MasterKeyStorage [Файловая система 0600]
-        MKFile[.master.key / DD_MASTER_KEY_FILE]
+    subgraph MasterKeyStorage ["Файловая система 0600"]
+        MKFile[".master.key / DD_MASTER_KEY_FILE"]
     end
 
-    subgraph Derivation [Вывод ключей в памяти]
-        HKDF[HKDF-SHA256 Соль = Username]
-        FernetKey[Индивидуальный ключ Fernet]
+    subgraph Derivation ["Вывод ключей в памяти"]
+        HKDF["HKDF-SHA256 Соль = Username"]
+        FernetKey["Индивидуальный ключ Fernet"]
     end
 
-    subgraph UserEncryptedFiles [Каталог state/users/username/ 0600]
-        YadalEnc[yadal_session.enc]
-        YamdlEnc[yamdl_token.enc]
-        GamdlEnc[gamdl_auth.enc]
+    subgraph UserEncryptedFiles ["Каталог state/users/username/ 0600"]
+        YadalEnc["yadal_session.enc"]
+        YamdlEnc["yamdl_token.enc"]
+        GamdlEnc["gamdl_auth.enc"]
     end
 
-    subgraph RAMExecution [Анклав в памяти /dev/shm 0700]
-        SessionTmp[Расшифрованные session.json / apple-auth.json]
-        Process[Процесс CLI-загрузчика / start_new_session]
+    subgraph RAMExecution ["Анклав в памяти /dev/shm 0700"]
+        SessionTmp["Расшифрованные session.json / apple-auth.json"]
+        Process["Процесс CLI-загрузчика / start_new_session"]
     end
 
-    MKFile -->|Мастер-секрет| HKDF
+    MKFile -->|"Мастер-секрет"| HKDF
     HKDF --> FernetKey
-    FernetKey -->|Расшифровка по требованию| SessionTmp
-    UserEncryptedFiles -->|Зашифрованные данные| FernetKey
-    SessionTmp -->|Передача аргументом CLI| Process
-    Process -->|Запись обновлённого токена| SessionTmp
-    SessionTmp -->|Повторное шифрование при выходе| FernetKey
-    FernetKey -->|Сохранение на диск| UserEncryptedFiles
-    RAMExecution -.->|shutil.rmtree в блоке finally| Destroyed((Удалено из памяти))
+    FernetKey -->|"Расшифровка по требованию"| SessionTmp
+    UserEncryptedFiles -->|"Зашифрованные данные"| FernetKey
+    SessionTmp -->|"Передача аргументом CLI"| Process
+    Process -->|"Запись обновлённого токена"| SessionTmp
+    SessionTmp -->|"Повторное шифрование при выходе"| FernetKey
+    FernetKey -->|"Сохранение на диск"| UserEncryptedFiles
+    RAMExecution -.->|"shutil.rmtree в блоке finally"| Destroyed(("Удалено из памяти"))
 ```
 
 - **Шифрование данных для каждого пользователя:** каждый секрет шифруется алгоритмом Fernet с ключом, выведенным через `HKDF-SHA256(master_key, salt=username.encode())`.
