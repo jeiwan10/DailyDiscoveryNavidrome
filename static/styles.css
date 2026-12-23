@@ -247,7 +247,8 @@ body.theme-metro .desktop-icon svg, body.theme-y2k .desktop-icon svg {
 body.theme-light .workspace-grid, body.theme-dark .workspace-grid,
 body.theme-metro .workspace-grid, body.theme-y2k .workspace-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.22fr) minmax(380px, 1fr);
+  grid-template-columns: minmax(0, 1.18fr) minmax(390px, 1fr);
+  grid-template-rows: auto 1fr;
   gap: 16px;
   width: 100%;
   max-width: 1440px;
@@ -261,9 +262,11 @@ body.theme-metro .window, body.theme-y2k .window {
   height: auto; min-height: 0;
   display: flex !important; flex-direction: column;
 }
-body.theme-light #main-window, body.theme-dark #main-window, body.theme-y2k #main-window { grid-column: 1; grid-row: 1; }
-body.theme-light #downloader-window, body.theme-dark #downloader-window, body.theme-y2k #downloader-window { grid-column: 2; grid-row: 1; }
-body.theme-light #logs-window, body.theme-dark #logs-window, body.theme-y2k #logs-window { grid-column: 1 / -1; grid-row: 2; }
+body.theme-light #main-window, body.theme-dark #main-window, body.theme-metro #main-window, body.theme-y2k #main-window { grid-column: 1; grid-row: 1 / span 2; order: 0; }
+body.theme-light #downloader-window, body.theme-dark #downloader-window, body.theme-metro #downloader-window, body.theme-y2k #downloader-window { grid-column: 2; grid-row: 1; order: 0; }
+body.theme-light #logs-window, body.theme-dark #logs-window, body.theme-metro #logs-window, body.theme-y2k #logs-window { grid-column: 2; grid-row: 2; order: 0; }
+body.theme-light #logs-window .window-body, body.theme-dark #logs-window .window-body, body.theme-metro #logs-window .window-body, body.theme-y2k #logs-window .window-body { display: flex; flex-direction: column; flex: 1 0 auto; overflow: visible; }
+body.theme-light #logs-window .log-box, body.theme-dark #logs-window .log-box, body.theme-metro #logs-window .log-box, body.theme-y2k #logs-window .log-box { flex: 1 1 300px; min-height: 260px; max-height: 560px; height: auto; }
 
 body.theme-light #login-window, body.theme-dark #login-window,
 body.theme-metro #login-window, body.theme-y2k #login-window {
@@ -511,11 +514,7 @@ body.theme-metro .desktop-icon:nth-child(7) { background: #6a00ff; }
 body.theme-metro .desktop-icon:hover { opacity: 0.9; transform: scale(0.98); }
 body.theme-metro .desktop-icon:active { transform: perspective(500px) rotateX(6deg) scale(0.95); }
 
-body.theme-metro .workspace-grid { grid-template-columns: minmax(340px, 0.9fr) minmax(0, 1.5fr); }
-body.theme-metro #logs-window { order: -1; grid-column: auto; grid-row: auto; }
-body.theme-metro #main-window { grid-column: auto; grid-row: auto; }
-body.theme-metro #downloader-window { order: 2; grid-column: 1 / -1; grid-row: auto; }
-body.theme-metro #logs-window .log-box { height: 420px; }
+body.theme-metro .workspace-grid { grid-template-columns: minmax(0, 1.18fr) minmax(390px, 1fr); }
 
 body.theme-metro .window { background: #f2f2f2; border: 1px solid #d4d4d4; box-shadow: none; }
 body.theme-metro .window-header {
@@ -756,14 +755,12 @@ body.theme-y2k table.admin-tbl tbody tr:nth-child(even) { background: rgba(14,11
   body.theme-light .workspace-grid, body.theme-dark .workspace-grid,
   body.theme-metro .workspace-grid, body.theme-y2k .workspace-grid {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
   }
-  body.theme-light #main-window, body.theme-dark #main-window, body.theme-y2k #main-window { grid-column: 1; grid-row: 1; }
-  body.theme-light #downloader-window, body.theme-dark #downloader-window, body.theme-y2k #downloader-window { grid-column: 1; grid-row: 2; }
-  body.theme-light #logs-window, body.theme-dark #logs-window, body.theme-y2k #logs-window { grid-column: 1; grid-row: 3; }
-  body.theme-metro #main-window { order: 0; }
-  body.theme-metro #downloader-window { order: 1; }
-  body.theme-metro #logs-window { order: 2; }
-  body.theme-metro #logs-window .log-box { height: 280px; }
+  body.theme-light #main-window, body.theme-dark #main-window, body.theme-metro #main-window, body.theme-y2k #main-window { grid-column: 1; grid-row: 1; order: 0; }
+  body.theme-light #downloader-window, body.theme-dark #downloader-window, body.theme-metro #downloader-window, body.theme-y2k #downloader-window { grid-column: 1; grid-row: 2; order: 1; }
+  body.theme-light #logs-window, body.theme-dark #logs-window, body.theme-metro #logs-window, body.theme-y2k #logs-window { grid-column: 1; grid-row: 3; order: 2; }
+  body.theme-light #logs-window .log-box, body.theme-dark #logs-window .log-box, body.theme-metro #logs-window .log-box, body.theme-y2k #logs-window .log-box { flex: none; height: 280px; min-height: 0; max-height: none; }
 }
 
 @media (max-width: 720px) {

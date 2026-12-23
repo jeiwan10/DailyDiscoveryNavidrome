@@ -542,12 +542,20 @@ def get_playlist_state(username: str) -> dict[str, dict]:
         conn.close()
 
 
-def upsert_playlist_state(username: str, slot_name: str, playlist_id: str, track_count: int) -> None:
+def upsert_playlist_state(
+    username: str,
+    slot_name: str,
+    playlist_id: str,
+    track_count: int,
+    *,
+    last_updated: float | None = None,
+) -> None:
+    ts = time.time() if last_updated is None else float(last_updated)
     with db_tx() as conn:
         conn.execute(
             "INSERT INTO playlist_state(username, slot_name, playlist_id, last_updated, track_count) VALUES(?, ?, ?, ?, ?) "
             "ON CONFLICT(username, slot_name) DO UPDATE SET playlist_id=excluded.playlist_id, last_updated=excluded.last_updated, track_count=excluded.track_count",
-            (username, slot_name, playlist_id, time.time(), track_count),
+            (username, slot_name, playlist_id, ts, track_count),
         )
 
 

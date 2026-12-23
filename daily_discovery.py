@@ -192,25 +192,86 @@ def _song_record(s: dict) -> dict:
     }
 
 
-def get_existing_playlists_by_name(creds: dict) -> dict[str, str]:
+def _is_playlist_owned_by(pl: dict, username: str) -> bool:
+    owner = str(pl.get("owner") or "").strip()
+    if not owner:
+        return True
+    return owner.casefold() == (username or "").strip().casefold()
+
+
+def get_owned_playlists_by_id(creds: dict) -> dict[str, dict]:
+    """Returns {playlist_id: playlist_dict} strictly owned by creds['nd_user']."""
     pl_res = subsonic_req("getPlaylists", **creds)
     playlists = pl_res.get("playlists", {}).get("playlist", [])
     if isinstance(playlists, dict):
         playlists = [playlists]
-    return {str(pl["name"]): str(pl["id"]) for pl in playlists if pl.get("name") and pl.get("id")}
+    me = creds.get("nd_user") or ""
+    out: dict[str, dict] = {}
+    for pl in playlists:
+        pid = pl.get("id")
+        if pid and _is_playlist_owned_by(pl, me):
+            out[str(pid)] = pl
+    return out
+
+
+def get_existing_playlists_by_name(creds: dict) -> dict[str, str]:
+    owned = get_owned_playlists_by_id(creds)
+    return {str(pl["name"]): pid for pid, pl in owned.items() if pl.get("name")}
+
+
+def _create_private_managed_playlist(username: str, slot_name: str, creds: dict) -> str:
+    created = subsonic_req("createPlaylist", {"name": slot_name}, **creds)
+    pl_id = created.get("playlist", {}).get("id")
+    if not pl_id:
+        raise RuntimeError(tr("pl_create_err", name=slot_name))
+    pid = str(pl_id)
+    try:
+        subsonic_req("updatePlaylist", [("playlistId", pid), ("public", "false")], **creds)
+    except Exception as exc:
+        log_msg(f"Failed to set playlist '{slot_name}' ({pid}) private: {exc}", level="WARN", user=username)
+    upsert_playlist_state(username, slot_name, pid, 0, last_updated=0.0)
+    return pid
+
+
+def resolve_managed_playlist_id(
+    username: str,
+    slot_name: str,
+    owned_by_id: dict[str, dict],
+    creds: dict,
+    *,
+    create_if_missing: bool = False,
+) -> str | None:
+    """Two-level binding: playlist_id MUST be recorded in playlist_state AND owned by username."""
+    pl_state = get_playlist_state(username)
+    saved_id = str((pl_state.get(slot_name) or {}).get("playlist_id") or "").strip()
+    if saved_id and saved_id in owned_by_id:
+        return saved_id
+    if not create_if_missing:
+        return None
+    fresh_owned = get_owned_playlists_by_id(creds)
+    owned_by_id.clear()
+    owned_by_id.update(fresh_owned)
+    if saved_id and saved_id in owned_by_id:
+        return saved_id
+    if saved_id:
+        log_msg(
+            f"Saved playlist ID '{saved_id}' for '{slot_name}' missing or not owned by '{username}'; creating a new private playlist",
+            level="WARN",
+            user=username,
+        )
+    pid = _create_private_managed_playlist(username, slot_name, creds)
+    owned_by_id[pid] = {"id": pid, "name": slot_name, "owner": creds.get("nd_user") or username, "public": False}
+    return pid
 
 
 def get_or_create_playlist_id(name: str, existing_map: dict[str, str], creds: dict) -> str:
-    if name in existing_map:
-        return existing_map[name]
-    current = get_existing_playlists_by_name(creds)
-    if name in current:
-        return current[name]
-    created = subsonic_req("createPlaylist", {"name": name}, **creds)
-    pl_id = created.get("playlist", {}).get("id")
-    if not pl_id:
+    username = creds.get("nd_user") or ""
+    owned = get_owned_playlists_by_id(creds)
+    pid = resolve_managed_playlist_id(username, name, owned, creds, create_if_missing=True)
+    if not pid:
         raise RuntimeError(tr("pl_create_err", name=name))
-    return str(pl_id)
+    existing_map[name] = pid
+    return pid
 
 
 def get_playlist_track_ids(playlist_id: str, creds: dict) -> set[str]:
@@ -290,13 +351,27 @@ def is_playlist_currently_playing(playlist_id: str | None, active_song_ids: set[
         return True
 
 
-def sync_playlist(name: str, song_ids: list[str], existing_map: dict[str, str], creds: dict, batch_size: int = 50) -> str | None:
+def sync_playlist(
+    name: str,
+    song_ids: list[str],
+    existing_map: dict[str, str],
+    creds: dict,
+    batch_size: int = 50,
+    *,
+    playlist_id: str | None = None,
+) -> str | None:
     if not song_ids:
         log_debug(f"Skipping empty update for playlist {name}", user=creds["nd_user"])
         return None
-    playlist_id = get_or_create_playlist_id(name, existing_map, creds)
+    if not playlist_id:
+        playlist_id = get_or_create_playlist_id(name, existing_map, creds)
     pl_data = subsonic_req("getPlaylist", {"id": playlist_id}, **creds)
-    entries = pl_data.get("playlist", {}).get("entry", [])
+    pl_obj = pl_data.get("playlist", {}) or {}
+    if not _is_playlist_owned_by(pl_obj, creds["nd_user"]):
+        raise RuntimeError(
+            f"Playlist ownership guard blocked update of '{name}' (id={playlist_id}, owner={pl_obj.get('owner')!r})"
+        )
+    entries = pl_obj.get("entry", [])
     if isinstance(entries, dict):
         entries = [entries]
     old_ids = [str(e.get("id")) for e in entries if e.get("id")]
@@ -610,6 +685,8 @@ def sync_listenbrainz_weekly(
     local_pool: list[dict],
     active_ids: set[str],
     dry_run: bool,
+    *,
+    owned_by_id: dict[str, dict] | None = None,
 ) -> None:
     if not lb_user:
         return
@@ -642,8 +719,10 @@ def sync_listenbrainz_weekly(
     local_by_norm = {s["norm"]: s["id"] for s in local_pool if s["norm"]}
     search_cache: dict[str, str | None] = {}
 
+    owned_map = owned_by_id if owned_by_id is not None else get_owned_playlists_by_id(creds)
     for slot_name, pl in latest_by_slot.items():
-        if is_playlist_currently_playing(existing_map.get(slot_name), active_ids, creds):
+        bound_id = resolve_managed_playlist_id(username, slot_name, owned_map, creds, create_if_missing=False)
+        if is_playlist_currently_playing(bound_id, active_ids, creds):
             log_msg(tr("pl_busy", name=slot_name), user=username)
             continue
 
@@ -689,12 +768,14 @@ def sync_listenbrainz_weekly(
             if active_now is None:
                 log_msg(tr("dd_api_error", endpoint="getNowPlaying", err="skipping weekly sync"), level="WARN", user=username)
                 continue
-            if is_playlist_currently_playing(existing_map.get(slot_name), active_now, creds):
+            if is_playlist_currently_playing(bound_id, active_now, creds):
                 log_msg(tr("pl_busy", name=slot_name), user=username)
                 continue
-            pid = sync_playlist(slot_name, song_ids, existing_map, creds)
+            target_pid = resolve_managed_playlist_id(username, slot_name, owned_map, creds, create_if_missing=True)
+            pid = sync_playlist(slot_name, song_ids, existing_map, creds, playlist_id=target_pid)
             if pid:
                 existing_map[slot_name] = pid
+                upsert_playlist_state(username, slot_name, pid, len(song_ids))
                 log_msg(tr("weekly_updated", name=slot_name, pid=pid, count=len(song_ids)), user=username)
 
 
@@ -864,13 +945,27 @@ def build_playlist_tracks(
     return combined_ids, downloaded_any
 
 
-def choose_targets_for_update(username: str, existing_map: dict[str, str], active_ids: set[str], creds: dict, force_init: bool = False) -> list[str]:
+def choose_targets_for_update(
+    username: str,
+    existing_map: dict[str, str],
+    active_ids: set[str],
+    creds: dict,
+    force_init: bool = False,
+    *,
+    owned_by_id: dict[str, dict] | None = None,
+) -> list[str]:
     pl_state = get_playlist_state(username)
-    if force_init or any(name not in existing_map for name in PLAYLIST_SLOTS):
+    owned_map = owned_by_id if owned_by_id is not None else get_owned_playlists_by_id(creds)
+
+    def _bound_id(slot: str) -> str | None:
+        sid = str((pl_state.get(slot) or {}).get("playlist_id") or "").strip()
+        return sid if (sid and sid in owned_map) else None
+
+    if force_init or any(_bound_id(name) is None for name in PLAYLIST_SLOTS):
         log_msg(tr("init_all"), user=username)
         targets = []
         for cand in PLAYLIST_SLOTS:
-            if is_playlist_currently_playing(existing_map.get(cand), active_ids, creds):
+            if is_playlist_currently_playing(_bound_id(cand), active_ids, creds):
                 log_msg(tr("pl_busy", name=cand), user=username)
                 continue
             targets.append(cand)
@@ -880,7 +975,7 @@ def choose_targets_for_update(username: str, existing_map: dict[str, str], activ
 
     ordered = sorted(PLAYLIST_SLOTS, key=lambda n: float(pl_state.get(n, {}).get("last_updated", 0.0)))
     for cand in ordered:
-        if is_playlist_currently_playing(existing_map.get(cand), active_ids, creds):
+        if is_playlist_currently_playing(_bound_id(cand), active_ids, creds):
             log_msg(tr("pl_busy", name=cand), user=username)
             continue
         log_msg(tr("pl_rotate", name=cand), user=username)
@@ -967,8 +1062,9 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
 
         try:
             _report_progress(job_id, 35.0, "local_pool", "Loading local library")
-            existing_map = get_existing_playlists_by_name(creds)
-            targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init)
+            owned_by_id = get_owned_playlists_by_id(creds)
+            existing_map = {str(pl["name"]): pid for pid, pl in owned_by_id.items() if pl.get("name")}
+            targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init, owned_by_id=owned_by_id)
             local_pool = get_random_local_songs(creds, count=max(6500, env_int("TOTAL_TRACKS", 150) * max(1, len(targets)) * 4))
         except Exception as exc:
             log_msg(tr("dd_api_error", endpoint="Subsonic", err=exc), level="ERROR", user=username, exc=exc)
@@ -987,7 +1083,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
 
         if user_obj.get("weekly_playlists_enabled"):
             _report_progress(job_id, 45.0, "weekly", "Syncing ListenBrainz weekly playlists")
-            sync_listenbrainz_weekly(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", creds, existing_map, local_pool, active_ids, dry_run)
+            sync_listenbrainz_weekly(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", creds, existing_map, local_pool, active_ids, dry_run, owned_by_id=owned_by_id)
 
         if not targets:
             if not dry_run:
@@ -1024,7 +1120,8 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 api_errors += 1
                 log_msg(tr("dd_api_error", endpoint="getNowPlaying", err=f"skipping sync of {pl_name}"), level="ERROR", user=username)
                 continue
-            if is_playlist_currently_playing(existing_map.get(pl_name), active_now, creds):
+            bound_pid = resolve_managed_playlist_id(username, pl_name, owned_by_id, creds, create_if_missing=False)
+            if is_playlist_currently_playing(bound_pid, active_now, creds):
                 busy_skips += 1
                 log_msg(tr("pl_busy", name=pl_name), user=username)
                 continue
@@ -1033,7 +1130,8 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 continue
             try:
                 _report_progress(job_id, min(97.0, 50.0 + ((t_idx + 0.85) / total_targets) * 45.0), "syncing", f"Syncing {pl_name}")
-                pid = sync_playlist(pl_name, track_ids, existing_map, creds)
+                target_pid = resolve_managed_playlist_id(username, pl_name, owned_by_id, creds, create_if_missing=True)
+                pid = sync_playlist(pl_name, track_ids, existing_map, creds, playlist_id=target_pid)
                 if pid:
                     existing_map[pl_name] = pid
                     upsert_playlist_state(username, pl_name, pid, len(track_ids))
