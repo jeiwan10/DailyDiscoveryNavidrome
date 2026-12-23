@@ -25,6 +25,7 @@ from discovery_modules.db import (
     migrate_legacy_json_if_needed,
     normalize_managed_path,
     register_managed_file,
+    resolve_effective_playlist_params,
     update_job_progress,
     update_user_profile,
     upsert_playlist_state,
@@ -800,9 +801,11 @@ def build_playlist_tracks(
     dry_run: bool,
     no_download: bool = False,
 ) -> tuple[list[str], bool]:
-    total = env_int("TOTAL_TRACKS", 150)
-    half = total // 2
-    max_per_artist = env_int("MAX_PER_ARTIST", 3)
+    pl_eff = resolve_effective_playlist_params(user_obj)["effective"]
+    total = pl_eff["total_tracks"]
+    local_target = pl_eff["local_count"]
+    rec_target = pl_eff["rec_count"]
+    max_per_artist = pl_eff["max_per_artist"]
     discovery_dir = Path(storage.get("discovery_dir") or "")
     music_root = Path(storage.get("music_root") or "")
     nc_enabled = bool(storage.get("nextcloud_enabled"))
@@ -817,7 +820,7 @@ def build_playlist_tracks(
     shuffled_local = list(local_pool)
     random.shuffle(shuffled_local)
     for s in shuffled_local:
-        if len(existing_ids) >= half:
+        if len(existing_ids) >= local_target:
             break
         if s["norm"] in picked_norms or not can_take(s["artist_norm"]):
             continue
@@ -835,8 +838,8 @@ def build_playlist_tracks(
     downloads_halted = no_download
     halt_logged = False
 
-    for rec in shuffled_recs:
-        if len(new_ids) + len(downloaded_recs) >= half:
+    for rec in (shuffled_recs if rec_target > 0 else []):
+        if len(new_ids) + len(downloaded_recs) >= rec_target:
             break
         if time.monotonic() >= run_deadline:
             log_msg(tr("budget"), user=username)
@@ -916,7 +919,7 @@ def build_playlist_tracks(
             if s["norm"] and s["id"]:
                 refreshed.setdefault(s["norm"], s["id"])
         for drec in downloaded_recs:
-            if len(new_ids) >= half:
+            if len(new_ids) >= rec_target:
                 break
             sid = refreshed.get(drec["norm"])
             if sid and sid not in new_ids and sid not in existing_ids:
@@ -1065,7 +1068,8 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             owned_by_id = get_owned_playlists_by_id(creds)
             existing_map = {str(pl["name"]): pid for pid, pl in owned_by_id.items() if pl.get("name")}
             targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init, owned_by_id=owned_by_id)
-            local_pool = get_random_local_songs(creds, count=max(6500, env_int("TOTAL_TRACKS", 150) * max(1, len(targets)) * 4))
+            pl_eff = resolve_effective_playlist_params(user_obj)["effective"]
+            local_pool = get_random_local_songs(creds, count=max(6500, pl_eff["total_tracks"] * max(1, len(targets)) * 4))
         except Exception as exc:
             log_msg(tr("dd_api_error", endpoint="Subsonic", err=exc), level="ERROR", user=username, exc=exc)
             if not dry_run:
@@ -1090,7 +1094,15 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 update_user_profile(username, last_run_at=time.time(), last_run_status="skipped_busy")
             return "skipped_busy"
 
-        recs = get_recommendations_listenbrainz(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", limit=max(env_int("LISTENBRAINZ_LIMIT", 150), env_int("TOTAL_TRACKS", 150)))
+        log_msg(
+            f"Playlist params: total={pl_eff['total_tracks']}, own={pl_eff['local_pct']}% ({pl_eff['local_count']}/{pl_eff['rec_count']}), max_per_artist={pl_eff['max_per_artist']}",
+            user=username,
+        )
+        if pl_eff["rec_count"] > 0:
+            lb_fetch_lim = min(1000, max(env_int("LISTENBRAINZ_LIMIT", 150), pl_eff["total_tracks"]))
+            recs = get_recommendations_listenbrainz(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", limit=lb_fetch_lim)
+        else:
+            recs = []
         blacklist = get_blacklist(username)
         before_bl = set(blacklist)
         run_deadline = time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60)

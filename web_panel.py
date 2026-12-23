@@ -33,6 +33,7 @@ from discovery_modules.db import (
     ensure_user,
     finish_job,
     get_conn,
+    get_global_playlist_limits,
     get_job,
     get_mb_retry_queue,
     get_playlist_state,
@@ -44,6 +45,8 @@ from discovery_modules.db import (
     list_jobs,
     list_users,
     migrate_legacy_json_if_needed,
+    resolve_effective_playlist_params,
+    set_global_playlist_limits,
     set_setting,
     update_user_profile,
     upsert_user_storage,
@@ -993,6 +996,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
         "suggested_libraries": discover_navidrome_libraries() if (user["is_admin"] and not standalone) else [],
         "disk": disk,
         "playlist_state": get_playlist_state(uname),
+        "playlist_params": None if standalone else resolve_effective_playlist_params(u),
         "user_profile": {
             "service_active": bool(u.get("service_active", 1)),
             "lb_user": u.get("lb_user") or "",
@@ -1060,6 +1064,59 @@ def save_user_profile(
 
     log_msg("User profile updated", user=uname)
     return JSONResponse({"ok": True})
+
+
+@router.post("/api/user/playlist-settings")
+def save_user_playlist_settings(
+    total_tracks: int = Form(...),
+    max_per_artist: int = Form(...),
+    local_pct: int = Form(...),
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    require_full_mode()
+    limits = get_global_playlist_limits()
+    if total_tracks < 1 or total_tracks > limits["max_total"]:
+        raise HTTPException(status_code=400, detail=f"Tracks per playlist must be 1..{limits['max_total']}")
+    if max_per_artist < 0:
+        raise HTTPException(status_code=400, detail="Max tracks per artist must be >= 0")
+    if limits["max_per_artist"] > 0 and (max_per_artist == 0 or max_per_artist > limits["max_per_artist"]):
+        raise HTTPException(status_code=400, detail=f"Max tracks per artist must be 1..{limits['max_per_artist']}")
+    if local_pct < limits["min_local_pct"] or local_pct > 100:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Own library share must be {limits['min_local_pct']}..100% (max recommendations: {limits['max_rec_pct']}%)",
+        )
+    uname = user["username"]
+    update_user_profile(
+        uname,
+        pl_total_tracks=int(total_tracks),
+        pl_max_per_artist=int(max_per_artist),
+        pl_local_pct=int(local_pct),
+    )
+    log_msg(f"Updated playlist settings: total={total_tracks}, max_per_artist={max_per_artist}, own={local_pct}%", user=uname)
+    return JSONResponse({"ok": True, "playlist_params": resolve_effective_playlist_params(get_user(uname))})
+
+
+@router.post("/api/admin/playlist-limits")
+def admin_save_playlist_limits(
+    max_total: int = Form(...),
+    max_per_artist: int = Form(...),
+    max_rec_pct: int = Form(...),
+    _: dict = Depends(check_admin),
+) -> JSONResponse:
+    require_full_mode()
+    try:
+        limits = set_global_playlist_limits(
+            max_total=int(max_total),
+            max_per_artist=int(max_per_artist),
+            max_rec_pct=int(max_rec_pct),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(
+        f"Admin updated global playlist limits: max_total={limits['max_total']}, max_per_artist={limits['max_per_artist']}, max_rec_pct={limits['max_rec_pct']}%"
+    )
+    return JSONResponse({"ok": True, "playlist_limits": limits})
 
 
 @router.post("/api/user/activate")
@@ -1780,6 +1837,7 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
             "quota_gb": float(u["quota_gb"]) if u.get("quota_gb") is not None else 5.0,
             "last_run_at": float(u["last_run_at"]),
             "last_run_status": u["last_run_status"],
+            "playlist_params": resolve_effective_playlist_params(u),
             "storage": st,
         })
     music_root = Path(env_str("MUSIC_ROOT", "/srv/music"))
@@ -1794,6 +1852,7 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
     return JSONResponse({
         "app_mode": get_app_mode(),
         "mb_prefetch": _get_prefetch_status(),
+        "playlist_limits": get_global_playlist_limits(),
         "users": users_list,
         "jobs": list_jobs(limit=25),
         "disk": disk,
@@ -1902,6 +1961,9 @@ def admin_update_user(
     sso_enabled: str | None = Form(None),
     service_active: str | None = Form(None),
     quota_gb: float | None = Form(None),
+    pl_total_tracks: str | None = Form(None),
+    pl_max_per_artist: str | None = Form(None),
+    pl_local_pct: str | None = Form(None),
     music_root: str | None = Form(None),
     discovery_dir: str | None = Form(None),
     various_dir: str | None = Form(None),
@@ -1983,6 +2045,30 @@ def admin_update_user(
         prof_kwargs["service_active"] = service_active in ("1", "true", "on")
     if quota_gb is not None:
         prof_kwargs["quota_gb"] = quota_gb
+    if pl_total_tracks is not None and pl_total_tracks.strip() != "":
+        try:
+            v_tot = int(pl_total_tracks.strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="pl_total_tracks must be an integer")
+        if v_tot < 1:
+            raise HTTPException(status_code=400, detail="pl_total_tracks must be >= 1")
+        prof_kwargs["pl_total_tracks"] = v_tot
+    if pl_max_per_artist is not None and pl_max_per_artist.strip() != "":
+        try:
+            v_art = int(pl_max_per_artist.strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="pl_max_per_artist must be an integer")
+        if v_art < 0:
+            raise HTTPException(status_code=400, detail="pl_max_per_artist must be >= 0")
+        prof_kwargs["pl_max_per_artist"] = v_art
+    if pl_local_pct is not None and pl_local_pct.strip() != "":
+        try:
+            v_loc = int(pl_local_pct.strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="pl_local_pct must be an integer")
+        if v_loc < 0 or v_loc > 100:
+            raise HTTPException(status_code=400, detail="pl_local_pct must be 0..100")
+        prof_kwargs["pl_local_pct"] = v_loc
 
     prev_target = get_user(target) or {}
     with db_tx() as conn:

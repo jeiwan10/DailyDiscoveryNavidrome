@@ -218,6 +218,12 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN ui_lang TEXT NOT NULL DEFAULT '';")
         if "ui_theme" not in u_cols:
             conn.execute("ALTER TABLE users ADD COLUMN ui_theme TEXT NOT NULL DEFAULT '';")
+        if "pl_total_tracks" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN pl_total_tracks INTEGER;")
+        if "pl_max_per_artist" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN pl_max_per_artist INTEGER;")
+        if "pl_local_pct" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN pl_local_pct INTEGER;")
         us_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_storage)").fetchall()}
         if "nc_occ_profile" not in us_cols:
             conn.execute("ALTER TABLE user_storage ADD COLUMN nc_occ_profile TEXT NOT NULL DEFAULT '';")
@@ -365,6 +371,9 @@ def list_users() -> list[dict]:
         conn.close()
 
 
+_UNSET = object()
+
+
 def update_user_profile(
     username: str,
     *,
@@ -379,6 +388,9 @@ def update_user_profile(
     ui_theme: str | None = None,
     last_run_at: float | None = None,
     last_run_status: str | None = None,
+    pl_total_tracks: object = _UNSET,
+    pl_max_per_artist: object = _UNSET,
+    pl_local_pct: object = _UNSET,
     conn: sqlite3.Connection | None = None,
 ) -> None:
     updates: list[str] = []
@@ -416,6 +428,15 @@ def update_user_profile(
     if last_run_status is not None:
         updates.append("last_run_status=?")
         params.append(last_run_status)
+    if pl_total_tracks is not _UNSET:
+        updates.append("pl_total_tracks=?")
+        params.append(None if pl_total_tracks is None else int(pl_total_tracks))
+    if pl_max_per_artist is not _UNSET:
+        updates.append("pl_max_per_artist=?")
+        params.append(None if pl_max_per_artist is None else int(pl_max_per_artist))
+    if pl_local_pct is not _UNSET:
+        updates.append("pl_local_pct=?")
+        params.append(None if pl_local_pct is None else int(pl_local_pct))
     if not updates:
         return
     params.append(username)
@@ -1172,3 +1193,95 @@ def get_storage_progress(username: str) -> dict:
             if isinstance(data, dict):
                 return data
     return {"status": "idle", "step": "", "percent": 0, "detail": "", "completed": []}
+
+
+def get_global_playlist_limits() -> dict:
+    def _int_set(key: str, default: int, min_val: int, max_val: int | None = None) -> int:
+        raw = get_setting(key, "")
+        try:
+            v = int(float(raw)) if raw != "" else default
+        except (TypeError, ValueError):
+            v = default
+        if v < min_val:
+            v = min_val
+        if max_val is not None and v > max_val:
+            v = max_val
+        return v
+
+    max_total = _int_set("global_pl_max_total", 200, 1)
+    max_per_artist = _int_set("global_pl_max_per_artist", 0, 0)
+    max_rec_pct = _int_set("global_pl_max_rec_pct", 75, 0, 100)
+    return {
+        "max_total": max_total,
+        "max_per_artist": max_per_artist,
+        "max_rec_pct": max_rec_pct,
+        "min_local_pct": 100 - max_rec_pct,
+        "default_total_tracks": max(1, env_int("TOTAL_TRACKS", 150)),
+        "default_max_per_artist": max(0, env_int("MAX_PER_ARTIST", 3)),
+        "default_local_pct": 50,
+    }
+
+
+def set_global_playlist_limits(*, max_total: int, max_per_artist: int, max_rec_pct: int) -> dict:
+    if max_total < 1:
+        raise ValueError("max_total must be >= 1")
+    if max_per_artist < 0:
+        raise ValueError("max_per_artist must be >= 0 (0 = unlimited)")
+    if max_rec_pct < 0 or max_rec_pct > 100:
+        raise ValueError("max_rec_pct must be between 0 and 100")
+    with db_tx() as conn:
+        set_setting("global_pl_max_total", str(int(max_total)), conn=conn)
+        set_setting("global_pl_max_per_artist", str(int(max_per_artist)), conn=conn)
+        set_setting("global_pl_max_rec_pct", str(int(max_rec_pct)), conn=conn)
+    return get_global_playlist_limits()
+
+
+def resolve_effective_playlist_params(user_row: dict | None) -> dict:
+    limits = get_global_playlist_limits()
+    ur = user_row or {}
+
+    raw_tot = ur.get("pl_total_tracks")
+    raw_art = ur.get("pl_max_per_artist")
+    raw_loc = ur.get("pl_local_pct")
+
+    saved_total = max(1, int(raw_tot)) if raw_tot is not None else limits["default_total_tracks"]
+    saved_artist = max(0, int(raw_art)) if raw_art is not None else limits["default_max_per_artist"]
+    saved_local = max(0, min(100, int(raw_loc))) if raw_loc is not None else limits["default_local_pct"]
+
+    eff_total = min(saved_total, limits["max_total"])
+    eff_local = max(saved_local, limits["min_local_pct"])
+    if limits["max_per_artist"] > 0:
+        eff_artist = limits["max_per_artist"] if (saved_artist <= 0 or saved_artist > limits["max_per_artist"]) else saved_artist
+    else:
+        eff_artist = saved_artist
+
+    local_count = max(0, min(eff_total, round(eff_total * eff_local / 100.0)))
+    rec_count = eff_total - local_count
+
+    c_tot = eff_total != saved_total
+    c_art = eff_artist != saved_artist
+    c_loc = eff_local != saved_local
+
+    return {
+        "saved": {
+            "total_tracks": saved_total,
+            "max_per_artist": saved_artist,
+            "local_pct": saved_local,
+            "rec_pct": 100 - saved_local,
+        },
+        "effective": {
+            "total_tracks": eff_total,
+            "max_per_artist": eff_artist,
+            "local_pct": eff_local,
+            "rec_pct": 100 - eff_local,
+            "local_count": local_count,
+            "rec_count": rec_count,
+        },
+        "limits": limits,
+        "clamped": {
+            "total_tracks": c_tot,
+            "max_per_artist": c_art,
+            "local_pct": c_loc,
+            "any": bool(c_tot or c_art or c_loc),
+        },
+    }

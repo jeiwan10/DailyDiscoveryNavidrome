@@ -890,3 +890,11 @@ body.theme-y2k table.admin-tbl tbody tr:nth-child(even) { background: rgba(14,11
   .tabs { gap: 4px; overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; padding-bottom: 4px; }
   .tab-btn { white-space: nowrap; flex-shrink: 0; }
 }
+
+/* Playlist ratio slider */
+.pl-ratio-wrap { flex: 1; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pl-slider { width: 100%; cursor: pointer; accent-color: #0b57d0; }
+body.theme-dark .pl-slider { accent-color: #a8c7fa; }
+body.theme-metro .pl-slider { accent-color: #0078d7; }
+body.theme-y2k .pl-slider { accent-color: #00ffcc; }
+.pl-slider-ticks { display: flex; justify-content: space-between; font-size: 10px; opacity: 0.78; margin-top: -1px; }

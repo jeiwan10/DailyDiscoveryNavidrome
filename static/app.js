@@ -118,6 +118,31 @@ const I18N = {
     btn_diag: "Run System Diagnostics",
     sec_admin_local_users: "Local Accounts (Downloaders-Only Mode)",
     btn_save_local_user: "Save Local User",
+    pl_params_title: "Playlist parameters",
+    lbl_pl_total: "Tracks per playlist:",
+    lbl_pl_artist: "Max per artist (0=unlim):",
+    lbl_pl_ratio: "Own / Recs ratio:",
+    btn_save_pl_params: "Save parameters",
+    pl_params_saved: "Playlist parameters saved.",
+    pl_unlim: "unlimited",
+    sec_admin_pl_limits: "Global Playlist Limits",
+    lbl_gl_max_total: "Max tracks per playlist:",
+    lbl_gl_max_artist: "Max per artist (0=unlim):",
+    lbl_gl_max_rec: "Max new/recs share (%):",
+    btn_save_gl_limits: "Save Global Limits",
+    gl_limits_saved: "Global playlist limits saved.",
+    lbl_adm_pl_total: "Playlist tracks:",
+    lbl_adm_pl_artist: "Max per artist (0=unlim):",
+    lbl_adm_pl_local: "Own library (%):",
+    pf_lbl_status: "Status",
+    pf_lbl_last_ok: "Last full OK",
+    pf_lbl_next: "Next",
+    pf_lbl_queue: "Queue",
+    pf_never: "never",
+    pf_next_tick: "next tick",
+    pf_queued_act: "queued (activation)",
+    pf_retry_at: "retry @",
+    pf_cont_batch: "continuing batch",
     sec_admin_prefetch: "MusicBrainz / ListenBrainz Cache Prefetcher",
     lbl_prefetch_interval: "Full run interval (hours, 1–168):",
     btn_save_prefetch: "Save Interval",
@@ -314,6 +339,31 @@ const I18N = {
     btn_diag: "Запустить диагностику",
     sec_admin_local_users: "Локальные учётные записи (только загрузчики)",
     btn_save_local_user: "Сохранить пользователя",
+    pl_params_title: "Параметры сборки плейлистов",
+    lbl_pl_total: "Треков в плейлисте:",
+    lbl_pl_artist: "Макс. на артиста (0=без лим.):",
+    lbl_pl_ratio: "Своя / Рекомендации:",
+    btn_save_pl_params: "Сохранить параметры",
+    pl_params_saved: "Параметры сборки плейлистов сохранены.",
+    pl_unlim: "без лимита",
+    sec_admin_pl_limits: "Глобальные лимиты плейлистов",
+    lbl_gl_max_total: "Макс. треков в плейлисте:",
+    lbl_gl_max_artist: "Макс. на артиста (0=без лим.):",
+    lbl_gl_max_rec: "Макс. доля новых песен (%):",
+    btn_save_gl_limits: "Сохранить лимиты",
+    gl_limits_saved: "Глобальные лимиты сохранены.",
+    lbl_adm_pl_total: "Треков в плейлисте:",
+    lbl_adm_pl_artist: "Макс. на артиста (0=без лим.):",
+    lbl_adm_pl_local: "Своя библиотека (%):",
+    pf_lbl_status: "Статус",
+    pf_lbl_last_ok: "Последний полный OK",
+    pf_lbl_next: "Следующий",
+    pf_lbl_queue: "Очередь",
+    pf_never: "никогда",
+    pf_next_tick: "ближайший тик",
+    pf_queued_act: "в очереди (активация)",
+    pf_retry_at: "повтор в",
+    pf_cont_batch: "продолжение пачки",
     sec_admin_prefetch: "Автопополнение кэша MusicBrainz / ListenBrainz",
     lbl_prefetch_interval: "Интервал полного запуска (часы, 1–168):",
     btn_save_prefetch: "Сохранить интервал",
@@ -421,6 +471,7 @@ let yamdlPoll = null;
 let gamdlPoll = null;
 let gamdlApiPoll = null;
 let savedStorageState = {};
+let lastPlaylistParams = null;
 const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
 
 (function sanitizeLocationUrl() {
@@ -656,6 +707,7 @@ function applyTranslations() {
   applyAppModeVisibility();
   updateLiveStatus();
   updateLogStatusBar();
+  if (lastPlaylistParams) renderUserPlaylistParams(lastPlaylistParams, true);
   renderAllJobsViews();
 }
 
@@ -942,6 +994,7 @@ async function loadConfig(opts = {}) {
       ? `Mode: Downloaders Only${diskInfo}`
       : `Last run: ${lastTs} (${prof.last_run_status || "n/a"})`;
 
+    if (!standalone && cfg.playlist_params) renderUserPlaylistParams(cfg.playlist_params, preserveForms);
     if (!preserveForms) {
       document.getElementById("prof-active").checked = Boolean(prof.service_active);
       document.getElementById("prof-lb-user").value = prof.lb_user || "";
@@ -1748,6 +1801,112 @@ async function triggerAdminPrefetchRun() {
   }
 }
 
+let activeMinLocalPct = 25;
+
+function sliderPosToOwnPct(posVal, minPct) {
+  const pos = Math.max(0, Math.min(100, Number(posVal)));
+  const minP = Math.max(0, Math.min(100, Number(minPct)));
+  if (minP >= 100) return 100;
+  if (minP < 50) {
+    if (pos <= 50) return Math.round(minP + (pos / 50) * (50 - minP));
+    return Math.round(50 + ((pos - 50) / 50) * 50);
+  }
+  return Math.round(minP + (pos / 100) * (100 - minP));
+}
+
+function ownPctToSliderPos(ownVal, minPct) {
+  const own = Math.max(0, Math.min(100, Number(ownVal)));
+  const minP = Math.max(0, Math.min(100, Number(minPct)));
+  if (minP >= 100) return 100;
+  if (own <= minP) return 0;
+  if (minP < 50) {
+    if (own <= 50) return Math.round(((own - minP) / (50 - minP)) * 50);
+    return Math.round(50 + ((own - 50) / 50) * 50);
+  }
+  return Math.round(((own - minP) / (100 - minP)) * 100);
+}
+
+function updatePlaylistRatioReadout() {
+  const slider = document.getElementById("pl-local-pct");
+  const hidden = document.getElementById("pl-local-pct-val");
+  const totEl = document.getElementById("pl-total-tracks");
+  const out = document.getElementById("pl-ratio-readout");
+  if (!slider || !out) return;
+  const ownPct = sliderPosToOwnPct(slider.value, activeMinLocalPct);
+  if (hidden) hidden.value = String(ownPct);
+  const recPct = 100 - ownPct;
+  const tot = Math.max(1, Number(totEl?.value || 150));
+  const ownCnt = Math.round((tot * ownPct) / 100);
+  const recCnt = tot - ownCnt;
+  out.textContent = currentLang === "ru"
+    ? `${ownPct}% своих / ${recPct}% рек. (${ownCnt} / ${recCnt})`
+    : `${ownPct}% own / ${recPct}% recs (${ownCnt} / ${recCnt})`;
+}
+
+function renderUserPlaylistParams(pp, preserveInputs = false) {
+  if (!pp) return;
+  lastPlaylistParams = pp;
+  const lim = pp.limits || {};
+  const sav = pp.saved || {};
+  const eff = pp.effective || {};
+  const cl = pp.clamped || {};
+  activeMinLocalPct = Math.max(0, Math.min(100, Number(lim.min_local_pct ?? 25)));
+
+  const totEl = document.getElementById("pl-total-tracks");
+  const artEl = document.getElementById("pl-max-per-artist");
+  const slEl = document.getElementById("pl-local-pct");
+  const tMin = document.getElementById("pl-tick-min");
+  const tMid = document.getElementById("pl-tick-mid");
+  const tMax = document.getElementById("pl-tick-max");
+  const hintEl = document.getElementById("pl-params-hint");
+
+  if (totEl) {
+    totEl.min = "1";
+    if (lim.max_total) totEl.max = String(lim.max_total);
+    if (!preserveInputs && document.activeElement !== totEl) totEl.value = sav.total_tracks ?? eff.total_tracks ?? 150;
+  }
+  if (artEl) {
+    if (lim.max_per_artist > 0) {
+      artEl.min = "1";
+      artEl.max = String(lim.max_per_artist);
+    } else {
+      artEl.min = "0";
+      artEl.removeAttribute("max");
+    }
+    if (!preserveInputs && document.activeElement !== artEl) artEl.value = sav.max_per_artist ?? eff.max_per_artist ?? 3;
+  }
+  if (slEl) {
+    slEl.min = "0";
+    slEl.max = "100";
+    slEl.disabled = activeMinLocalPct >= 100;
+    const targetOwn = Math.max(activeMinLocalPct, Number(sav.local_pct ?? eff.local_pct ?? 50));
+    if (!preserveInputs && document.activeElement !== slEl) {
+      slEl.value = String(ownPctToSliderPos(targetOwn, activeMinLocalPct));
+    }
+  }
+  if (tMin) tMin.textContent = `${activeMinLocalPct}%`;
+  if (tMid) tMid.textContent = activeMinLocalPct < 50 ? "50 / 50" : `${Math.round((activeMinLocalPct + 100) / 2)}%`;
+  if (tMax) tMax.textContent = "100%";
+  updatePlaylistRatioReadout();
+
+  if (hintEl) {
+    const artLimTxt = lim.max_per_artist > 0 ? `<= ${lim.max_per_artist}` : t("pl_unlim");
+    const parts = [
+      currentLang === "ru"
+        ? `Лимиты сервера: макс. ${lim.max_total || 200} треков, артист: ${artLimTxt}, макс. новых: ${lim.max_rec_pct ?? 75}%`
+        : `Server limits: max ${lim.max_total || 200} tracks, artist: ${artLimTxt}, max new: ${lim.max_rec_pct ?? 75}%`,
+    ];
+    if (cl.any) {
+      parts.push(
+        currentLang === "ru"
+          ? `⚠ Действует ограничение: ${eff.total_tracks} / ${eff.max_per_artist} / ${eff.local_pct}% своих`
+          : `⚠ Effective (clamped): ${eff.total_tracks} / ${eff.max_per_artist} / ${eff.local_pct}% own`,
+      );
+    }
+    hintEl.textContent = parts.join(" • ");
+  }
+}
+
 function renderAdminPrefetchStatus(pf) {
   const stEl = document.getElementById("admin-prefetch-status");
   const inp = document.getElementById("pf-interval-hours");
@@ -1755,18 +1914,18 @@ function renderAdminPrefetchStatus(pf) {
     inp.value = pf.interval_hours;
   }
   if (!stEl) return;
-  const lastOk = pf.last_success_at ? new Date(pf.last_success_at * 1000).toLocaleString() : "never";
-  let nextTxt = "next tick";
+  const lastOk = pf.last_success_at ? new Date(pf.last_success_at * 1000).toLocaleString() : t("pf_never");
+  let nextTxt = t("pf_next_tick");
   if (pf.requested) {
-    nextTxt = "queued (activation)";
+    nextTxt = t("pf_queued_act");
   } else if (pf.retry_after && pf.retry_after > 0) {
-    nextTxt = "retry @ " + new Date(pf.retry_after * 1000).toLocaleString();
+    nextTxt = `${t("pf_retry_at")} ${new Date(pf.retry_after * 1000).toLocaleString()}`;
   } else if (pf.queue_count > 0) {
-    nextTxt = `continuing batch (${pf.queue_count} left)`;
+    nextTxt = `${t("pf_cont_batch")} (${pf.queue_count})`;
   } else if (pf.next_run_at && pf.next_run_at > 0) {
     nextTxt = new Date(pf.next_run_at * 1000).toLocaleString();
   }
-  stEl.textContent = `Status: ${pf.last_status || "idle"} | Last full OK: ${lastOk} | Next: ${nextTxt} | Queue: ${pf.queue_count || 0}`;
+  stEl.textContent = `${t("pf_lbl_status")}: ${pf.last_status || "idle"} | ${t("pf_lbl_last_ok")}: ${lastOk} | ${t("pf_lbl_next")}: ${nextTxt} | ${t("pf_lbl_queue")}: ${pf.queue_count || 0}`;
 }
 
 async function loadAdminOverview() {
@@ -1782,6 +1941,14 @@ async function loadAdminOverview() {
   }
   let occProfileNames = [];
   if (d.mb_prefetch) renderAdminPrefetchStatus(d.mb_prefetch);
+  if (d.playlist_limits) {
+    const gl = d.playlist_limits;
+    const mt = document.getElementById("gl-max-total"); if (mt) mt.value = gl.max_total;
+    const ma = document.getElementById("gl-max-artist"); if (ma) ma.value = gl.max_per_artist;
+    const mr = document.getElementById("gl-max-rec"); if (mr) mr.value = gl.max_rec_pct;
+    const gh = document.getElementById("gl-limits-hint");
+    if (gh) gh.textContent = currentLang === "ru" ? `Мин. доля своей библиотеки: ${gl.min_local_pct}%` : `Min own library share: ${gl.min_local_pct}%`;
+  }
   if (d.global_nextcloud) {
     document.getElementById("glob-nc-en").checked = Boolean(d.global_nextcloud.enabled);
     document.getElementById("glob-nc-cmd").value = d.global_nextcloud.occ_cmd || "";
@@ -1797,7 +1964,7 @@ async function loadAdminOverview() {
     `Disk: ${d.disk.free_gb || "?"} GB free / ${d.disk.total_gb || "?"} GB total | MB Cache: ${d.mb_cache_count}`;
 
   const usersWrap = document.getElementById("admin-users-wrap");
-  const uTbl = buildAdminTable(["User", "SSO", "Active", "Dirs", "OCC", "Quota", "Status", "Root"]);
+  const uTbl = buildAdminTable(["User", "SSO", "Active", "Dirs", "OCC", "Quota", "PL", "Status", "Root"]);
   (d.users || []).forEach((u) => {
     const st = u.storage || {};
     const tr = document.createElement("tr");
@@ -1809,6 +1976,7 @@ async function loadAdminOverview() {
       st.dirs_confirmed ? "OK" : "NO",
       st.nextcloud_enabled ? "ON" : "OFF",
       String(u.quota_gb) + "G",
+      (() => { const ep = (u.playlist_params && u.playlist_params.effective) || {}; const cl = (u.playlist_params && u.playlist_params.clamped) || {}; return ep.total_tracks != null ? `${ep.total_tracks}${cl.total_tracks ? "*" : ""}/${ep.max_per_artist}${cl.max_per_artist ? "*" : ""}/${ep.local_pct}%${cl.local_pct ? "*" : ""}` : "-"; })(),
       u.last_run_status || "-",
       st.music_root || "-",
     ].forEach((val) => {
@@ -1858,6 +2026,10 @@ function fillAdminUser(u, st, occProfileNames = []) {
   document.getElementById("adm-sso").checked = Boolean(u.sso_enabled);
   document.getElementById("adm-active").checked = Boolean(u.service_active);
   document.getElementById("adm-quota").value = u.quota_gb;
+  const _ps = (u.playlist_params && u.playlist_params.saved) || {};
+  const _pt = document.getElementById("adm-pl-total"); if (_pt) _pt.value = _ps.total_tracks ?? "";
+  const _pa = document.getElementById("adm-pl-artist"); if (_pa) _pa.value = _ps.max_per_artist ?? "";
+  const _pl = document.getElementById("adm-pl-local"); if (_pl) _pl.value = _ps.local_pct ?? "";
   document.getElementById("adm-mr").value = st.music_root || "";
   document.getElementById("adm-dd").value = st.discovery_dir || "";
   document.getElementById("adm-vd").value = st.various_dir || "";
@@ -2038,6 +2210,36 @@ document.getElementById("storageForm").addEventListener("submit", async (e) => {
   }
 });
 
+document.getElementById("pl-local-pct")?.addEventListener("input", updatePlaylistRatioReadout);
+document.getElementById("pl-total-tracks")?.addEventListener("input", updatePlaylistRatioReadout);
+
+document.getElementById("plParamsForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/user/playlist-settings", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    alert(data.detail || "Error");
+    return;
+  }
+  if (data.playlist_params) renderUserPlaylistParams(data.playlist_params, false);
+  alert(t("pl_params_saved"));
+});
+
+document.getElementById("adminPlLimitsForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/admin/playlist-limits", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    alert(data.detail || "Error");
+    return;
+  }
+  alert(t("gl_limits_saved"));
+  loadAdminOverview();
+  loadConfig({ preserveForms: true });
+});
+
 document.getElementById("prefetchForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   const res = await apiFetch("./api/admin/prefetch", { method: "POST", body: new FormData(e.target) });
@@ -2080,7 +2282,7 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
   if (!document.getElementById("adm-sso").checked) fd.set("sso_enabled", "0");
   if (!document.getElementById("adm-active").checked) fd.set("service_active", "0");
   if (!document.getElementById("adm-nc").checked) fd.set("nextcloud_enabled", "0");
-  ["music_root", "discovery_dir", "various_dir", "various_albums_dir"].forEach((k) => {
+  ["music_root", "discovery_dir", "various_dir", "various_albums_dir", "pl_total_tracks", "pl_max_per_artist", "pl_local_pct"].forEach((k) => {
     if (!String(fd.get(k) || "").trim()) fd.delete(k);
   });
   const res = await apiFetch("./api/admin/user", { method: "POST", body: fd });
@@ -2173,12 +2375,20 @@ function restoreWindowPositions() {
   } catch (e) {}
   WINDOW_IDS.forEach((id) => {
     const el = document.getElementById(id);
+    if (!el) return;
     const saved = pos[id];
-    if (!el || !saved) return;
     const maxX = Math.max(0, window.innerWidth - (el.offsetWidth || 640));
     const maxY = Math.max(0, window.innerHeight - (el.offsetHeight || 250) - 30);
-    el.style.left = Math.max(0, Math.min(Number(saved.left) || 0, maxX)) + "px";
-    el.style.top = Math.max(0, Math.min(Number(saved.top) || 0, maxY)) + "px";
+    if (saved) {
+      el.style.left = Math.max(0, Math.min(Number(saved.left) || 0, maxX)) + "px";
+      el.style.top = Math.max(0, Math.min(Number(saved.top) || 0, maxY)) + "px";
+    } else {
+      const rect = el.getBoundingClientRect();
+      if (rect.right > window.innerWidth || rect.bottom > (window.innerHeight - 30)) {
+        el.style.left = Math.max(0, Math.min(rect.left, maxX)) + "px";
+        el.style.top = Math.max(0, Math.min(rect.top, maxY)) + "px";
+      }
+    }
   });
 }
 

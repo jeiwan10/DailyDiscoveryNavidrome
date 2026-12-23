@@ -142,6 +142,32 @@
 
           <fieldset class="tile-card tile-playlists full-only">
             <legend data-i18n="sec_playlists">Playlists</legend>
+            <details class="dl-advanced-details" id="pl-params-details">
+              <summary data-i18n="pl_params_title">Playlist parameters</summary>
+              <form id="plParamsForm" method="post" action="javascript:void(0);" onsubmit="return false;" style="margin-top:8px;">
+                <div class="form-row">
+                  <label for="pl-total-tracks" data-i18n="lbl_pl_total">Tracks per playlist:</label>
+                  <input type="number" min="1" step="1" id="pl-total-tracks" name="total_tracks" class="input-retro" value="150" required>
+                </div>
+                <div class="form-row">
+                  <label for="pl-max-per-artist" data-i18n="lbl_pl_artist">Max per artist (0=unlim):</label>
+                  <input type="number" min="0" step="1" id="pl-max-per-artist" name="max_per_artist" class="input-retro" value="3" required>
+                </div>
+                <div class="form-row">
+                  <label for="pl-local-pct" data-i18n="lbl_pl_ratio">Own / Recs ratio:</label>
+                  <div class="pl-ratio-wrap">
+                    <input type="hidden" id="pl-local-pct-val" name="local_pct" value="50">
+                    <input type="range" min="0" max="100" step="1" id="pl-local-pct" class="pl-slider" value="50">
+                    <div class="pl-slider-ticks"><span id="pl-tick-min">25%</span><span id="pl-tick-mid">50 / 50</span><span id="pl-tick-max">100%</span></div>
+                    <div id="pl-ratio-readout" class="status-meta"></div>
+                  </div>
+                </div>
+                <div id="pl-params-hint" class="status-meta" style="margin-bottom:4px;"></div>
+                <div class="btn-row">
+                  <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_pl_params">Save parameters</button>
+                </div>
+              </form>
+            </details>
             <div class="btn-row">
               <button type="button" class="btn-retro btn-primary" onclick="triggerRebuild(false, false)" data-i18n="btn_rebuild">Rebuild playlist</button>
               <button type="button" class="btn-retro btn-tonal" onclick="triggerRebuild(true, false)" data-i18n="btn_init">Initialize all 3 (--init)</button>
@@ -365,6 +391,27 @@
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_local_user">Save Local User</button></div>
             </form>
           </fieldset>
+          <fieldset class="full-only" id="admin-pl-limits-fieldset">
+            <legend data-i18n="sec_admin_pl_limits">Global Playlist Limits</legend>
+            <form id="adminPlLimitsForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+              <div class="form-row">
+                <label for="gl-max-total" data-i18n="lbl_gl_max_total">Max tracks per playlist:</label>
+                <input type="number" min="1" step="1" id="gl-max-total" name="max_total" class="input-retro" value="200" required>
+              </div>
+              <div class="form-row">
+                <label for="gl-max-artist" data-i18n="lbl_gl_max_artist">Max per artist (0=unlim):</label>
+                <input type="number" min="0" step="1" id="gl-max-artist" name="max_per_artist" class="input-retro" value="0" required>
+              </div>
+              <div class="form-row">
+                <label for="gl-max-rec" data-i18n="lbl_gl_max_rec">Max new/recs share (%):</label>
+                <input type="number" min="0" max="100" step="1" id="gl-max-rec" name="max_rec_pct" class="input-retro" value="75" required>
+              </div>
+              <div id="gl-limits-hint" class="status-meta" style="margin-bottom:4px;"></div>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_gl_limits">Save Global Limits</button>
+              </div>
+            </form>
+          </fieldset>
           <fieldset class="full-only" id="admin-prefetch-fieldset">
             <legend data-i18n="sec_admin_prefetch">MusicBrainz / ListenBrainz Cache Prefetcher</legend>
             <div id="admin-prefetch-status" class="status-meta" style="margin-bottom:6px;"></div>
@@ -397,6 +444,9 @@
               <div class="form-row full-only"><label>SSO Enabled:</label><input type="checkbox" id="adm-sso" name="sso_enabled" value="1" class="switch-input"></div>
               <div class="form-row full-only"><label>Service Active:</label><input type="checkbox" id="adm-active" name="service_active" value="1" class="switch-input" checked></div>
               <div class="form-row"><label>Quota (GB, 0=unlim):</label><input type="number" step="0.5" min="0" id="adm-quota" name="quota_gb" class="input-retro" value="5.0"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_total">Playlist tracks:</label><input type="number" min="1" step="1" id="adm-pl-total" name="pl_total_tracks" class="input-retro" placeholder="default"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_artist">Max per artist (0=unlim):</label><input type="number" min="0" step="1" id="adm-pl-artist" name="pl_max_per_artist" class="input-retro" placeholder="default"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_local">Own library (%):</label><input type="number" min="0" max="100" step="1" id="adm-pl-local" name="pl_local_pct" class="input-retro" placeholder="default"></div>
               <div class="form-row"><label>music_root:</label><input type="text" id="adm-mr" name="music_root" class="input-retro"></div>
               <div class="form-row"><label>discovery_dir:</label><input type="text" id="adm-dd" name="discovery_dir" class="input-retro"></div>
               <div class="form-row"><label>various_dir:</label><input type="text" id="adm-vd" name="various_dir" class="input-retro"></div>
