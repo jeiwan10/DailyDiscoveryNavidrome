@@ -721,7 +721,7 @@ def sync_listenbrainz_weekly(
     headers = {"User-Agent": ua, "Accept": "application/json"}
     if lb_token:
         headers["Authorization"] = f"Token {lb_token}"
-    url = f"https://api.listenbrainz.org/1/user/{quote(lb_user, safe='')}/playlists/createdfor?count=10"
+    url = f"https://api.listenbrainz.org/1/user/{quote(lb_user, safe='')}/playlists/createdfor?count=25"
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -730,9 +730,13 @@ def sync_listenbrainz_weekly(
         return 0
 
     latest_by_slot: dict[str, dict] = {}
+    seen_titles: list[str] = []
     for item in data.get("playlists") or []:
         pl = item.get("playlist") or {}
-        low = (pl.get("title") or "").strip().lower()
+        raw_title = (pl.get("title") or "").strip()
+        if raw_title:
+            seen_titles.append(raw_title)
+        low = raw_title.lower()
         if "weekly exploration" in low:
             slot_name = "LB Weekly Exploration"
         elif "weekly jams" in low:
@@ -742,6 +746,15 @@ def sync_listenbrainz_weekly(
         prev = latest_by_slot.get(slot_name)
         if not prev or str(pl.get("date") or "") > str(prev.get("date") or ""):
             latest_by_slot[slot_name] = pl
+
+    if not latest_by_slot:
+        titles_preview = ", ".join(seen_titles[:5]) if seen_titles else "none"
+        log_msg(
+            f"ListenBrainz has not generated Weekly Exploration / Weekly Jams for '{lb_user}' yet (createdfor titles: {titles_preview})",
+            level="WARN",
+            user=username,
+        )
+        return 0
 
     local_by_norm = {s["norm"]: s["id"] for s in local_pool if s["norm"]}
     search_cache: dict[str, str | None] = {}
@@ -1180,7 +1193,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             return "error"
 
         music_root = Path(storage["music_root"]) if dirs_ok else Path()
-        if dirs_ok:
+        if dirs_ok and not weekly_only:
             discovery_dir = Path(storage["discovery_dir"])
             active_abs_paths = {normalize_managed_path(music_root / p) for p in active_rel_paths}
             _report_progress(job_id, 15.0, "feedback", "Processing starred & expired tracks")
@@ -1213,8 +1226,11 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             _report_progress(job_id, 35.0, "local_pool", "Loading local library")
             owned_by_id = get_owned_playlists_by_id(creds)
             existing_map = {str(pl["name"]): pid for pid, pl in owned_by_id.items() if pl.get("name")}
-            targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init, owned_by_id=owned_by_id)
             pl_eff = resolve_effective_playlist_params(user_obj)["effective"]
+            if weekly_only:
+                targets = []
+            else:
+                targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init, owned_by_id=owned_by_id)
             local_pool = get_random_local_songs(creds, count=max(6500, pl_eff["total_tracks"] * max(1, len(targets)) * 4))
         except Exception as exc:
             log_msg(tr("dd_api_error", endpoint="Subsonic", err=exc), level="ERROR", user=username, exc=exc)
