@@ -108,6 +108,7 @@ The interactive installer guides you through:
   - `Initialize all 3 (--init)`: Generates all three discovery playlists from scratch.
   - `Preview (--dry-run)`: Simulates playlist rotation and logs decisions without modifying files.
   - `Rebuild (local only)`: Rebuilds playlists strictly from existing library files without downloading new tracks.
+  - `Sync LB Weekly`: Forces an immediate sync of `LB Weekly Exploration` and `LB Weekly Jams` (downloading missing tracks if enabled in Profile).
 - **Nextcloud Scan:** Triggers asynchronous `occ files:scan` for `all`, `music`, `Various`, `Various Albums`, or `DailyDiscovery`.
 - **Active Tasks & Queues:** Live task cards showing queue position, percentage bar, stage detail, and cancellation buttons.
 
@@ -116,7 +117,8 @@ The interactive installer guides you through:
 ### Tab 2: Profile & Storage
 - **ListenBrainz User & Token:** Connects your personal ListenBrainz profile for recommendations.
 - **Downloader priority:** Comma-separated provider fallback order (e.g. `yadal,yamdl,gamdl`).
-- **Sync Weekly Exploration/Jams:** Automatically creates and updates ListenBrainz weekly playlists matching your library.
+- **Sync Weekly Exploration/Jams:** Automatically creates and updates ListenBrainz weekly playlists.
+- **Download missing Weekly tracks:** Downloads missing songs from `LB Weekly Exploration` / `Jams` into `DailyDiscovery`.
 - **Recommendation Service Activation:**
   - `Activate Recommendation Service`: Prepares `DailyDiscovery`, `Various`, and `Various Albums` inside your library (`1775` sticky bit) with two-level protection.
   - `Stop Recommendations`: Pauses automated rotations while keeping all your files completely intact.
@@ -340,6 +342,7 @@ sudo bash install.sh
   - `Инициализировать все 3 (--init)`: Заполняет все три плейлиста рекомендаций одновременно.
   - `Предпросмотр (--dry-run)`: Симулирует сборку плейлиста и записывает план в лог без скачивания и удаления файлов.
   - `Обновить только из локальных файлов`: Собирает плейлисты строго из имеющихся локальных треков без загрузки из сети.
+  - `Обновить LB Weekly`: Принудительная сборка только плейлистов `LB Weekly Exploration` и `LB Weekly Jams` (со скачиванием недостающих треков, если включено в Профиле).
 - **Сканирование Nextcloud:** Запуск асинхронного сканирования `occ files:scan` для `all`, `music`, `Various`, `Various Albums` или `DailyDiscovery`.
 - **Активные задачи и очереди:** Карточки выполняемых задач с отображением позиции в очереди, процента, этапа и кнопками отмены.
 
@@ -349,6 +352,7 @@ sudo bash install.sh
 - **Пользователь и токен ListenBrainz:** Привязка профиля ListenBrainz для получения персональных рекомендаций.
 - **Приоритет загрузчиков:** Список сервисов через запятую в порядке приоритета (например `yadal,yamdl,gamdl`).
 - **Синхронизация Weekly Exploration/Jams:** Включение автоматического создания еженедельных плейлистов ListenBrainz.
+- **Скачивать недостающие для Weekly:** Загружает отсутствующие в библиотеке треки из `LB Weekly Exploration` / `Jams` в папку `DailyDiscovery`.
 - **Активация рекомендательного сервиса:**
   - `Активировать рекомендательный сервис`: Создаёт и настраивает папки `DailyDiscovery`, `Various` и `Various Albums` с правами `1775` и двухступенчатой защитой.
   - `Остановить рекомендации`: Приостанавливает фоновую ротацию плейлистов без удаления файлов.

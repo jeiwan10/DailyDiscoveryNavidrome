@@ -553,6 +553,8 @@ All requests requiring authentication must pass the Bearer token in the `X-ND-To
 | `/api/user/activate` | `POST` | User (Full) | Creates storage directories (`1775`), confirms permissions, and enables discovery service. |
 | `/api/user/deactivate` | `POST` | User (Full) | Pauses discovery runs without deleting existing media files. |
 | `/api/rebuild` | `POST` | User (Full) | Enqueues background discovery playlist rotation (`init=0\|1`, `dry_run=0\|1`, `no_download=0\|1`). |
+| `/api/weekly/sync` | `POST` | User (Full) | Forces immediate `LB Weekly Exploration` & `Jams` sync (`--weekly-only`, `no_download=0\|1`). |
+| `/api/admin/playlist-schedule` | `POST` | Admin (Full) | Configures auto-build schedule (`auto_enabled`, `interval_days` 1..30, `jitter_hours` 0..48). |
 
 ### 7.3 Media Search, Downloader & Multi-Part ZIP
 | Endpoint | Method | Access | Description |

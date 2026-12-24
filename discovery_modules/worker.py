@@ -22,10 +22,14 @@ from discovery_modules.db import (
     delete_job_files,
     record_job_files,
     finish_job,
+    enqueue_job_with_limits,
     get_conn,
+    get_playlist_schedule_status,
     get_system_nd_creds,
     get_user,
     get_user_storage,
+    list_users,
+    mark_playlist_schedule_run,
     init_db,
     mark_interrupted_jobs,
     update_job_progress,
@@ -174,6 +178,68 @@ def _cleanup_orphan_zip_dirs() -> None:
         with contextlib.suppress(OSError):
             if (time.time() - p.stat().st_mtime) > 120:
                 shutil.rmtree(p, ignore_errors=True)
+
+
+def _exec_weekly_sync_job(job: dict, payload: dict) -> dict:
+    if is_downloaders_only():
+        return {"status": "cancelled", "ok": False}
+    username = job["username"]
+    venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
+    py_bin = str(venv_py) if venv_py.is_file() else sys.executable or "/usr/bin/python3"
+    job_id = str(job.get("job_id") or "")
+    cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), f"--user={username}", "--weekly-only"]
+    if job_id:
+        cmd.append(f"--job-id={job_id}")
+    if payload.get("no_download"):
+        cmd.append("--no-download")
+    update_job_progress(job_id, 5.0, "starting", f"Syncing LB Weekly ({username})")
+    log_msg(f"[WEB] Starting LB Weekly sync (user={username})", user=username)
+    proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), capture_output=True, text=True, timeout=3600)
+    if proc.returncode not in (0, 3, 4, 5, 6):
+        full_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        for line in full_err.splitlines():
+            if line.strip():
+                log_msg(_mask_sensitive(line.strip()), level="DL_RAW", user=username)
+        raise RuntimeError(f"weekly_sync failed (rc={proc.returncode})")
+    if proc.returncode == 3:
+        return {"status": "skipped_lock_busy", "ok": False}
+    if proc.returncode == 5:
+        return {"status": "skipped_busy", "ok": True}
+    if proc.returncode == 6:
+        return {"status": "done_no_tracks", "ok": True}
+    return {"status": "done", "ok": True}
+
+
+def _check_scheduled_playlist_runs() -> None:
+    if is_downloaders_only():
+        return
+    sched = get_playlist_schedule_status()
+    if not sched.get("auto_enabled"):
+        return
+    next_at = float(sched.get("next_run_at") or 0.0)
+    now = time.time()
+    if next_at <= 0.0 or now < next_at:
+        return
+    mark_playlist_schedule_run(when=now)
+    enqueued = 0
+    conn = get_conn()
+    try:
+        active_rows = conn.execute(
+            "SELECT DISTINCT username FROM jobs_queue WHERE job_type='discovery_run' AND status IN ('queued', 'running')"
+        ).fetchall()
+        already_active = {str(r["username"]) for r in active_rows}
+    finally:
+        conn.close()
+    for u in list_users():
+        uname = str(u.get("username") or "")
+        st = get_user_storage(uname)
+        if u.get("service_active") and st.get("dirs_confirmed") and uname not in already_active:
+            jid = secrets.token_hex(16)
+            ok, _, _ = enqueue_job_with_limits(jid, uname, "discovery_run", {"init": False, "dry_run": False, "no_download": False})
+            if ok:
+                enqueued += 1
+    if enqueued > 0:
+        log_msg(f"[SCHEDULER] Queued automatic playlist build for {enqueued} user(s) (interval={sched['interval_days']}d)")
 
 
 def _exec_discovery_job(job: dict, payload: dict) -> dict:
@@ -426,6 +492,7 @@ def _worker_loop() -> None:
                 cleanup_expired_zip_jobs(ZIP_ROOT)
                 cleanup_old_jobs()
                 _cleanup_orphan_zip_dirs()
+                _check_scheduled_playlist_runs()
                 last_cleanup = time.time()
 
             job = claim_next_job()
@@ -453,6 +520,8 @@ def _worker_loop() -> None:
                 with lang_context(user_lang):
                     if job_type == "discovery_run":
                         res = _exec_discovery_job(job, payload)
+                    elif job_type == "weekly_sync":
+                        res = _exec_weekly_sync_job(job, payload)
                     elif job_type == "provider_download":
                         res = _exec_provider_download(job, payload)
                     elif job_type == "nextcloud_scan":

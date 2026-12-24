@@ -246,7 +246,7 @@ const I18N = {
     btn_delete_job_files: "Delete files",
     btn_delete_archive: "Delete archive",
     zip_part_lbl: "Part",
-    tip_playlists: "Rebuild rotates the oldest idle slot (1..3). --init refreshes all 3. --dry-run simulates without writing. Local-only skips downloads.",
+    tip_playlists: "Rebuild rotates the oldest idle slot (1..3). --init refreshes all 3. --dry-run simulates without writing. Local-only skips downloads. Sync LB Weekly updates only LB Weekly Exploration & Jams.",
     tip_nc_scan: "Runs Nextcloud occ files:scan for the selected directory so newly downloaded files appear in Nextcloud.",
     tip_warmup: "Imports track history into ListenBrainz in an isolated background thread without blocking downloads or playlists.",
     tip_yadal_auth: "Official TIDAL PKCE OAuth flow processed locally. Tokens are encrypted per user and decrypted only in RAM (/dev/shm).",
@@ -261,7 +261,22 @@ const I18N = {
     policy_modal_title: "⚠ Yandex Music Playlist",
     policy_modal_desc: "Not all tracks in a Yandex Music playlist may be available in lossless (FLAC). What should happen if a non-lossless track is encountered?",
     btn_policy_skip: "Skip non-lossless tracks",
-    btn_policy_lossy: "Download in max available quality (lossless or lossy)"
+    btn_policy_lossy: "Download in max available quality (lossless or lossy)",
+    btn_sync_weekly: "Sync LB Weekly",
+    lbl_weekly_dl: "Download missing Weekly tracks:",
+    sec_admin_pl_schedule: "Playlist Auto-Build Schedule",
+    lbl_sched_en: "Auto-build enabled:",
+    lbl_sched_days: "Build interval (days, 1–30):",
+    lbl_sched_jitter: "Random jitter window (hours, 0–48):",
+    btn_save_sched: "Save Schedule",
+    sched_saved: "Playlist auto-build schedule saved.",
+    sched_every_d: "Auto-build: every",
+    sched_days_unit: "d",
+    sched_jitter_unit: "h jitter",
+    sched_disabled: "Auto-build: paused by admin",
+    sched_next: "Next",
+    sched_last: "Last",
+    sched_never: "never"
   },
   ru: {
     title: "Daily Discovery – Веб-портал",
@@ -506,7 +521,7 @@ const I18N = {
     btn_delete_job_files: "Удалить файлы",
     btn_delete_archive: "Удалить архив",
     zip_part_lbl: "Часть",
-    tip_playlists: "Пересборка обновляет самый старый свободный слот (1..3). --init обновляет все 3. --dry-run — только проверка без записи. Локальный режим — без скачиваний.",
+    tip_playlists: "Пересборка обновляет самый старый свободный слот (1..3). --init обновляет все 3. --dry-run — только проверка без записи. Локальный режим — без скачиваний. Обновить LB Weekly — принудительная сборка только LB Weekly Exploration и Jams.",
     tip_nc_scan: "Запускает Nextcloud occ files:scan для выбранной папки, чтобы новые треки сразу появились в Nextcloud.",
     tip_warmup: "Отправляет историю прослушиваний в ListenBrainz в отдельном фоновом потоке, не блокируя загрузки и плейлисты.",
     tip_yadal_auth: "Официальная PKCE OAuth авторизация TIDAL. Токены шифруются для каждого пользователя и расшифровываются только в RAM (/dev/shm).",
@@ -521,7 +536,22 @@ const I18N = {
     policy_modal_title: "⚠ Плейлист Яндекс.Музыки",
     policy_modal_desc: "Не все треки в плейлисте Яндекс.Музыки могут быть доступны в lossless (FLAC). Что делать, если попадётся трек не в lossless?",
     btn_policy_skip: "Пропустить треки без lossless",
-    btn_policy_lossy: "Скачать в макс. доступном качестве (lossless или lossy)"
+    btn_policy_lossy: "Скачать в макс. доступном качестве (lossless или lossy)",
+    btn_sync_weekly: "Обновить LB Weekly",
+    lbl_weekly_dl: "Скачивать недостающие для Weekly:",
+    sec_admin_pl_schedule: "Расписание автосборки плейлистов",
+    lbl_sched_en: "Автосборка активна:",
+    lbl_sched_days: "Период сборки (дней, 1–30):",
+    lbl_sched_jitter: "Случайное окно задержки (часов, 0–48):",
+    btn_save_sched: "Сохранить расписание",
+    sched_saved: "Расписание автосборки плейлистов сохранено.",
+    sched_every_d: "Автосборка: раз в",
+    sched_days_unit: "дн.",
+    sched_jitter_unit: "ч разброс",
+    sched_disabled: "Автосборка: отключена админом",
+    sched_next: "Следующая",
+    sched_last: "Последняя",
+    sched_never: "никогда"
   }
 };
 
@@ -550,6 +580,7 @@ let gamdlPoll = null;
 let gamdlApiPoll = null;
 let savedStorageState = {};
 let lastPlaylistParams = null;
+let lastPlaylistSchedule = null;
 const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
 
 (function sanitizeLocationUrl() {
@@ -808,6 +839,7 @@ function applyTranslations() {
   updateLiveStatus();
   updateLogStatusBar();
   if (lastPlaylistParams) renderUserPlaylistParams(lastPlaylistParams, true);
+  if (lastPlaylistSchedule) renderPlaylistSchedule(lastPlaylistSchedule, true);
   renderAllJobsViews();
 }
 
@@ -1095,11 +1127,14 @@ async function loadConfig(opts = {}) {
       : `Last run: ${lastTs} (${prof.last_run_status || "n/a"})`;
 
     if (!standalone && cfg.playlist_params) renderUserPlaylistParams(cfg.playlist_params, preserveForms);
+    if (!standalone && cfg.playlist_schedule) renderPlaylistSchedule(cfg.playlist_schedule, preserveForms);
     if (!preserveForms) {
       document.getElementById("prof-active").checked = Boolean(prof.service_active);
       document.getElementById("prof-lb-user").value = prof.lb_user || "";
       document.getElementById("prof-prio").value = (prof.provider_priority || ["yadal", "yamdl", "gamdl"]).join(",");
       document.getElementById("prof-weekly").checked = Boolean(prof.weekly_playlists_enabled);
+      const wdlEl = document.getElementById("prof-weekly-dl");
+      if (wdlEl) wdlEl.checked = Boolean(prof.weekly_download_missing ?? true);
     }
 
     document.getElementById("admin-storage-fieldset").style.display = isAdmin ? "" : "none";
@@ -1238,6 +1273,39 @@ async function triggerRebuild(isInit, isDryRun, isNoDownload = false) {
   alert((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""));
   await pollUnifiedJobs();
   refreshLogs(true);
+}
+
+async function triggerWeeklySync() {
+  const res = await apiFetch("./api/weekly/sync", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  alert((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""));
+  await pollUnifiedJobs();
+  refreshLogs(true);
+}
+
+function renderPlaylistSchedule(sched, preserveInputs = false) {
+  if (!sched) return;
+  lastPlaylistSchedule = sched;
+  const lastTxt = sched.last_run_at ? new Date(sched.last_run_at * 1000).toLocaleString() : t("sched_never");
+  const nextTxt = sched.next_run_at ? new Date(sched.next_run_at * 1000).toLocaleString() : "-";
+  const summary = sched.auto_enabled
+    ? `${t("sched_every_d")} ${sched.interval_days} ${t("sched_days_unit")} (0–${sched.jitter_hours}${t("sched_jitter_unit")}) • ${t("sched_next")}: ${nextTxt} • ${t("sched_last")}: ${lastTxt}`
+    : `${t("sched_disabled")} • ${t("sched_last")}: ${lastTxt}`;
+
+  const uEl = document.getElementById("pl-schedule-info");
+  if (uEl) uEl.textContent = summary;
+  const gHint = document.getElementById("gl-sched-hint");
+  if (gHint) gHint.textContent = summary;
+
+  if (!preserveInputs) {
+    const enEl = document.getElementById("gl-sched-en");
+    const dEl = document.getElementById("gl-sched-days");
+    const jEl = document.getElementById("gl-sched-jitter");
+    if (enEl) enEl.checked = Boolean(sched.auto_enabled);
+    if (dEl && document.activeElement !== dEl) dEl.value = String(sched.interval_days ?? 7);
+    if (jEl && document.activeElement !== jEl) jEl.value = String(sched.jitter_hours ?? 36);
+  }
 }
 
 async function triggerScan(scope) {
@@ -2192,6 +2260,7 @@ async function loadAdminOverview() {
   }
   let occProfileNames = [];
   if (d.mb_prefetch) renderAdminPrefetchStatus(d.mb_prefetch);
+  if (d.playlist_schedule) renderPlaylistSchedule(d.playlist_schedule, false);
   if (d.playlist_limits) {
     const gl = d.playlist_limits;
     const mt = document.getElementById("gl-max-total"); if (mt) mt.value = gl.max_total;
@@ -2454,6 +2523,8 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
   const fd = new FormData(e.target);
   if (!document.getElementById("prof-active").checked) fd.set("service_active", "0");
   if (!document.getElementById("prof-weekly").checked) fd.set("weekly_playlists_enabled", "0");
+  const wdlChk = document.getElementById("prof-weekly-dl");
+  if (wdlChk && !wdlChk.checked) fd.set("weekly_download_missing", "0");
   document.getElementById("prof-lb-token").value = "";
   const res = await apiFetch("./api/user/profile", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
@@ -2524,6 +2595,21 @@ document.getElementById("plParamsForm")?.addEventListener("submit", async (e) =>
   }
   if (data.playlist_params) renderUserPlaylistParams(data.playlist_params, false);
   alert(t("pl_params_saved"));
+});
+
+document.getElementById("adminPlScheduleForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  if (!document.getElementById("gl-sched-en").checked) fd.set("auto_enabled", "0");
+  const res = await apiFetch("./api/admin/playlist-schedule", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    alert(data.detail || "Error");
+    return;
+  }
+  if (data.playlist_schedule) renderPlaylistSchedule(data.playlist_schedule, false);
+  alert(t("sched_saved"));
 });
 
 document.getElementById("adminPlLimitsForm")?.addEventListener("submit", async (e) => {
@@ -3322,6 +3408,7 @@ document.addEventListener("click", (e) => {
       else if (arg === "local") triggerRebuild(false, false, true);
       else triggerRebuild(false, false);
       break;
+    case "sync-weekly": triggerWeeklySync(); break;
     case "scan": triggerScan(arg || "all"); break;
     case "activate-svc": activateUserService(); break;
     case "deactivate-svc": deactivateUserService(); break;

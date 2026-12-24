@@ -40,6 +40,7 @@ from discovery_modules.db import (
     get_global_playlist_limits,
     get_job,
     get_mb_retry_queue,
+    get_playlist_schedule_status,
     get_playlist_state,
     get_setting,
     get_storage_progress as get_storage_progress_db,
@@ -53,6 +54,7 @@ from discovery_modules.db import (
     migrate_legacy_json_if_needed,
     resolve_effective_playlist_params,
     set_global_playlist_limits,
+    set_playlist_schedule_settings,
     set_setting,
     update_user_profile,
     upsert_user_storage,
@@ -1099,6 +1101,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
         "disk": disk,
         "playlist_state": get_playlist_state(uname),
         "playlist_params": None if standalone else resolve_effective_playlist_params(u),
+        "playlist_schedule": None if standalone else get_playlist_schedule_status(),
         "user_profile": {
             "service_active": bool(u.get("service_active", 1)),
             "lb_user": u.get("lb_user") or "",
@@ -1107,6 +1110,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             "used_bytes": used_bytes,
             "provider_priority": u.get("provider_priority") or ["yadal", "yamdl", "gamdl"],
             "weekly_playlists_enabled": bool(u.get("weekly_playlists_enabled", 1)),
+            "weekly_download_missing": bool(u.get("weekly_download_missing", 1)),
             "ui_lang": u.get("ui_lang") or "",
             "ui_theme": u.get("ui_theme") or "",
             "last_run_at": float(u.get("last_run_at") or 0.0),
@@ -1138,6 +1142,7 @@ def save_user_profile(
     lb_token: str = Form(""),
     provider_priority: str = Form("yadal,yamdl,gamdl"),
     weekly_playlists_enabled: str = Form("1"),
+    weekly_download_missing: str | None = Form(None),
     service_active: str | None = Form(None),
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
@@ -1150,6 +1155,8 @@ def save_user_profile(
         "provider_priority": prio,
         "weekly_playlists_enabled": weekly_playlists_enabled in ("1", "true", "on"),
     }
+    if weekly_download_missing is not None:
+        kwargs["weekly_download_missing"] = weekly_download_missing in ("1", "true", "on")
     prev_u = get_user(uname) or {}
     if lb_token.strip():
         kwargs["lb_token"] = lb_token.strip()
@@ -1196,6 +1203,28 @@ def save_user_playlist_settings(
     )
     log_msg(f"Updated playlist settings: total={total_tracks}, max_per_artist={max_per_artist}, own={local_pct}%", user=uname)
     return JSONResponse({"ok": True, "playlist_params": resolve_effective_playlist_params(get_user(uname))})
+
+
+@router.post("/api/admin/playlist-schedule")
+def admin_save_playlist_schedule(
+    auto_enabled: str = Form("1"),
+    interval_days: int = Form(7),
+    jitter_hours: int = Form(36),
+    _: dict = Depends(check_admin),
+) -> JSONResponse:
+    require_full_mode()
+    try:
+        sched = set_playlist_schedule_settings(
+            auto_enabled=(auto_enabled in ("1", "true", "on")),
+            interval_days=int(interval_days),
+            jitter_hours=int(jitter_hours),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(
+        f"Admin updated playlist auto-build schedule: enabled={sched['auto_enabled']}, interval={sched['interval_days']}d, jitter={sched['jitter_hours']}h"
+    )
+    return JSONResponse({"ok": True, "playlist_schedule": sched})
 
 
 @router.post("/api/admin/playlist-limits")
@@ -1673,6 +1702,16 @@ def _enqueue_checked(username: str, job_type: str, payload: dict) -> str:
 def rebuild(init: int = 0, dry_run: int = 0, no_download: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
     require_full_mode()
     job_id = _enqueue_checked(user["username"], "discovery_run", {"init": init == 1, "dry_run": dry_run == 1, "no_download": no_download == 1})
+    u_obj = get_user(user["username"]) or {}
+    with lang_context(u_obj.get("ui_lang") or None):
+        msg = tr("web_started_bg")
+    return JSONResponse({"ok": True, "job_id": job_id, "message": msg})
+
+
+@router.post("/api/weekly/sync")
+def trigger_weekly_sync(no_download: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
+    require_full_mode()
+    job_id = _enqueue_checked(user["username"], "weekly_sync", {"no_download": no_download == 1})
     u_obj = get_user(user["username"]) or {}
     with lang_context(u_obj.get("ui_lang") or None):
         msg = tr("web_started_bg")
@@ -2217,6 +2256,7 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
         "app_mode": get_app_mode(),
         "mb_prefetch": _get_prefetch_status(),
         "playlist_limits": get_global_playlist_limits(),
+        "playlist_schedule": None if is_downloaders_only() else get_playlist_schedule_status(),
         "users": users_list,
         "jobs": list_jobs(limit=25),
         "disk": disk,

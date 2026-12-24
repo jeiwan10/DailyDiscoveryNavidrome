@@ -224,6 +224,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN pl_max_per_artist INTEGER;")
         if "pl_local_pct" not in u_cols:
             conn.execute("ALTER TABLE users ADD COLUMN pl_local_pct INTEGER;")
+        if "weekly_download_missing" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN weekly_download_missing INTEGER NOT NULL DEFAULT 1;")
         us_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_storage)").fetchall()}
         if "nc_occ_profile" not in us_cols:
             conn.execute("ALTER TABLE user_storage ADD COLUMN nc_occ_profile TEXT NOT NULL DEFAULT '';")
@@ -433,6 +435,7 @@ def update_user_profile(
     lb_token: str | None = None,
     provider_priority: list[str] | None = None,
     weekly_playlists_enabled: bool | None = None,
+    weekly_download_missing: bool | None = None,
     quota_gb: float | None = None,
     sso_enabled: bool | None = None,
     ui_lang: str | None = None,
@@ -461,6 +464,9 @@ def update_user_profile(
     if weekly_playlists_enabled is not None:
         updates.append("weekly_playlists_enabled=?")
         params.append(1 if weekly_playlists_enabled else 0)
+    if weekly_download_missing is not None:
+        updates.append("weekly_download_missing=?")
+        params.append(1 if weekly_download_missing else 0)
     if quota_gb is not None:
         updates.append("quota_gb=?")
         params.append(float(quota_gb))
@@ -1499,3 +1505,70 @@ def delete_job_files(job_id: str, allowed_roots: list[Path]) -> tuple[int, int]:
         with db_tx() as conn:
             conn.execute("DELETE FROM job_files WHERE job_id=?", (job_id,))
     return deleted, skipped
+
+
+def get_playlist_schedule_status() -> dict:
+    import random
+    def _num(key: str, default: float) -> float:
+        raw = get_setting(key, "")
+        try:
+            return float(raw) if raw != "" else default
+        except (TypeError, ValueError):
+            return default
+
+    auto_raw = get_setting("playlist_sync_auto_enabled", "1").strip()
+    auto_enabled = auto_raw in ("1", "true", "on", "")
+    interval_days = max(1, min(30, int(_num("playlist_sync_interval_days", 7))))
+    default_jitter = max(0, min(48, round(env_int("CRON_SLEEP_MAX_SEC", 129600) / 3600)))
+    jitter_hours = max(0, min(48, int(_num("playlist_sync_jitter_hours", default_jitter))))
+    last_run_at = max(0.0, _num("playlist_sync_last_run_at", 0.0))
+    next_run_at = max(0.0, _num("playlist_sync_next_run_at", 0.0))
+    now = time.time()
+    if auto_enabled and next_run_at <= 0.0:
+        base = last_run_at if last_run_at > 0 else now
+        jitter_sec = random.uniform(0.0, jitter_hours * 3600.0) if jitter_hours > 0 else 0.0
+        next_run_at = max(now + 300.0, base + interval_days * 86400.0 + jitter_sec)
+        with contextlib.suppress(Exception):
+            set_setting("playlist_sync_next_run_at", str(next_run_at))
+    return {
+        "auto_enabled": auto_enabled,
+        "interval_days": interval_days,
+        "jitter_hours": jitter_hours,
+        "last_run_at": last_run_at,
+        "next_run_at": next_run_at if auto_enabled else 0.0,
+    }
+
+
+def set_playlist_schedule_settings(*, auto_enabled: bool, interval_days: int, jitter_hours: int) -> dict:
+    import random
+    if interval_days < 1 or interval_days > 30:
+        raise ValueError("interval_days must be between 1 and 30")
+    if jitter_hours < 0 or jitter_hours > 48:
+        raise ValueError("jitter_hours must be between 0 and 48")
+    now = time.time()
+    cur = get_playlist_schedule_status()
+    last_run = float(cur.get("last_run_at") or 0.0)
+    base = last_run if last_run > 0 else now
+    jitter_sec = random.uniform(0.0, jitter_hours * 3600.0) if jitter_hours > 0 else 0.0
+    next_run = max(now + 60.0, base + interval_days * 86400.0 + jitter_sec) if auto_enabled else 0.0
+    with db_tx() as conn:
+        set_setting("playlist_sync_auto_enabled", "1" if auto_enabled else "0", conn=conn)
+        set_setting("playlist_sync_interval_days", str(int(interval_days)), conn=conn)
+        set_setting("playlist_sync_jitter_hours", str(int(jitter_hours)), conn=conn)
+        set_setting("playlist_sync_next_run_at", str(next_run), conn=conn)
+    return get_playlist_schedule_status()
+
+
+def mark_playlist_schedule_run(*, when: float | None = None) -> dict:
+    import random
+    ts = float(when) if when is not None else time.time()
+    cur = get_playlist_schedule_status()
+    interval_days = int(cur["interval_days"])
+    jitter_hours = int(cur["jitter_hours"])
+    jitter_sec = random.uniform(0.0, jitter_hours * 3600.0) if jitter_hours > 0 else 0.0
+    next_run = ts + interval_days * 86400.0 + jitter_sec
+    with db_tx() as conn:
+        set_setting("playlist_sync_last_run_at", str(ts), conn=conn)
+        if cur["auto_enabled"]:
+            set_setting("playlist_sync_next_run_at", str(next_run), conn=conn)
+    return get_playlist_schedule_status()

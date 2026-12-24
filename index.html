@@ -172,11 +172,13 @@
                 </div>
               </form>
             </details>
+            <div id="pl-schedule-info" class="status-meta" style="margin:6px 0 2px 0;"></div>
             <div class="btn-row">
               <button type="button" class="btn-retro btn-primary" data-action="rebuild" data-arg="normal" data-i18n="btn_rebuild">Rebuild playlist</button>
               <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="init" data-i18n="btn_init">Initialize all 3 (--init)</button>
               <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="dry" data-i18n="btn_dryrun">Preview (--dry-run)</button>
               <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="local" data-i18n="btn_local_only">Rebuild (local only)</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="sync-weekly" data-i18n="btn_sync_weekly">Sync LB Weekly</button>
               <button type="button" class="help-tip" data-tip="tip_playlists" aria-label="?">?</button>
             </div>
           </fieldset>
@@ -209,6 +211,7 @@
               <div class="form-row"><label for="prof-lb-token" data-i18n="lbl_lb_token">ListenBrainz token:</label><input type="password" id="prof-lb-token" name="lb_token" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
               <div class="form-row"><label for="prof-prio" data-i18n="lbl_prio">Downloader priority:</label><input type="text" id="prof-prio" name="provider_priority" class="input-retro" value="yadal,yamdl,gamdl"></div>
               <div class="form-row"><label data-i18n="lbl_weekly">Sync Weekly Exploration/Jams:</label><input type="checkbox" id="prof-weekly" name="weekly_playlists_enabled" value="1" class="switch-input" checked></div>
+              <div class="form-row"><label data-i18n="lbl_weekly_dl">Download missing Weekly tracks:</label><input type="checkbox" id="prof-weekly-dl" name="weekly_download_missing" value="1" class="switch-input" checked></div>
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_profile">Save profile</button></div>
             </form>
           </fieldset>
@@ -431,6 +434,27 @@
               <div id="gl-limits-hint" class="status-meta" style="margin-bottom:4px;"></div>
               <div class="btn-row">
                 <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_gl_limits">Save Global Limits</button>
+              </div>
+            </form>
+          </fieldset>
+          <fieldset class="full-only" id="admin-pl-schedule-fieldset">
+            <legend data-i18n="sec_admin_pl_schedule">Playlist Auto-Build Schedule</legend>
+            <form id="adminPlScheduleForm" method="post">
+              <div class="form-row">
+                <label data-i18n="lbl_sched_en">Auto-build enabled:</label>
+                <input type="checkbox" id="gl-sched-en" name="auto_enabled" value="1" class="switch-input" checked>
+              </div>
+              <div class="form-row">
+                <label for="gl-sched-days" data-i18n="lbl_sched_days">Build interval (days, 1–30):</label>
+                <input type="number" min="1" max="30" step="1" id="gl-sched-days" name="interval_days" class="input-retro" value="7" required>
+              </div>
+              <div class="form-row">
+                <label for="gl-sched-jitter" data-i18n="lbl_sched_jitter">Random jitter window (hours, 0–48):</label>
+                <input type="number" min="0" max="48" step="1" id="gl-sched-jitter" name="jitter_hours" class="input-retro" value="36" required>
+              </div>
+              <div id="gl-sched-hint" class="status-meta" style="margin-bottom:4px;"></div>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_sched">Save Schedule</button>
               </div>
             </form>
           </fieldset>
@@ -683,6 +707,6 @@
   <div id="dd-help-popover" class="dd-help-popover" role="tooltip" aria-hidden="true"></div>
 
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=r1"></script>
+  <script src="./static/app.js?v=s2"></script>
 </body>
 </html>

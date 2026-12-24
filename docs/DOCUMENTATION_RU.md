@@ -553,6 +553,8 @@ stateDiagram-v2
 | `/api/user/activate` | `POST` | Пользователь | Подготовка каталогов (`1775`), проверка прав и включение рекомендаций. |
 | `/api/user/deactivate` | `POST` | Пользователь | Остановка фоновой ротации без удаления файлов с диска. |
 | `/api/rebuild` | `POST` | Пользователь | Запуск ротации (`init=0\|1`, `dry_run=0\|1`, `no_download=0\|1`). |
+| `/api/weekly/sync` | `POST` | Пользователь | Принудительная сборка только `LB Weekly Exploration` и `Jams` (`--weekly-only`, `no_download=0\|1`). |
+| `/api/admin/playlist-schedule` | `POST` | Админ | Настройка расписания автосборки (`auto_enabled`, `interval_days` 1..30, `jitter_hours` 0..48). |
 
 ### 7.3 Поиск, загрузка и многочастные ZIP-архивы
 | Эндпоинт | Метод | Доступ | Описание |

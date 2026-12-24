@@ -17,7 +17,9 @@ from discovery_modules.db import (
     add_blacklist,
     get_blacklist,
     get_mb_cache_bulk,
+    get_playlist_schedule_status,
     get_playlist_state,
+    mark_playlist_schedule_run,
     get_system_nd_creds,
     get_user,
     get_user_storage,
@@ -680,6 +682,19 @@ def _search_navidrome_track(artist: str, title: str, creds: dict, cache: dict[st
     return None, False
 
 
+def _extract_lb_track_mbid(trk: dict) -> str:
+    raw_id = trk.get("identifier")
+    candidates = raw_id if isinstance(raw_id, list) else [raw_id]
+    for cand in candidates:
+        s = str(cand or "").strip().rstrip("/")
+        if not s:
+            continue
+        tail = s.split("/")[-1].strip()
+        if _UUID_RE.fullmatch(tail):
+            return tail
+    return ""
+
+
 def sync_listenbrainz_weekly(
     username: str,
     lb_user: str,
@@ -691,9 +706,17 @@ def sync_listenbrainz_weekly(
     dry_run: bool,
     *,
     owned_by_id: dict[str, dict] | None = None,
-) -> None:
+    storage: dict | None = None,
+    user_obj: dict | None = None,
+    blacklist: set[str] | None = None,
+    dl_counter: dict[str, int] | None = None,
+    run_deadline: float | None = None,
+    no_download: bool = False,
+    job_id: str = "",
+) -> int:
     if not lb_user:
-        return
+        log_msg(tr("lb_no_user"), level="WARN", user=username)
+        return 0
     ua = env_str("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)")
     headers = {"User-Agent": ua, "Accept": "application/json"}
     if lb_token:
@@ -703,8 +726,8 @@ def sync_listenbrainz_weekly(
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
-        log_debug(f"ListenBrainz createdfor fetch failed: {exc}", user=username)
-        return
+        log_msg(f"ListenBrainz createdfor fetch failed: {exc}", level="WARN", user=username)
+        return 0
 
     latest_by_slot: dict[str, dict] = {}
     for item in data.get("playlists") or []:
@@ -723,8 +746,27 @@ def sync_listenbrainz_weekly(
     local_by_norm = {s["norm"]: s["id"] for s in local_pool if s["norm"]}
     search_cache: dict[str, str | None] = {}
 
+    st = storage or {}
+    u_row = user_obj or {}
+    dirs_ok = bool(st.get("dirs_confirmed") and st.get("discovery_dir"))
+    discovery_dir = Path(st["discovery_dir"]) if dirs_ok else Path()
+    music_root = Path(st["music_root"]) if st.get("music_root") else Path()
+    nc_enabled = bool(st.get("nextcloud_enabled"))
+    allow_dl = bool(u_row.get("weekly_download_missing", 1)) and not no_download and dirs_ok
+    priority_list = u_row.get("provider_priority") or ["yadal", "yamdl", "gamdl"]
+    bl = blacklist if blacklist is not None else get_blacklist(username)
+    before_bl = set(bl)
+    dlc = dl_counter if dl_counter is not None else {"count": 0, "consecutive_failures": 0}
+    deadline = run_deadline if run_deadline is not None else (time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60))
+    max_dl = env_int("MAX_DOWNLOADS_PER_RUN", 20)
+    max_fails = env_int("YADAL_MAX_FAILURES", 3)
+
     owned_map = owned_by_id if owned_by_id is not None else get_owned_playlists_by_id(creds)
-    for slot_name, pl in latest_by_slot.items():
+    updated_slots = 0
+    slot_items = list(latest_by_slot.items())
+    for s_idx, (slot_name, pl) in enumerate(slot_items):
+        if job_id:
+            _report_progress(job_id, 25.0 + (s_idx / max(1, len(slot_items))) * 60.0, "weekly", f"{slot_name}")
         bound_id = resolve_managed_playlist_id(username, slot_name, owned_map, creds, create_if_missing=False)
         if is_playlist_currently_playing(bound_id, active_ids, creds):
             log_msg(tr("pl_busy", name=slot_name), user=username)
@@ -746,21 +788,111 @@ def sync_listenbrainz_weekly(
         if not tracks:
             continue
 
-        song_ids: list[str] = []
+        # Optional ISRC enrichment from existing mb_cache (no blocking prefetch needed)
+        mbid_map: dict[str, str] = {}
+        for trk in tracks:
+            m = _extract_lb_track_mbid(trk)
+            if m:
+                mbid_map[m] = m
+        cached_mb = get_mb_cache_bulk(list(mbid_map.keys())) if mbid_map else {}
+
+        ordered_items: list[tuple[str, str]] = []  # ("sid", sid) or ("norm", norm_key)
+        seen_norms: set[str] = set()
+        downloaded_any = False
         api_errors = 0
+        dl_halted = not allow_dl
+
         for trk in tracks:
             artist = (trk.get("creator") or "").strip()
             t_title = (trk.get("title") or "").strip()
+            if not artist or not t_title:
+                continue
             norm_key = normalize_track(artist, t_title)
-            sid = local_by_norm.get(norm_key) if norm_key else None
+            if not norm_key or norm_key in seen_norms:
+                continue
+            seen_norms.add(norm_key)
+
+            sid = local_by_norm.get(norm_key)
             if not sid:
                 sid, had_api_err = _search_navidrome_track(artist, t_title, creds, search_cache)
                 if had_api_err:
                     api_errors += 1
-            if sid and sid not in song_ids:
-                song_ids.append(sid)
+            if sid:
+                ordered_items.append(("sid", sid))
+                continue
 
-        if api_errors > 0:
+            if dl_halted or norm_key in bl:
+                continue
+            if time.monotonic() >= deadline:
+                log_msg(tr("budget"), user=username)
+                dl_halted = True
+                continue
+            if dlc["count"] >= max_dl:
+                log_msg(tr("cap_reached", cap=max_dl), user=username)
+                dl_halted = True
+                continue
+            if dlc["consecutive_failures"] >= max_fails:
+                log_msg(tr("breaker", fails=dlc["consecutive_failures"]), user=username)
+                dl_halted = True
+                continue
+
+            dedup_key = f"{normalize_artist(artist)} {normalize_dedup_text(t_title)}".strip() or norm_key
+            linked = find_and_link_from_global_index(
+                username,
+                dedup_key,
+                discovery_dir,
+                nextcloud_enabled=nc_enabled,
+                dry_run=dry_run,
+                music_root=music_root,
+            )
+            if linked is not None:
+                downloaded_any = True
+                ordered_items.append(("norm", norm_key))
+                continue
+
+            mbid = _extract_lb_track_mbid(trk)
+            raw_isrcs = (cached_mb.get(mbid) or {}).get("isrcs") or []
+            valid_isrcs = [str(c).strip().upper() for c in raw_isrcs if _ISRC_RE.fullmatch(str(c).strip().upper())]
+            q = TrackQuery(artist=artist, title=t_title, isrcs=valid_isrcs, norm=norm_key)
+            res = download_with_fallback(q, discovery_dir, username, priority_list, dry_run=dry_run)
+            if res.ok:
+                if not dry_run:
+                    for fp in res.downloaded_files:
+                        register_managed_file(username, fp, norm_key, res.provider)
+                downloaded_any = True
+                ordered_items.append(("norm", norm_key))
+                dlc["consecutive_failures"] = 0
+                dlc["count"] += 1
+                batch_sz = env_int("YADAL_BATCH_SIZE", 6)
+                if batch_sz > 0 and dlc["count"] % batch_sz == 0:
+                    log_msg(tr("batch_pause"), user=username)
+                    sleep_jitter(env_float("YADAL_BATCH_PAUSE_MIN_SEC", 60.0), env_float("YADAL_BATCH_PAUSE_MAX_SEC", 79.0))
+                else:
+                    sleep_jitter(env_float("YADAL_DELAY_MIN_SEC", 5.0), env_float("YADAL_DELAY_MAX_SEC", 20.0))
+            elif res.failed:
+                dlc["consecutive_failures"] += 1
+                sleep_jitter(env_float("YADAL_DELAY_MIN_SEC", 5.0), env_float("YADAL_DELAY_MAX_SEC", 20.0))
+            elif res.not_found and not dry_run:
+                bl.add(norm_key)
+
+        if downloaded_any and not dry_run:
+            run_nextcloud_scan_for_user(st, [st.get("nc_path_discovery", "")], username=username)
+            trigger_admin_scan_if_allowed(bool(u_row.get("is_admin")), creds)
+            disc_songs, _ = get_all_discovery_songs(creds, music_root, discovery_dir)
+            refreshed_disc = {s["norm"]: s["id"] for s in disc_songs if s["norm"] and s["id"]}
+            for s in get_random_local_songs(creds, count=1000):
+                if s["norm"] and s["id"]:
+                    refreshed_disc.setdefault(s["norm"], s["id"])
+        else:
+            refreshed_disc = {}
+
+        song_ids: list[str] = []
+        for kind, val in ordered_items:
+            resolved_sid = val if kind == "sid" else refreshed_disc.get(val)
+            if resolved_sid and resolved_sid not in song_ids:
+                song_ids.append(resolved_sid)
+
+        if api_errors > 0 and not song_ids:
             log_msg(tr("weekly_api_partial", name=slot_name, errors=api_errors), level="WARN", user=username)
             continue
         if not song_ids:
@@ -780,7 +912,15 @@ def sync_listenbrainz_weekly(
             if pid:
                 existing_map[slot_name] = pid
                 upsert_playlist_state(username, slot_name, pid, len(song_ids))
+                updated_slots += 1
                 log_msg(tr("weekly_updated", name=slot_name, pid=pid, count=len(song_ids)), user=username)
+        else:
+            updated_slots += 1
+
+    new_bl = bl - before_bl
+    if new_bl and not dry_run:
+        add_blacklist(username, new_bl)
+    return updated_slots
 
 
 def sleep_jitter(min_sec: float, max_sec: float) -> None:
@@ -998,7 +1138,7 @@ def _report_progress(job_id: str, pct: float, stage: str, detail: str = "") -> N
         update_job_progress(job_id, pct, stage, detail)
 
 
-def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = False, no_download: bool = False, job_id: str = "") -> str:
+def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = False, no_download: bool = False, weekly_only: bool = False, job_id: str = "") -> str:
     """Returns 'ok', 'partial_error', 'skipped_busy', 'no_tracks', 'empty_library', 'skipped', or 'error'."""
     if is_downloaders_only():
         log_msg("APP_MODE=downloaders_only: skipping playlist discovery run", user=username)
@@ -1091,9 +1231,34 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         if dirs_ok and not dry_run:
             index_library_songs(local_pool, music_root, username=username)
 
-        if user_obj.get("weekly_playlists_enabled"):
+        blacklist = get_blacklist(username)
+        before_bl = set(blacklist)
+        run_deadline = time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60)
+        dl_counter = {"count": 0, "consecutive_failures": 0}
+
+        if weekly_only or user_obj.get("weekly_playlists_enabled"):
             _report_progress(job_id, 45.0, "weekly", "Syncing ListenBrainz weekly playlists")
-            sync_listenbrainz_weekly(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", creds, existing_map, local_pool, active_ids, dry_run, owned_by_id=owned_by_id)
+            w_updated = sync_listenbrainz_weekly(
+                username,
+                user_obj.get("lb_user") or "",
+                user_obj.get("lb_token") or "",
+                creds,
+                existing_map,
+                local_pool,
+                active_ids,
+                dry_run,
+                owned_by_id=owned_by_id,
+                storage=storage,
+                user_obj=user_obj,
+                blacklist=blacklist,
+                dl_counter=dl_counter,
+                run_deadline=run_deadline,
+                no_download=no_download,
+                job_id=job_id if weekly_only else "",
+            )
+            if weekly_only:
+                _report_progress(job_id, 100.0, "ok" if w_updated > 0 else "no_tracks", f"Weekly sync finished (updated={w_updated})")
+                return "ok" if w_updated > 0 else "no_tracks"
 
         if not targets:
             if not dry_run:
@@ -1109,11 +1274,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             recs = get_recommendations_listenbrainz(username, user_obj.get("lb_user") or "", user_obj.get("lb_token") or "", limit=lb_fetch_lim)
         else:
             recs = []
-        blacklist = get_blacklist(username)
-        before_bl = set(blacklist)
-        run_deadline = time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60)
         shared_norms, shared_artists = set(), {}
-        dl_counter = {"count": 0, "consecutive_failures": 0}
 
         updated_count = 0
         sync_errors = 0
@@ -1185,6 +1346,7 @@ def main() -> None:
     parser.add_argument("--init", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-download", action="store_true", help="Update playlists from local library only, without downloading")
+    parser.add_argument("--weekly-only", action="store_true", help="Sync only LB Weekly Exploration and LB Weekly Jams")
     parser.add_argument("--cron", action="store_true")
     parser.add_argument("--user", type=str, default="", help="Run only for specific username")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
@@ -1215,7 +1377,14 @@ def main() -> None:
             migrate_legacy_json_if_needed()
 
         if args.user:
-            status = run_for_user(args.user.strip(), force_init=args.init, dry_run=dry_run, no_download=args.no_download, job_id=args.job_id.strip())
+            status = run_for_user(
+                args.user.strip(),
+                force_init=args.init,
+                dry_run=dry_run,
+                no_download=args.no_download,
+                weekly_only=args.weekly_only,
+                job_id=args.job_id.strip(),
+            )
             exit_map = {
                 "ok": 0,
                 "error": 2,
@@ -1230,17 +1399,33 @@ def main() -> None:
             if not DB_FILE.is_file():
                 log_msg("Database is not initialized yet.", level="ERROR")
                 sys.exit(1)
+            if args.cron:
+                sched = get_playlist_schedule_status()
+                if not sched["auto_enabled"]:
+                    log_msg("[CRON] Automatic playlist build disabled in admin schedule; skipping")
+                    sys.exit(0)
+                if sched["last_run_at"] > 0 and (time.time() - sched["last_run_at"]) < (sched["interval_days"] * 86400.0 * 0.85):
+                    log_msg(f"[CRON] Configured interval ({sched['interval_days']}d) has not elapsed since last run; skipping")
+                    sys.exit(0)
             any_error = False
             for u in list_users():
                 st = get_user_storage(u["username"])
                 if u.get("service_active") and st.get("dirs_confirmed"):
                     try:
-                        res_status = run_for_user(u["username"], force_init=args.init, dry_run=dry_run, no_download=args.no_download)
+                        res_status = run_for_user(
+                            u["username"],
+                            force_init=args.init,
+                            dry_run=dry_run,
+                            no_download=args.no_download,
+                            weekly_only=args.weekly_only,
+                        )
                         if res_status in ("error", "partial_error"):
                             any_error = True
                     except Exception as exc:
                         any_error = True
                         log_msg(f"Run failed for {u['username']}: {exc}", level="ERROR", user=u["username"], exc=exc)
+            if args.cron and not dry_run:
+                mark_playlist_schedule_run()
             if any_error:
                 sys.exit(1)
 
