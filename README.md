@@ -155,6 +155,7 @@ All credentials are encrypted per user with HKDF-SHA256 and stored in `state/use
   - `Folder (optional)`: Custom subfolder name inside your destination.
   - `Destination`: Choose `Various`, `Various Albums`, `music`, or `Download ZIP`.
 - **Multipart ZIP Archives:** Large downloads are automatically split into manageable parts (e.g. 1.8 GB). Each part can be downloaded with a single click via secure temporary cookies and cleaned up afterwards with `Delete archive`.
+- **Yandex Music Lossless Policy:** When submitting a Yandex Music playlist, you are prompted to choose whether non-lossless tracks should be skipped or downloaded in the maximum available quality (lossless or lossy). For single tracks/albums without lossless, the task pauses and lets you confirm lossy download or cancel.
 - **Safe Task Cancellation:** Stopping an active download gives you the option to keep or delete partially downloaded files.
 
 ---
@@ -386,6 +387,7 @@ sudo bash install.sh
   - `Папка (опционально)`: Имя подпапки в месте назначения.
   - `Назначение`: `Various`, `Various Albums`, `music` или `Скачать ZIP`.
 - **Многочастные ZIP-архивы:** Большие загрузки автоматически делятся на части (например по 1.8 ГБ). Каждая часть скачивается по защищённой временной cookie и может быть удалена кнопкой `Удалить архив`.
+- **Политика качества Яндекс.Музыки:** При отправке плейлиста Яндекс.Музыки система предупредит о возможных треках без FLAC и предложит выбор: пропустить треки без lossless или скачать в максимальном доступном качестве (lossless или lossy). Для отдельных треков и альбомов без lossless задача встанет на паузу с кнопками подтверждения lossy или отмены.
 - **Безопасная отмена загрузки:** При остановке активного скачивания система предложит сохранить или удалить частично скачанные файлы.
 
 ---

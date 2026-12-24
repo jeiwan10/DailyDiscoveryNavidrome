@@ -486,6 +486,7 @@ class YadalProvider(BaseProvider):
         progress_cb=None,
         created_files_out: list[Path] | None = None,
         allow_lossy: bool = False,
+        skip_non_lossless: bool = False,
     ) -> tuple[bool, str]:
         clean_folder = sanitize_path_component(folder_name, fallback="") if folder_name.strip() else ""
         dest = (outdir / clean_folder) if clean_folder else outdir

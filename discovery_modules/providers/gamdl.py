@@ -930,6 +930,7 @@ class GamdlProvider(BaseProvider):
         progress_cb=None,
         created_files_out: list[Path] | None = None,
         allow_lossy: bool = False,
+        skip_non_lossless: bool = False,
     ) -> tuple[bool, str]:
         enc_p = _enc_auth_path(username)
         if not enc_p.is_file():

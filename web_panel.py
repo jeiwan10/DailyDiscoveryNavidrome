@@ -1695,6 +1695,7 @@ def media_download(
     target: str = Form("various"),
     provider: str = Form("auto"),
     folder_name: str = Form(""),
+    lossless_policy: str = Form("ask"),
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     normalized_url = normalize_media_input(url)
@@ -1711,10 +1712,21 @@ def media_download(
             status_code=400,
             detail=f"Selected provider '{chosen_prov}' does not match URL service '{detected_prov}'.",
         )
+    pol = (lossless_policy or "ask").strip().lower()
+    if pol not in ("ask", "skip", "lossy"):
+        pol = "ask"
     job_id = _enqueue_checked(
         user["username"],
         "provider_download",
-        {"url": normalized_url, "target": target, "provider": chosen_prov, "folder_name": folder_name.strip()},
+        {
+            "url": normalized_url,
+            "target": target,
+            "provider": chosen_prov,
+            "folder_name": folder_name.strip(),
+            "lossless_policy": pol,
+            "allow_lossy": (pol == "lossy"),
+            "skip_non_lossless": (pol == "skip"),
+        },
     )
     return JSONResponse({"ok": True, "job_id": job_id, "target": target, "provider": chosen_prov})
 

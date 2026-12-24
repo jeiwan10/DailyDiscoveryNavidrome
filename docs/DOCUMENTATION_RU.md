@@ -397,7 +397,7 @@ stateDiagram-v2
 ### 4.3 Размеренное скачивание (`yamdl` и `gamdl`)
 Для предотвращения блокировок по частоте запросов (HTTP 429) при скачивании больших плейлистов:
 - **По-трековая загрузка Яндекс.Музыки:** При передаче ссылки на плейлист или альбом `yamdl.py` запрашивает список треков через `yandex-music-api` и загружает каждый трек отдельно бинарником с флагом `--timeout`, рандомизированными паузами (`YAMDL_DELAY_MIN_SEC` — `YAMDL_DELAY_MAX_SEC`, по умолчанию 2.5–7.0 с) и паузами между пачками (`YAMDL_BATCH_SIZE`, по умолчанию 15 треков).
-- **Архитектура плагина `yamdl_native.py`:** При наличии файла `plugins/yamdl-native/yamdl_native.py` (`YAMDL_BACKEND="auto"` или `"native"`) треки загружаются напрямую в память процесса через `yandex-music-api` (включая расшифровку потоков `encraw` и простановку тегов через ffmpeg) без передачи `--token` в `/proc/<pid>/cmdline`. В случае ошибки плагина происходит прозрачный откат на вызов CLI-утилиты.
+- **Архитектура плагина `yamdl_native.py`:** При наличии файла `plugins/yamdl-native/yamdl_native.py` (`YAMDL_BACKEND="auto"` или `"native"`) треки загружаются напрямую в память процесса через `yandex-music-api` (включая расшифровку потоков `encraw` и простановку тегов через ffmpeg) без передачи `--token` в `/proc/<pid>/cmdline`. В случае ошибки плагина происходит прозрачный откат на вызов CLI-утилиты. Поддерживается параметр `lossless_policy` (`ask` | `skip` | `lossy`): для плейлистов перед стартом можно выбрать пропуск треков без lossless или скачивание в максимальном доступном качестве (lossless или lossy); в режиме `ask` при отсутствии lossless на 1-м треке задача переходит в статус `awaiting_lossy_confirm` до подтверждения через `POST /api/jobs/{job_id}/confirm-lossy` или отмены. Поддерживаются ссылки `/users/<owner>/playlists/<kind>` и `/playlists/<uuid>`.
 - **Загрузка Apple Music:** Команды `gamdl` rip принудительно ограничиваются параметром `--concurrent-downloads 1` с рандомизированными паузами между треками (`GAMDL_DELAY_MIN_SEC` — `GAMDL_DELAY_MAX_SEC`, по умолчанию 2.0–6.0 с).
 - **Безопасная отмена задач:**
   - Активную задачу можно остановить через `POST /api/jobs/{job_id}/cancel`.
@@ -558,7 +558,8 @@ stateDiagram-v2
 | Эндпоинт | Метод | Доступ | Описание |
 |---|---|---|---|
 | `/api/providers/{provider}/search` | `GET` | Авторизован | Поиск в каталоге (`yadal`, `yamdl`, `gamdl`) по трекам или альбомам. |
-| `/api/tidal/download` | `POST` | Авторизован | Постановка загрузки в очередь (`url`, `target`, `provider`, `folder_name`). |
+| `/api/tidal/download` | `POST` | Авторизован | Постановка загрузки в очередь (`url`, `target`, `provider`, `folder_name`, `lossless_policy`). |
+| `/api/jobs/{job_id}/confirm-lossy` | `POST` | Авторизован | Переводит задачу из `awaiting_lossy_confirm` обратно в очередь с `allow_lossy=True`. |
 | `/api/tidal/jobs` | `GET` | Авторизован | Список недавних задач скачивания текущего пользователя. |
 | `/api/tidal/status/{job_id}` | `GET` | Авторизован | Статус задачи и получение метаданных готового архива. |
 | `/api/tidal/zip/{job_id}/prepare-cookie` | `POST` | Авторизован | Установка защищённой cookie `HttpOnly; SameSite=Strict` для скачивания части `part`. |

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="icon" type="image/svg+xml" href="./static/favicon.svg">
-<link rel="stylesheet" href="./static/styles.css?v=j1">
+<link rel="stylesheet" href="./static/styles.css?v=o1">
 </head>
 <body class="theme-retro">
   <div id="login-overlay">
@@ -565,6 +565,7 @@
         <fieldset class="tile-card tile-dl">
           <legend data-i18n="sec_dl">Media Download (TIDAL / Yandex / Apple Music)</legend>
           <form id="dlForm" method="post">
+            <input type="hidden" id="dl-lossless-policy" name="lossless_policy" value="ask">
             <div class="form-row">
               <label for="dl-provider" data-i18n="lbl_provider">Provider:</label>
               <select id="dl-provider" name="provider" class="select-retro">
@@ -659,10 +660,29 @@
     </div>
   </div>
 
+  <!-- Yandex Playlist Lossless Policy Choice Modal -->
+  <div id="lossless-policy-backdrop" class="docs-modal-backdrop" data-action="close-policy" aria-hidden="true"></div>
+  <div id="lossless-policy-modal" class="window policy-modal" role="dialog" aria-modal="true" aria-labelledby="policy-modal-title" aria-hidden="true">
+    <div class="window-header docs-modal-header">
+      <div id="policy-modal-title" data-i18n="policy_modal_title">⚠ Yandex Music Playlist</div>
+      <div class="window-controls docs-modal-controls">
+        <button type="button" class="win-btn docs-close-btn" data-action="close-policy" data-i18n-title="btn_close" title="Close">✕</button>
+      </div>
+    </div>
+    <div class="window-body policy-modal-body">
+      <p id="policy-modal-desc" style="margin-bottom:12px; line-height:1.45;" data-i18n="policy_modal_desc">Not all tracks in a Yandex Music playlist may be available in lossless (FLAC). What should happen if a non-lossless track is encountered?</p>
+      <div class="btn-row policy-modal-actions">
+        <button type="button" class="btn-retro btn-primary" data-action="policy-skip" data-i18n="btn_policy_skip">Skip non-lossless tracks</button>
+        <button type="button" class="btn-retro btn-tonal" data-action="policy-lossy" data-i18n="btn_policy_lossy">Download in max available quality (lossless or lossy)</button>
+        <button type="button" class="btn-retro btn-danger" data-action="close-policy" data-i18n="btn_cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Single floating tooltip popover for (?) buttons -->
   <div id="dd-help-popover" class="dd-help-popover" role="tooltip" aria-hidden="true"></div>
 
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=j1"></script>
+  <script src="./static/app.js?v=o1"></script>
 </body>
 </html>

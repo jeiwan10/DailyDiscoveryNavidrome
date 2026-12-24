@@ -300,8 +300,8 @@ body.theme-metro .workspace-grid, body.theme-y2k .workspace-grid {
   margin: 0 auto;
   align-items: stretch;
 }
-body.theme-light .window:not(.docs-modal), body.theme-dark .window:not(.docs-modal),
-body.theme-metro .window:not(.docs-modal), body.theme-y2k .window:not(.docs-modal) {
+body.theme-light .window:not(.docs-modal):not(.policy-modal), body.theme-dark .window:not(.docs-modal):not(.policy-modal),
+body.theme-metro .window:not(.docs-modal):not(.policy-modal), body.theme-y2k .window:not(.docs-modal):not(.policy-modal) {
   position: static !important; left: auto !important; top: auto !important;
   width: 100% !important; max-width: 100% !important;
   height: auto; min-height: 0;
@@ -1192,4 +1192,38 @@ body.theme-y2k .docs-back-btn {
 .docs-content a.docs-local-link {
   text-decoration: underline;
   cursor: pointer;
+}
+body #lossless-policy-modal {
+  display: none !important;
+  position: fixed !important;
+  top: 50% !important;
+  left: 50% !important;
+  transform: translate(-50%, -50%) !important;
+  width: min(500px, calc(100vw - 16px)) !important;
+  max-width: calc(100vw - 16px) !important;
+  height: auto !important;
+  max-height: calc(100dvh - 24px) !important;
+  z-index: 2600 !important;
+  margin: 0 !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+body #lossless-policy-modal.open {
+  display: flex !important;
+}
+body #lossless-policy-modal .docs-modal-controls {
+  display: flex !important;
+}
+body #lossless-policy-modal .policy-modal-body {
+  padding: 14px 16px !important;
+  overflow-y: auto !important;
+}
+body #lossless-policy-modal .policy-modal-actions {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+body #lossless-policy-modal .policy-modal-actions .btn-retro {
+  width: 100%;
+  text-align: center;
 }

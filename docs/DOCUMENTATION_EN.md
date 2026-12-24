@@ -397,7 +397,7 @@ stateDiagram-v2
 ### 4.3 Paced & Resilient Downloading (`yamdl` & `gamdl`)
 To eliminate rate-limiting and HTTP 429 failures when downloading large playlists:
 - **Track-by-Track Pacing:** For Yandex Music playlists or albums, `yamdl.py` pre-resolves tracks via `yandex-music-api` and downloads each track individually using `--timeout <sec>` with randomized delays (`YAMDL_DELAY_MIN_SEC` to `YAMDL_DELAY_MAX_SEC`, default 2.5–7.0s) and batch pauses (`YAMDL_BATCH_SIZE`, default 15).
-- **Native Plugin Architecture (`yamdl_native.py`):** If installed in `plugins/yamdl-native/yamdl_native.py` (`YAMDL_BACKEND="auto"` or `"native"`), Yandex Music tracks are downloaded directly in RAM using `yandex-music-api` (including `encraw` stream decryption and tagging via ffmpeg) without ever exposing `--token` via `/proc/<pid>/cmdline`. If the plugin fails or is missing, the system falls back seamlessly to the CLI binary.
+- **Native Plugin Architecture (`yamdl_native.py`):** If installed in `plugins/yamdl-native/yamdl_native.py` (`YAMDL_BACKEND="auto"` or `"native"`), Yandex Music tracks are downloaded directly in RAM using `yandex-music-api` (including `encraw` stream decryption and tagging via ffmpeg) without ever exposing `--token` via `/proc/<pid>/cmdline`. If the plugin fails or is missing, the system falls back seamlessly to the CLI binary. Supports `lossless_policy` (`ask` | `skip` | `lossy`): playlists can pre-select skipping non-lossless tracks or downloading max available quality; in `ask` mode, failing on Track 1 pauses the job in `awaiting_lossy_confirm` until confirmed via `POST /api/jobs/{job_id}/confirm-lossy` or cancelled. Supports both `/users/<owner>/playlists/<kind>` and `/playlists/<uuid>` links.
 - **Apple Music Pacing:** `gamdl` rip commands enforce `--concurrent-downloads 1` along with randomized jitter pauses (`GAMDL_DELAY_MIN_SEC` to `GAMDL_DELAY_MAX_SEC`, default 2.0–6.0s) and timeout bounds.
 - **Safe Task Cancellation:**
   - Active tasks can be halted cooperatively via `POST /api/jobs/{job_id}/cancel`.
@@ -558,7 +558,8 @@ All requests requiring authentication must pass the Bearer token in the `X-ND-To
 | Endpoint | Method | Access | Description |
 |---|---|---|---|
 | `/api/providers/{provider}/search` | `GET` | Authenticated | Searches provider (`yadal`, `yamdl`, `gamdl`) for `track` or `album`. Rate-limited (30/min). |
-| `/api/tidal/download` | `POST` | Authenticated | Enqueues download (`url`, `target`, `provider`, `folder_name`). |
+| `/api/tidal/download` | `POST` | Authenticated | Enqueues download (`url`, `target`, `provider`, `folder_name`, `lossless_policy`). |
+| `/api/jobs/{job_id}/confirm-lossy` | `POST` | Authenticated | Re-queues an `awaiting_lossy_confirm` job with `allow_lossy=True`. |
 | `/api/tidal/jobs` | `GET` | Authenticated | Lists recent provider download jobs for user. |
 | `/api/tidal/status/{job_id}` | `GET` | Authenticated | Returns state and one-time download ticket for completed ZIP packaging. |
 | `/api/tidal/zip/{job_id}/prepare-cookie` | `POST` | Authenticated | Sets temporary `HttpOnly; SameSite=Strict` cookie for downloading multipart ZIP part `part`. |

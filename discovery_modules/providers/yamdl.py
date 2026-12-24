@@ -528,9 +528,13 @@ class YamdlProvider(BaseProvider):
             return []
         try:
             client = create_ym_client(token, username)
+            pl = None
             if len(parts) >= 4 and parts[0] == "users" and parts[2] == "playlists" and parts[3].isdigit():
                 pl_owner, pl_kind = parts[1], int(parts[3])
                 pl = client.users_playlists(pl_kind, pl_owner)
+            elif len(parts) >= 2 and parts[0] == "playlists" and hasattr(client, "playlist"):
+                pl = client.playlist(parts[1])
+            if pl is not None:
                 tracks = getattr(pl, "tracks", None) or []
                 urls: list[str] = []
                 for tshort in tracks:
@@ -625,6 +629,7 @@ class YamdlProvider(BaseProvider):
         progress_cb=None,
         created_files_out: list[Path] | None = None,
         allow_lossy: bool = False,
+        skip_non_lossless: bool = False,
     ) -> tuple[bool, str]:
         token = get_user_token(username)
         if not token:
@@ -662,8 +667,11 @@ class YamdlProvider(BaseProvider):
                         "progress_cb": progress_cb,
                         "log_fn": lambda m, lvl="INFO": log_msg(redact_secrets(str(m), [token, proxy] if proxy else [token]), level=lvl, user=username),
                     }
-                    if "allow_lossy" in inspect.signature(plugin.download_url).parameters:
+                    sig_params = inspect.signature(plugin.download_url).parameters
+                    if "allow_lossy" in sig_params:
                         plugin_kwargs["allow_lossy"] = bool(allow_lossy)
+                    if "skip_non_lossless" in sig_params:
+                        plugin_kwargs["skip_non_lossless"] = bool(skip_non_lossless)
                     ok_n, detail_n, files_n = plugin.download_url(**plugin_kwargs)
                     if created_files_out is not None and files_n:
                         created_files_out.extend(Path(p) for p in files_n)

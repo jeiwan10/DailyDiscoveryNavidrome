@@ -257,7 +257,11 @@ const I18N = {
     btn_dl_lossy: "Download lossy (max)",
     btn_cancel_remove: "Cancel (remove job)",
     lossy_requeued: "Job re-queued with max available lossy quality.",
-    lossy_cancel_confirm: "Cancel and remove this job from the list?"
+    lossy_cancel_confirm: "Cancel and remove this job from the list?",
+    policy_modal_title: "⚠ Yandex Music Playlist",
+    policy_modal_desc: "Not all tracks in a Yandex Music playlist may be available in lossless (FLAC). What should happen if a non-lossless track is encountered?",
+    btn_policy_skip: "Skip non-lossless tracks",
+    btn_policy_lossy: "Download in max available quality (lossless or lossy)"
   },
   ru: {
     title: "Daily Discovery – Веб-портал",
@@ -513,7 +517,11 @@ const I18N = {
     btn_dl_lossy: "Скачать lossy (макс.)",
     btn_cancel_remove: "Отмена (удалить задачу)",
     lossy_requeued: "Задача возвращена в очередь (макс. доступное качество lossy).",
-    lossy_cancel_confirm: "Отменить и удалить задачу из списка?"
+    lossy_cancel_confirm: "Отменить и удалить задачу из списка?",
+    policy_modal_title: "⚠ Плейлист Яндекс.Музыки",
+    policy_modal_desc: "Не все треки в плейлисте Яндекс.Музыки могут быть доступны в lossless (FLAC). Что делать, если попадётся трек не в lossless?",
+    btn_policy_skip: "Пропустить треки без lossless",
+    btn_policy_lossy: "Скачать в макс. доступном качестве (lossless или lossy)"
   }
 };
 
@@ -691,6 +699,7 @@ function syncMobileDrawerLinks() {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     hideHelpPopover();
+    closeLosslessPolicyModal();
     closeDocsModal();
     toggleMobileDrawer(false);
   }
@@ -2375,9 +2384,58 @@ document.getElementById("localUserForm")?.addEventListener("submit", async (e) =
   loadLocalUsersAdmin();
 });
 
+let dlPolicyConfirmedOnce = false;
+
+function isYandexPlaylistSubmission(providerVal, urlVal) {
+  const u = String(urlVal || "").trim();
+  const isYm = providerVal === "yamdl" || (providerVal === "auto" && /^https:\/\/music\.yandex\.(?:ru|com|by|kz)\//i.test(u));
+  return isYm && /\/playlists\/[^/?#]+/i.test(u);
+}
+
+function openLosslessPolicyModal() {
+  const modal = document.getElementById("lossless-policy-modal");
+  const back = document.getElementById("lossless-policy-backdrop");
+  if (!modal || !back) return false;
+  hideHelpPopover();
+  modal.classList.add("open");
+  back.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  back.setAttribute("aria-hidden", "false");
+  return true;
+}
+
+function closeLosslessPolicyModal() {
+  const modal = document.getElementById("lossless-policy-modal");
+  const back = document.getElementById("lossless-policy-backdrop");
+  if (!modal || !back) return;
+  modal.classList.remove("open");
+  back.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+  back.setAttribute("aria-hidden", "true");
+}
+
+function submitDlFormWithPolicy(policy) {
+  const polInput = document.getElementById("dl-lossless-policy");
+  if (polInput) polInput.value = policy;
+  dlPolicyConfirmedOnce = true;
+  closeLosslessPolicyModal();
+  document.getElementById("dlForm")?.dispatchEvent(new Event("submit", { cancelable: true }));
+}
+
 document.getElementById("dlForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const res = await apiFetch("./api/tidal/download", { method: "POST", body: new FormData(e.target) });
+  const provVal = document.getElementById("dl-provider")?.value || "auto";
+  const urlVal = document.getElementById("tidal-url")?.value || "";
+  const polInput = document.getElementById("dl-lossless-policy");
+
+  if (!dlPolicyConfirmedOnce && isYandexPlaylistSubmission(provVal, urlVal)) {
+    if (openLosslessPolicyModal()) return;
+  }
+  dlPolicyConfirmedOnce = false;
+  const fd = new FormData(e.target);
+  if (polInput) polInput.value = "ask";
+
+  const res = await apiFetch("./api/tidal/download", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
@@ -3251,6 +3309,9 @@ document.addEventListener("click", (e) => {
     case "open-docs": openDocsModal(); break;
     case "close-docs": closeDocsModal(); break;
     case "docs-back": goDocsBack(); break;
+    case "close-policy": closeLosslessPolicyModal(); break;
+    case "policy-skip": submitDlFormWithPolicy("skip"); break;
+    case "policy-lossy": submitDlFormWithPolicy("lossy"); break;
     case "minimize": minimizeWindow(arg); break;
     case "toggle-win": toggleWindow(arg); break;
     case "rebuild":

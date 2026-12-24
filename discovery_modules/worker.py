@@ -278,6 +278,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 progress_cb=_dl_progress,
                 created_files_out=created_files,
                 allow_lossy=bool(payload.get("allow_lossy")),
+                skip_non_lossless=bool(payload.get("skip_non_lossless")),
             )
         finally:
             clear_job_cancel(job_id)
