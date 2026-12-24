@@ -1042,6 +1042,10 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             p_item["has_proxy"] = bool(eff_proxy)
             p_item["has_personal_proxy"] = yamdl_mod.has_personal_proxy(uname)
             p_item["proxy_masked"] = yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else ""
+            backend_mode = env_str("YAMDL_BACKEND", "auto").strip().lower()
+            p_item["native_ready"] = bool(
+                backend_mode in ("auto", "native") and yamdl_mod.YamdlProvider()._load_native_plugin() is not None
+            )
 
         providers_info.append(p_item)
 

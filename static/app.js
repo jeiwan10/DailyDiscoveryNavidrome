@@ -1150,6 +1150,8 @@ async function loadConfig(opts = {}) {
       }
       if (p.name === "yamdl") {
         renderYamdlProxyStatus(p);
+        const natLeg = document.getElementById("yamdl-native-legend");
+        if (natLeg) natLeg.style.display = p.native_ready ? "" : "none";
       }
 
       const lineEl = document.getElementById(p.name + "-status-line");
