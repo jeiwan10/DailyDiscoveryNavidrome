@@ -23,7 +23,7 @@ from discovery_modules.security import (
     write_encrypted_bytes,
 )
 
-SCRYPT_N = 16384
+SCRYPT_N = max(16384, min(262144, env_int("LOCAL_SCRYPT_N", 32768)))
 SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_DKLEN = 32
@@ -104,12 +104,23 @@ def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def _scrypt_n_from_hash(stored_hash: str) -> int:
+    try:
+        parts = stored_hash.split("$")
+        if len(parts) == 6 and parts[0] == "scrypt":
+            return int(parts[1])
+    except Exception:
+        pass
+    return 0
+
+
 def upsert_local_user(
     username: str,
     password: str | None = None,
     *,
     is_admin: bool | None = None,
     must_change: bool | None = None,
+    single_admin_mode: bool = True,
 ) -> None:
     u = username.strip()
     ok_u, err_u = validate_username(u)
@@ -119,6 +130,11 @@ def upsert_local_user(
     with db_tx() as conn:
         row = conn.execute("SELECT * FROM local_auth WHERE username=?", (u,)).fetchone()
         if not row:
+            if single_admin_mode:
+                cnt_row = conn.execute("SELECT COUNT(*) AS c FROM local_auth").fetchone()
+                if cnt_row and int(cnt_row["c"]) >= 1:
+                    raise ValueError("Downloaders-only mode supports a single local administrator account.")
+                is_admin = True
             if not password:
                 raise ValueError("Password is required for a new local user")
             ok_p, err_p = validate_password_strength(password)
@@ -136,6 +152,7 @@ def upsert_local_user(
             )
             ensure_user(u, is_admin=bool(adm_int), sso_enabled=True, conn=conn)
         else:
+            revoke_sessions = False
             updates = ["updated_at=?"]
             params: list[object] = [now]
             if password is not None and password != "":
@@ -144,7 +161,17 @@ def upsert_local_user(
                     raise ValueError(err_p)
                 updates.append("password_hash=?")
                 params.append(hash_password(password))
+                revoke_sessions = True
             if is_admin is not None:
+                if not is_admin and int(row["is_admin"]) == 1:
+                    other_adm = conn.execute(
+                        "SELECT COUNT(*) AS c FROM local_auth WHERE is_admin=1 AND username != ?",
+                        (u,),
+                    ).fetchone()
+                    if not other_adm or int(other_adm["c"]) == 0:
+                        raise ValueError("Cannot demote the last local administrator account.")
+                if int(bool(is_admin)) != int(row["is_admin"]):
+                    revoke_sessions = True
                 updates.append("is_admin=?")
                 params.append(1 if is_admin else 0)
             if must_change is not None:
@@ -152,6 +179,8 @@ def upsert_local_user(
                 params.append(1 if must_change else 0)
             params.append(u)
             conn.execute(f"UPDATE local_auth SET {', '.join(updates)} WHERE username=?", params)
+            if revoke_sessions:
+                conn.execute("DELETE FROM local_sessions WHERE username=?", (u,))
             ensure_user(u, is_admin=is_admin, sso_enabled=True, conn=conn)
 
 
@@ -186,11 +215,32 @@ def get_primary_local_admin() -> str:
         conn.close()
 
 
-def delete_local_user(username: str) -> bool:
+def delete_local_user(username: str, *, purge_data: bool = False) -> bool:
+    import shutil
     u = username.strip()
     with db_tx() as conn:
+        row = conn.execute("SELECT is_admin FROM local_auth WHERE username=?", (u,)).fetchone()
+        if not row:
+            return False
+        if int(row["is_admin"]) == 1:
+            other_adm = conn.execute(
+                "SELECT COUNT(*) AS c FROM local_auth WHERE is_admin=1 AND username != ?",
+                (u,),
+            ).fetchone()
+            if not other_adm or int(other_adm["c"]) == 0:
+                raise ValueError("Cannot delete the last local administrator account.")
+        conn.execute("DELETE FROM local_sessions WHERE username=?", (u,))
         cur = conn.execute("DELETE FROM local_auth WHERE username=?", (u,))
-        return bool(cur.rowcount)
+        if purge_data:
+            conn.execute("DELETE FROM jobs_queue WHERE username=?", (u,))
+            conn.execute("DELETE FROM lb_warmup_jobs WHERE username=?", (u,))
+            conn.execute("DELETE FROM users WHERE username=?", (u,))
+    if purge_data:
+        with contextlib.suppress(OSError):
+            udir = get_user_state_dir(u)
+            if udir.is_dir():
+                shutil.rmtree(udir, ignore_errors=True)
+    return bool(cur.rowcount)
 
 
 def authenticate_local_user(username: str, password: str) -> dict | None:
@@ -205,8 +255,16 @@ def authenticate_local_user(username: str, password: str) -> dict | None:
     if not row:
         hash_password("dummy-timing-guard")
         return None
-    if not verify_password(password, str(row["password_hash"])):
+    stored = str(row["password_hash"])
+    if not verify_password(password, stored):
         return None
+    if _scrypt_n_from_hash(stored) < SCRYPT_N:
+        with contextlib.suppress(Exception):
+            with db_tx() as wconn:
+                wconn.execute(
+                    "UPDATE local_auth SET password_hash=?, updated_at=? WHERE username=?",
+                    (hash_password(password), time.time(), str(row["username"])),
+                )
     return {
         "username": str(row["username"]),
         "is_admin": bool(row["is_admin"]),

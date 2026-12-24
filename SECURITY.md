@@ -1,100 +1,320 @@
-# Security & Privacy Policy
+# Security, Privacy & Legal Policy / Политика безопасности, конфиденциальности и правовые условия
 
-## 0. Terms of Service, Account Risks & Legal Responsibility
-- **Project Positioning:** Daily Discovery is **NOT** a DRM circumvention tool, protection bypass utility, or Terms-of-Service violator. It is a self-hosted playlist, library, and workflow orchestration portal for Navidrome with optional pluggable adapters for external third-party utilities (`yadal`, `yamdl`, `gamdl`). No DRM keys (`.wvd`/`.prd`), copyrighted audio content, or hardcoded service client tokens are distributed with this software (`TIDAL_TOKEN` defaults to empty `""`).
-- **Third-Party Service Risks:** Using optional third-party downloader adapters **may violate** the Terms of Service of TIDAL, Yandex Music, or Apple Music, or applicable local laws. Possible consequences include:
-
-| Provider | Potential ToS / Platform Risk | Relative Account Risk | Possible Impact |
-|---|---|---|---|
-| **TIDAL (`yadal`)** | Unofficial client access / local file export may violate TIDAL Terms. | Medium | Token revocation, rate limits, IP restriction, or account suspension. |
-| **Yandex Music (`yamdl`)** | Automated/unofficial API access (`yandex-music-api`) may violate Yandex Music Terms. | Medium–High *(linked Yandex ID)* | Token revocation, captcha/rate limits, or restrictions affecting linked **Yandex ID** services. |
-| **Apple Music (`gamdl`)** | Third-party client usage / DRM licensing may violate Apple Media Services Terms. | High *(highest of the three)* | 90-day device authorization limits (`failureType=3058`), lockouts, or **Apple Account** suspension (affecting iCloud / purchases). |
-
-- **Practical Mitigation:** **Where possible**, consider using separate/secondary accounts (especially for Yandex ID and Apple Account), respect rate limits, and avoid sharing encrypted session files (`*.enc`) or `apple-auth.json`. Users assume sole responsibility for compliance with service terms and local law.
-- **GitHub / Third-Party Binaries Notice:** `yadal` (GPL-3.0, upstream `codeberg.org/tomkoid/yadal`), `yamdl` (MIT), `yandex-music-api` (LGPL-3.0), and `gamdl` (MIT) retain their own licenses and notices. Source builds via Cargo are supported directly in `install.sh`.
-
-## 1. Credential Handling & Per-User Encryption at Rest
-- **Navidrome Passwords (`APP_MODE=full`):** Plaintext passwords are **never** stored on disk. During login or re-authentication, the password is used once in RAM to compute `MD5(password + salt)` for the Subsonic API (`ND_TOKEN` + `ND_SALT`) and immediately discarded.
-- **Built-In Local Auth (`APP_MODE=downloaders_only`):**
-  - Used **only** when Navidrome SSO is disabled (standalone mode).
-  - Passwords are stored in SQLite `local_auth` exclusively as salted `scrypt` hashes (`n=16384, r=8, p=1, dklen=32`) verified with `hmac.compare_digest` — never in `.env` or plaintext.
-  - Session tokens are random 256-bit opaque strings (`secrets.token_urlsafe(32)`); SQLite `local_sessions` stores **only their SHA-256 hash**, with configurable TTL (`LOCAL_SESSION_TTL_HOURS`, default 168h) and immediate revocation on `/api/auth/logout` or password change.
-  - Running `install.sh --activate-navidrome` wipes `local_auth`, revokes all `local_sessions`, and switches back exclusively to Navidrome SSO.
-- **Per-User Key Derivation (`HKDF-SHA256`):** Each user's tokens and downloader sessions are encrypted using Fernet with a unique key derived via `HKDF-SHA256(master_key, salt=username)` from `state/.master.key` (or `DD_MASTER_KEY_FILE`, `chmod 0600`, owned by `SVC_USER`).
-  - When `--activate-navidrome` migrates a standalone admin whose username differs from the Navidrome admin username, `migrate_user_identity()` decrypts with the old username key and re-encrypts with the new username key automatically.
-- **Encrypted Storage (`state/users/<username>/`):**
-  - `yadal`: `yadal_session.enc` (`0600`, encrypted TIDAL OAuth session)
-  - `yamdl`: `yamdl_token.enc` (`0600`, encrypted Yandex Music OAuth token)
-  - `gamdl`: `gamdl_auth.enc` (`0600`, encrypted Apple Account device/session state)
-  - Legacy plaintext `session.json` / `apple-auth.json` files (including `config*/yadal/session.json`) are automatically encrypted on startup/migration (or force-overwritten via `install.sh --reniew-session`) and deleted from disk.
-- **Ephemeral RAM Execution (`/dev/shm`):** When `yadal` or `gamdl` runs, the session is decrypted into a `chmod 0700` temporary directory in `/dev/shm` (RAM-backed `tmpfs`), re-encrypted if refreshed by the CLI, and immediately deleted in `finally`. Both `yadal` and `gamdl` use `security.create_ephemeral_dir()`, which logs `[WARN]` on disk fallback or fails closed when `DD_REQUIRE_SHM=1`.
-
-## 2. Third-Party Downloader Credential Processing
-- **TIDAL (`yadal` — https://codeberg.org/tomkoid/yadal):** Official TIDAL PKCE OAuth flow via `pty` (`start_new_session=True`, process-group kill on timeout, thread-safe fd closing). You sign in directly on `login.tidal.com` and paste the redirect URL. Access/refresh tokens are locked (`_yadal_session_lock`) during read/refresh, explicitly redacted from `[DL_RAW]`, and `download_track` runs in an isolated staging folder. No hardcoded `TIDAL_TOKEN` fallback is shipped.
-- **Yandex Music (`yamdl` — https://github.com/Stmol/yandex-music-downloader & `yandex-music-api` — https://github.com/MarshalX/yandex-music-api):** Official Yandex OAuth Device Flow. Only the resulting `access_token` is encrypted and stored.
-  - **Runtime `--token` limitation:** Upstream `yamdl download` (`Stmol/yandex-music-downloader` v1.15.0) accepts `--token` **only as a command-line argument**. On disk the token is encrypted atomically (`0600`, `HKDF-SHA256`), and logs/tracebacks redact the token to `<REDACTED>`, **but** during execution `/proc/<pid>/cmdline` exposes `--token` to local processes under Linux default `/proc` permissions.
-  - **Optional OS hardening:** On multi-user/multi-service hosts, consider mounting `/proc` with `hidepid=2` (or `hidepid=invisible`). Daily Discovery does not modify `/etc/fstab`.
-- **Apple Music (`gamdl` — https://github.com/glomatico/gamdl):**
-  - **Option B (Direct Python API Auth):** Email, password, and optional 2FA code pass over HTTPS POST body directly to `AppleMusicApi.from_apple_auth(...)` **in server RAM only** (never written to disk, URLs, or logs; queues drained in `finally`). Existing device identity is reused on re-auth to reduce `failureType=3058` risk. Only use on a server you own/trust.
-  - **Option A (Local Auth + `apple-auth.json` Import):** Run `gamdl auth` locally so credentials never touch this server, then upload or pair via single-use `X-Pairing-Token` (10-minute TTL, SHA-256 stored in RAM, rate-limited per IP). Snapshots are validated offline (`<= 16 MB`; Nginx `client_max_body_size 20m`) and encrypted immediately to `gamdl_auth.enc`.
-  - **Multi-user CLI isolation:** Always invoked with `--no-config --no-database` under a per-user `flock`.
-  - **Legacy PTY auth:** Deprecated fallback under `<details>`; cleans up `master_fd`/`slave_fd`/`tmp_dir` on `OSError`, terminates previous PTY session, enforces a 600s timeout, and synchronizes `send_pty_input()` against fd closure.
-  - **Search transparency:** Single-service search for `gamdl` uses the public iTunes Search API (no CLI startup, no Apple Account credentials touched).
-
-## 3. Web Portal Security & Hardening
-- **Stored XSS Prevention (`DDN-01`):** All tables (admin, local users, search results), progress cards, badges, provider auth cards, and ZIP/scan controls use strict DOM APIs (`document.createElement` + `textContent` + `addEventListener`) — zero unsafe `innerHTML`.
-- **Secret-in-URL Protection:** Forms enforce `method="post" action="javascript:void(0);" onsubmit="return false;"`, credential submit buttons stay `disabled` until JS binds, password inputs clear on submit, and `prefix_middleware` rejects query params named `password`, `pass`, `lb_token`, `token`, `nd_token`, or `secret` (`HTTP 400`).
-- **Search & Playlist Upload Hygiene:** `GET /api/providers/{provider}/search` validates provider, query length, type, rate limits (30/min/user), and filters returned URLs against a strict HTTPS domain allowlist. ListenBrainz warm-up uploads enforce a 5 MB cap, safe parsing (no code execution), deduplication, and `redact_secrets` on errors.
-- **Least-Privilege Filesystem Permissions:** Application code, `index.html`, `static/*`, and `venv/` are owned by `root:<SVC_GROUP>` (`0750` dirs, `0640` files, `0700` `install.sh` `root:root`). `state/`, `logs/`, `.env`, `.master.key` are owned by `SVC_USER:SVC_GROUP` (`0750`/`0600`).
-- **Admin vs. User Log Isolation:** `[DL_RAW]` (passed through `redact_secrets()`) is visible only to admins; users see only their own `[user:<name>]` summary entries and brief job errors.
-- **Bounded Worker Queue & Isolated Warm-Up:** `MAX_QUEUE_TOTAL`/`MAX_QUEUE_PER_USER` enforce `HTTP 429`. ListenBrainz warm-up runs in a separate thread (`dd-lb-warmup`) with separate tables (`lb_warmup_jobs`/`lb_warmup_items`), capped at 1 active job and 5000 items per job.
-- **Concurrency & Rate Limiting:** `_update_env_keys()` uses a `threading.Lock` and `tempfile.mkstemp`. Login and pairing rate-limit maps prune stale keys and cap dictionary size (`_MAX_RATE_KEYS=4096`). `_client_ip()` validates IPs via `ipaddress`, preferring `X-Real-IP` and otherwise taking the **rightmost** valid `X-Forwarded-For` entry. `_resolve_public_base_url()` validates `proto` and `Host`.
-
-## 4. Backup Security & Threat Model (`DDN-02`)
-- **Separate Master Key Export:** `install.sh` excludes `state/.master.key*` from snapshot tarballs (`/var/backups/daily_discovery/snapshots/<ts>/app/`) and exports keys separately to `/var/backups/daily_discovery/keys/.master.key.<ts>` (`0600`, `root:root`), pruned strictly in sync with snapshot rotation. `restore_from_snapshot()` protects `tmp_live_key` with a `RETURN` trap cleanup.
-- **Host `root` Limitation:** Moving `.master.key` backups off-host protects replicated snapshots; however, an active malicious `root` on the host can still inspect `/proc/<pid>/mem` while services run.
-
-## 5. Library & Filesystem Protection
-- **Two-Level Deletion Guard:** `daily_discovery.py` only moves/deletes files inside confirmed `discovery_dir` registered in SQLite `managed_files` for that user.
-- **Forbidden Paths:** `_is_forbidden_storage_dir()` rejects symlinks, `SCRIPT_DIR`, `STATE_DIR`, `LOGS_DIR`, and system roots/subtrees.
-- **ZIP & Orphan Cleanup Safety:** `cleanup_expired_zip_jobs()` cleans `'ready'` **and `'downloading'`** expired tickets; `_cleanup_orphan_zip_dirs()` and ZIP packaging skip symlinks and verify `is_path_inside(..., dl_dir|ZIP_ROOT)`. `target_map` rejects empty directory strings.
-- **Trusted Admin Nextcloud OCC:** Executable `occ` commands live strictly in admin settings (`global_nc_occ_cmd`, `.env NEXTCLOUD_OCC_CMD`, `app_settings["nc_occ_profiles"]`) validated by allowlist. `detect_nextcloud_public_url()` resolves `storage` (supporting `nc_occ_profile` and `NEXTCLOUD_PUBLIC_URL`), and caches invalidate on global/user OCC edits.
-- **Verified Navidrome JWT (`check_auth`):** Validates `exp` locally and checks `userName`/`isAdmin` against Navidrome (`/api/user/{uid}` -> `/api/user` -> `keepalive` fallback forcing `is_admin=False`). Failed Subsonic pings clear stale `nd_token_enc`/`nd_salt_enc`.
+[English Version](#english-version) • [Русская версия](#-русская-версия)
 
 ---
 
-# Политика безопасности и конфиденциальности
+# English Version
 
-## 0. Правила сервисов, риски для аккаунтов и ответственность
-- **Позиционирование проекта:** Daily Discovery **НЕ является** средством обхода DRM, систем защиты или нарушителем пользовательских соглашений (ToS). Это self-hosted портал управления плейлистами и библиотекой для Navidrome с опциональными адаптерами к внешним утилитам (`yadal`, `yamdl`, `gamdl`). В репозитории нет DRM-ключей (`.wvd`/`.prd`), защищённого аудиоконтента и зашитых клиентских токенов (`TIDAL_TOKEN` по умолчанию пуст `""`).
-- **Риски сторонних сервисов:** Использование опциональных адаптеров сторонних загрузчиков **может нарушать** правила использования TIDAL, Яндекс.Музыки или Apple Music либо применимое законодательство. Возможные последствия:
+## 0. Legal Positioning, Disclaimer of Warranty & Transfer of Liability
 
-| Провайдер | Потенциальный риск по ToS | Уровень риска | Возможные последствия |
-|---|---|---|---|
-| **TIDAL (`yadal`)** | Неофициальный доступ / локальное сохранение может нарушать правила TIDAL. | Средний | Отзыв токена, rate-limit, ограничения по IP или блокировка аккаунта. |
-| **Яндекс.Музыка (`yamdl`)** | Работа через неофициальный API (`yandex-music-api`) может нарушать правила сервиса. | Средний–Высокий *(единый Яндекс ID)* | Отзыв токена, капча/ограничения, потенциальное влияние на связанные сервисы **Яндекс ID**. |
-| **Apple Music (`gamdl`)** | Сторонние клиенты / DRM-лицензии могут нарушать условия Apple Media Services. | Высокий *(максимальный из трёх)* | Лимиты устройств до 90 дней (`failureType=3058`), блокировка медиасервисов или **Apple Account** (iCloud / покупки). |
+### 0.1 Nature of the Software
+Daily Discovery for Navidrome (hereinafter referred to as "the Software") is an open-source, self-hosted media orchestration portal, playlist synchronization utility, and personal library manager designed specifically for [Navidrome](https://www.navidrome.org/) and Subsonic-compatible servers. 
 
-- **Практические рекомендации:** **По возможности** используйте отдельные/второстепенные аккаунты (особенно для Яндекс ID и Apple Account), соблюдайте лимиты и не передавайте третьим лицам файлы `*.enc` и `apple-auth.json`. Ответственность за соблюдение правил сервисов и законов лежит на пользователе.
-- **Лицензии сторонних утилит:** `yadal` (GPL-3.0, `codeberg.org/tomkoid/yadal`), `yamdl` (MIT), `yandex-music-api` (LGPL-3.0), `gamdl` (MIT) сохраняют собственные лицензии. В `install.sh` предусмотрена сборка `yadal` из исходников через Cargo.
+The Software is **NOT** a Digital Rights Management (DRM) circumvention utility, protection bypass mechanism, decryption tool, copyright infringement apparatus, or terms-of-service cracking suite. 
+- The Software **does not include, ship with, or distribute** any proprietary decryption keys, Widevine Content Decryption Modules (`.wvd`), PlayReady Device Certificates (`.prd`), proprietary reverse-engineered client secrets, or pre-authenticated API credentials.
+- The Software does not host, mirror, store, cache, or distribute copyrighted audio recordings, albums, tracks, or artwork.
+- All media acquisition and streaming interactions occur through optional, independently developed external third-party command-line utilities and plugins (`yadal`, `yamdl`, `gamdl`, and optional `yamdl_native` plugin), which are entirely separate software packages developed and maintained by third parties under their own independent licenses.
 
-## 1. Обработка учётных данных и шифрование
-- **Пароли Navidrome (`APP_MODE=full`):** Пароли не сохраняются на диск; один раз в RAM вычисляется `MD5(password + salt)` (`ND_TOKEN` + `ND_SALT`).
-- **Встроенная локальная аутентификация (`APP_MODE=downloaders_only`):**
-  - Используется **только** в автономном режиме без Navidrome.
-  - Пароли хранятся в SQLite `local_auth` исключительно как `scrypt`-хеши со случайной солью (`n=16384, r=8, p=1, dklen=32`), проверяются через `hmac.compare_digest`.
-  - Сессионные токены (`secrets.token_urlsafe(32)`) хранятся в `local_sessions` **только в виде SHA-256 хеша**, с TTL (`LOCAL_SESSION_TTL_HOURS=168`) и отзывом при `/api/auth/logout` или смене пароля.
-  - При `install.sh --activate-navidrome` таблицы `local_auth` и `local_sessions` очищаются, а при смене имени админа зашифрованные сессии провайдеров автоматически перешифровываются функцией `migrate_user_identity()`.
-- **Шифрование (`HKDF-SHA256`) и RAM (`/dev/shm`):** Пользовательские файлы `yadal_session.enc`, `yamdl_token.enc`, `gamdl_auth.enc` расшифровываются в `/dev/shm` (`0700`) через `security.create_ephemeral_dir()` (поддерживает `DD_REQUIRE_SHM=1` и пишет `[WARN]` при откате на диск).
+### 0.2 Absolute Transfer of Legal Responsibility to the End User
+**BY INSTALLING, CONFIGURING, OR RUNNING THIS SOFTWARE, THE USER EXPRESSLY ACKNOWLEDGES AND AGREES THAT:**
+1. **Sole User Responsibility:** The user assumes sole, exclusive, and unshared legal responsibility for their own compliance with all applicable local, national, and international laws, intellectual property rights, copyright statutes, and contractual agreements, including but not limited to the End User License Agreements (EULA) and Terms of Service (ToS) of any streaming platform or service provider connected to this Software (including TIDAL, Yandex, and Apple).
+2. **Third-Party Terms Violation:** Connecting personal or commercial accounts to third-party streaming services via unofficial clients, automated scrapers, or third-party APIs **may violate the Terms of Service, Acceptable Use Policies, or API agreements** of those providers.
+3. **No Affiliation or Endorsement:** This Software is an independent project and is neither affiliated with, endorsed by, sponsored by, nor in any way officially connected with Navidrome, ListenBrainz, MusicBrainz, TIDAL, Yandex, Apple, or any of their subsidiaries or affiliates.
+4. **Disclaimer of Warranties:** THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS, COPYRIGHT HOLDERS, OR CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, LOSS OF DATA, ACCOUNT SUSPENSION, DEVICE LIMITATION, FINANCIAL LOSS, OR OTHER LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-## 2. Сторонние загрузчики и ограничения
-- **TIDAL (`yadal`):** PKCE OAuth через `pty` (`start_new_session=True`, `killpg` по таймауту, защита `fd` при закрытии). Чтение/рефреш под `_yadal_session_lock`, маскировка токенов в `[DL_RAW]`, изолированный staging в `download_track`. Зашитый `TIDAL_TOKEN` убран.
-- **Яндекс.Музыка (`yamdl`):** OAuth Device Flow. **Ограничение апстрима:** `yamdl download` принимает `--token` только через аргумент командной строки (кратковременно виден в `/proc/<pid>/cmdline`). Рекомендуется `hidepid=2` на `/proc` на многопользовательских хостах.
-- **Apple Music (`gamdl`):** Вариант B (прямой Python API в RAM, пароль/2FA не пишутся на диск/в логи) **+** Вариант A (локальный `apple-auth.json` + одноразовый `X-Pairing-Token` с rate-limit, лимит 16 МБ, Nginx `client_max_body_size 20m`). CLI всегда изолирован `--no-config --no-database` под `flock`. Legacy PTY закрывает `fd`/`tmp_dir` при `OSError` и завершается по таймауту 600 с. Поиск по `gamdl` идёт через публичный iTunes Search API.
+---
 
-## 3. Безопасность веб-портала, поисков, прогрева и бэкапов
-- **Защита от XSS (`DDN-01`):** Только DOM API (`createElement`/`textContent`), никаких небезопасных `innerHTML`.
-- **Защита секретов и лимиты:** Блокировка секретов в query-параметрах (`HTTP 400`), белый список HTTPS-доменов для результатов поиска, rate-limit поиска (30/мин/пользователь), логина и `X-Pairing-Token` с ограничением размера словарей (`_MAX_RATE_KEYS=4096`), валидация IP (`X-Real-IP` / последний валидный `X-Forwarded-For`), лок и `mkstemp` в `_update_env_keys()`.
-- **Прогрев ListenBrainz:** Файлы до 5 МБ без выполнения кода, отдельный поток `dd-lb-warmup` и таблицы `lb_warmup_jobs`/`lb_warmup_items`, маскировка `lb_token`.
-- **Очистка и изоляция файлов:** `cleanup_expired_zip_jobs()` чистит и `'downloading'`; упаковка ZIP и очистка сиротских папок запрещают симлинки и проверяют `ZIP_ROOT`; `_is_forbidden_storage_dir()` дополнительно блокирует `STATE_DIR` и `LOGS_DIR`.
-- **Бэкапы (`DDN-02`):** `.master.key` экспортируется отдельно от архива БД и ротируется синхронно со снапшотами; `tmp_live_key` защищён `RETURN`-ловушкой. Доверенные пресеты Nextcloud OCC и инвалидация `nc_url_cache:%` работают для всех пользователей.
+## 1. Third-Party Service Risks & Practical Account Mitigations
+
+Connecting external media accounts through unofficial integrations carries inherent platform risks. The following risk assessment details the potential consequences:
+
+| Provider & Adapter | Potential ToS / Platform Risk | Relative Risk Level | Possible Consequences & Impact |
+|---|---|:---:|---|
+| **TIDAL**<br>(`yadal` CLI) | Unofficial API access; local export of audio streams; violation of TIDAL Terms of Service. | **Medium** | Revocation of OAuth refresh tokens; IP-based rate limiting; temporary or permanent suspension of TIDAL subscription account. |
+| **Yandex Music**<br>(`yamdl` / `yamdl_native`) | Automated scraping and unofficial API calls via `yandex-music-api`; potential terms violation. | **Medium–High**<br>*(Linked Yandex ID)* | Token invalidation; captcha triggers; permanent ban of Yandex Music access; potential restriction or security lockouts affecting the user's primary linked **Yandex ID** (including Yandex Mail, Disk, and ID services). |
+| **Apple Music**<br>(`gamdl` API / import) | Third-party client usage; DRM content licensing; reverse-engineered Store protocol. | **High**<br>*(Highest Risk)* | Exhaustion of Apple's 90-day device authorization limits (`failureType=3058`); immediate media subscription revocation; potential investigation, lockout, or permanent termination of the linked **Apple Account / Apple ID** (affecting iCloud data, App Store purchases, and Apple hardware activation). |
+
+### Recommended User Safeguards:
+- **Dedicated Secondary Accounts:** Users are strongly advised to utilize separate, secondary, or disposable accounts for Yandex Music and Apple Music that are unlinked from primary email accounts, iCloud storage, or purchased hardware devices.
+- **Local PC Pairing for Apple Music:** Always favor **Option A (Local Auth + `apple-auth.json` Import)** over server-side direct credential entry. Running `gamdl auth` on your personal local machine guarantees that your raw Apple password and two-factor authentication (2FA) codes never touch the host server.
+- **Respect Rate Limits & Batch Pauses:** Never reduce downloader batch pauses below the recommended defaults (`YADAL_BATCH_PAUSE_MIN_SEC`, `YAMDL_BATCH_PAUSE_MIN_SEC`).
+
+---
+
+## 2. Web Portal Security, HTTP Headers & Content-Security-Policy (CSP)
+
+### 2.1 Content-Security-Policy & Zero-Inline Enforcement
+The web portal enforces a strict Content-Security-Policy header on every HTTP response:
+```http
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+```
+- **Zero Inline JavaScript:** `index.html` contains no inline event attributes (`onclick`, `onchange`, `onmousedown`, `onsubmit`, `onload`). All UI interactions are registered through delegated DOM `addEventListener` calls within `static/app.js`.
+- **External Footer Script:** The Nginx sub-filter injection for the Navidrome integration loads an external static script (`/run/updatedailydiscovery/static/footer_link.js`) rather than injecting inline `<script>` blocks.
+- **Safe DOM Rendering (No `innerHTML`):** All dynamic elements—including search results, active task cards, log viewers, and the Markdown Guide viewer—render exclusively via native DOM APIs (`document.createElement`, `textContent`, `appendChild`). Untrusted text is never parsed as raw HTML markup.
+
+### 2.2 Hardened Response Headers
+- `X-Frame-Options: DENY` (prevents clickjacking attacks).
+- `X-Content-Type-Options: nosniff` (prevents MIME-type sniffing).
+- `Referrer-Policy: no-referrer` (prevents leakage of session paths or IDs to external domains).
+- `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()` (disables browser sensor APIs).
+- `Cache-Control: no-store` (prevents browser or intermediate proxy caching of sensitive responses).
+
+### 2.3 Pre-Body ASGI Middleware Guard
+To protect against unauthenticated resource exhaustion and denial-of-service via large multipart uploads, the application's pre-body middleware inspects incoming requests *prior* to parsing by FastAPI/Starlette:
+- **Strict Size Caps:** Enforces an absolute 20 MB ceiling (`Content-Length <= 20971520`). Oversized requests are rejected immediately with `HTTP 413 Payload Too Large`.
+- **Pre-Parsing Authentication Check:** On all non-login multipart endpoints (including `/api/providers/gamdl/auth/import` and `/api/lb/warmup/upload`), the client session token or `X-Pairing-Token` is verified *before* the multipart parser buffers file chunks in memory or disk. Invalid tokens result in an immediate `HTTP 401 Unauthorized` without consuming server I/O.
+
+---
+
+## 3. Credential Storage, Cryptography & Process Isolation
+
+```
+[ Master Key: state/.master.key (0600) ]
+                   │
+                   ▼ (HKDF-SHA256, salt=username)
+[ Per-User Fernet Encryption Key ]
+                   │
+                   ├──► state/users/u_<hash>/yadal_session.enc (0600)
+                   ├──► state/users/u_<hash>/yamdl_token.enc   (0600)
+                   ├──► state/users/u_<hash>/yamdl_proxy.enc   (0600)
+                   └──► state/users/u_<hash>/gamdl_auth.enc    (0600)
+```
+
+### 3.1 Per-User Key Derivation (HKDF-SHA256)
+- The server initializes a 32-byte master encryption key (`state/.master.key`, mode `0600`, owned by `SVC_USER:SVC_GROUP`).
+- Individual user encryption keys are derived on-the-fly using `HKDF-SHA256`:
+  ```python
+  HKDF(
+      algorithm=hashes.SHA256(),
+      length=32,
+      salt=username.encode("utf-8"),
+      info=b"daily-discovery-user-key-v1"
+  ).derive(master_key)
+  ```
+- No user can decrypt another user's session tokens or credentials, even with direct read access to the encrypted `.enc` files on disk.
+
+### 3.2 Collision-Free State Directories
+To eliminate username collision vulnerabilities (e.g. ASCII vs non-ASCII transliteration conflicts), user state directories are derived strictly from a 24-character SHA-256 digest:
+```
+state/users/u_<sha256(username)[:24]>/
+```
+Each state directory contains an immutable `.owner` verification file. On directory initialization, ownership is validated to prevent account hijacking or unauthorized directory reuse.
+
+### 3.3 Ephemeral In-Memory Execution (`/dev/shm`)
+When third-party tools require decrypted session files (such as `yadal` or `gamdl`), credentials are decrypted exclusively into temporary subdirectories inside `/dev/shm` (Linux RAM-backed `tmpfs`, mode `0700`):
+- Plaintext session files **never touch persistent disk storage**.
+- Upon process completion, updated session tokens are re-encrypted back to disk, and the ephemeral RAM directory is securely removed in a mandatory `finally` block.
+- If `/dev/shm` is unavailable, the system issues a warning or fails closed if `DD_REQUIRE_SHM=1`.
+
+### 3.4 Sanitized Subprocess Environments
+When launching external downloader binaries (`yadal`, `yamdl`, `gamdl`), the execution wrapper invokes `build_sanitized_subprocess_env()`:
+- Sensitive application variables (`ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN`, master keys, and `.env` exports) are **completely stripped** from the child environment.
+- Only a minimal, vetted allowlist of environment keys is passed (`PATH`, `LANG`, `LC_ALL`, `TZ`, `SSL_CERT_FILE`, and proxy settings).
+
+### 3.5 Yandex Music Proxy & CLI Token Limitations
+- **Per-User Encrypted Proxy:** Users can configure personal HTTP, HTTPS, SOCKS5, or SOCKS5h proxies via the UI. Proxy credentials are encrypted at rest in `yamdl_proxy.enc` and masked in logs (`user:pass@host` becomes `***:***@host`).
+- **Runtime `--token` Argument Limitation:** Upstream `yamdl download` accepts tokens only via command-line arguments. While Daily Discovery redacts tokens in logs, the Linux `/proc/<pid>/cmdline` file exposes process arguments to local users under default kernel permissions.
+- **Mitigation Options:**
+  1. Use the optional `DailyDiscoveryNavidrome-yamdl-native` plugin, which executes downloads entirely in server RAM without invoking the `yamdl` CLI binary.
+  2. Multi-user systems can mount `/proc` with `hidepid=2` or `hidepid=invisible`.
+
+---
+
+## 4. Local Authentication & Standalone Mode Security (`APP_MODE="downloaders_only"`)
+
+In Standalone mode, Navidrome SSO is disabled, and the application relies on an internal authentication module (`local_auth.py`):
+- **Single Administrator Appliance Model (Variant 2):** Standalone mode is architected for a single local administrator account. Additional user registration is disabled to prevent identity synchronization conflicts when migrating to Navidrome.
+- **Salted `scrypt` Password Hashing:** Passwords are saved exclusively as cryptographic `scrypt` hashes (`N=32768, r=8, p=1, dklen=32`) with independent 16-byte random salts. Legacy hashes are automatically upgraded upon successful login.
+- **Opaque 256-Bit Sessions:** Web sessions utilize random 256-bit cryptographically secure strings (`secrets.token_urlsafe(32)`). SQLite stores **only the SHA-256 hash** of the session token.
+- **Immediate Session Revocation:** All active sessions are immediately revoked upon password update, role change, or account deletion.
+- **Last Administrator Protection:** Transactional database guards prevent the deletion or demotion of the final administrator account.
+
+---
+
+## 5. Storage Security, Quota Eviction & Multi-Part Archives
+
+- **Two-Level File Deletion Guard:** The automated feedback engine will only unlink or move files that are located inside the confirmed `discovery_dir` **and** registered in the SQLite `managed_files` table. Unmanaged user files in the same directory are strictly ignored.
+- **Scoped Library Deduplication:** The global library index is scoped per user and `music_root`. Cross-user linking is disabled by default (`DEDUP_CROSS_USER=0`) to ensure users cannot access or deduce files in another user's private library.
+- **Hardlink-Aware Inode Quotas:** Disk quota calculations deduplicate hardlinked files by `(st_dev, st_ino)` and evaluate only managed files, preventing premature eviction of valid media.
+- **Multipart ZIP Archives with Graceful Cleanup:** Large downloads are split into parts (`ZIP_PART_MAX_MB=1800`) using `ZIP_STORED` (preventing CPU exhaustion). Download tickets are issued via secure `HttpOnly; SameSite=Strict` cookies rather than query parameters, and completed parts are cleaned up after a 120-second transfer grace period.
+
+---
+
+## 6. Backup Security, Encryption & Maintenance Locking
+
+- **AES-256-CBC Encrypted Snapshots:** `install.sh` backups prompt the user for an optional encryption passphrase. The archive is encrypted using OpenSSL:
+  ```bash
+  openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt
+  ```
+  Passphrases are maintained solely in process RAM during updates and zeroed upon completion.
+- **Unencrypted Backup Warning:** If a user bypasses encryption, an explicit warning is displayed requiring manual confirmation (`y/N`), as unencrypted archives contain `.env` and `.master.key`.
+- **Maintenance Lock Synchronization:** Prior to executing `--update` or `--restore`, the maintenance routine acquires a non-blocking `flock` on both `daily_discovery.lock` and `mb_prefetch.lock` and halts systemd services to guarantee transactional database consistency.
+
+---
+
+## 7. Systemd Sandboxing & Least-Privilege Execution
+
+The `discovery-web.service` and `discovery-mb-prefetch.service` units enforce the following systemd security directives:
+- `ProtectSystem=strict` (mounts `/usr`, `/boot`, `/etc` read-only).
+- `ProtectHome=true` (makes `/home`, `/root` inaccessible).
+- `PrivateTmp=true` (creates an isolated `/tmp` namespace).
+- `PrivateDevices=true` (denies access to hardware devices).
+- `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`.
+- `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`.
+- `LockPersonality=true`.
+- `NoNewPrivileges=true` (prevents privilege escalation via setuid binaries).
+- `CapabilityBoundingSet=` (drops all kernel capabilities).
+- `UMask=0027`.
+- `ReadWritePaths` is restricted strictly to state, logs, temporary folders, `/dev/shm`, and the configured music root.
+
+---
+
+# 🇷🇺 Русская версия
+
+## 0. Правовой статус, отказ от гарантий и перенос ответственности
+
+### 0.1 Назначение и сущность программного обеспечения
+Daily Discovery для Navidrome (далее — «ПО») представляет собой self-hosted медиа-оркестратор с открытым исходным кодом, предназначенный для управления медиатекой и синхронизации ротируемых плейлистов персонального музыкального сервера [Navidrome](https://www.navidrome.org/) (и совместимых Subsonic-серверов).
+
+ПО **НЕ ЯВЛЯЕТСЯ** средством обхода систем защиты авторских прав (DRM), средством взлома алгоритмов шифрования, инструментом нарушения авторских прав или утилитой обхода лицензионных ограничений.
+- В составе ПО **полностью отсутствуют** любые закрытые ключи дешифрования, модули Widevine CDM (`.wvd`), сертификаты устройств PlayReady (`.prd`), проприетарные клиентские секреты или встроенные сервисные токены.
+- ПО не распространяет, не хранит, не кэширует и не раздаёт аудиозаписи, музыкальные треки, альбомы или обложки, защищённые авторским правом.
+- Загрузка аудиопотоков и взаимодействие со сторонними платформами осуществляются исключительно через подключаемые внешние сторонние утилиты и плагины (`yadal`, `yamdl`, `gamdl` и плагин `yamdl_native`), являющиеся независимыми проектами сторонних разработчиков и распространяемые под их собственными лицензиями.
+
+### 0.2 Безусловный перенос ответственности на конечного пользователя
+**УСТАНАВЛИВАЯ, НАСТРАИВАЯ ИЛИ ИСПОЛЬЗУЯ ЭТО ПРОГРАММНОЕ ОБЕСПЕЧЕНИЕ, ПОЛЬЗОВАТЕЛЬ БЕЗОГОВОРОЧНО ПОДТВЕРЖДАЕТ И СОГЛАШАЕТСЯ С ТЕМ, ЧТО:**
+1. **Исключительная ответственность пользователя:** Пользователь несёт полную, единоличную и нераздельную юридическую ответственность за соблюдение применимого национального и международного законодательства в сфере авторских и смежных прав, а также за соблюдение условий пользовательских соглашений (Terms of Service, ToS, EULA) платформ и сервисов, подключаемых к данному ПО (включая TIDAL, Яндекс.Музыку и Apple Music).
+2. **Риск нарушения правил платформ:** Подключение аккаунтов к серверам стриминговых сервисов через неофициальные клиенты или сторонние API **может являться прямым нарушением правил обслуживания (ToS)** соответствующих платформ.
+3. **Отсутствие аффилированности:** Проект является независимой разработкой и никоим образом не связан, не спонсируется, не одобряется и не имеет официального отношения к Navidrome, ListenBrainz, MusicBrainz, TIDAL, Яндексу или Apple.
+4. **Отказ от гарантийных обязательств:** ПРОГРАММНОЕ ОБЕСПЕЧЕНИЕ ПРЕДОСТАВЛЯЕТСЯ НА УСЛОВИЯХ «КАК ЕСТЬ» («AS IS»), БЕЗ КАКИХ-ЛИБО ГАРАНТИЙ, ЯВНЫХ ИЛИ ПОДРАЗУМЕВАЕМЫХ. АВТОРЫ, РАЗРАБОТЧИКИ И КОНТРИБЬЮТОРЫ НЕ НЕСУТ ОТВЕТСТВЕННОСТИ ЗА ЛЮБЫЕ ПРЯМЫЕ ИЛИ КОСВЕННЫЕ УБЫТКИ, БЛОКИРОВКИ УЧЁТНЫХ ЗАПИСЕЙ, ОГРАНИЧЕНИЯ УСТРОЙСТВ, ПОТЕРЮ ДАННЫХ ИЛИ ИНЫЕ ПОСЛЕДСТВИЯ, ВОЗНИКШИЕ ВСЛЕДСТВИЕ ИСПОЛЬЗОВАНИЯ ДАННОГО ПО.
+
+---
+
+## 1. Риски сторонних сервисов и практические меры предосторожности
+
+Использование неофициальных адаптеров сторонних музыкальных сервисов сопряжено с рисками блокировки аккаунтов:
+
+| Сервис и адаптер | Характер риска и правил | Уровень риска | Возможные последствия для учётной записи |
+|---|---|:---:|---|
+| **TIDAL**<br>(`yadal` CLI) | Неофициальное обращение к API; экспорт аудиопотоков в локальные файлы. | **Средний** | Отзыв OAuth токенов; блокировка по IP-адресу; временная или постоянная блокировка подписки TIDAL. |
+| **Яндекс.Музыка**<br>(`yamdl` / `yamdl_native`) | Неофициальный API через `yandex-music-api`; превышение лимитов запросов. | **Средний–Высокий**<br>*(Единый Яндекс ID)* | Отзыв токена; появление капчи; блокировка доступа к Яндекс.Музыке; риск принудительной блокировки или сброса безопасности основного аккаунта **Яндекс ID** (включая Яндекс.Почту, Диск и финансовые сервисы). |
+| **Apple Music**<br>(`gamdl` API / импорт) | Использование сторонних клиентов; DRM-лицензирование; эмуляция протокола Store. | **Высокий**<br>*(Максимальный)* | Исчерпание лимита привязки устройств на 90 дней (`failureType=3058`); аннулирование медиа-подписки; расследование и перманентная блокировка учётной записи **Apple Account / Apple ID** (потеря доступа к iCloud, покупкам в App Store и привязке устройств Apple). |
+
+### Рекомендации по снижению рисков:
+- **Второстепенные аккаунты:** Настоятельно рекомендуется заводить отдельные второстепенные учётные записи для Яндекс.Музыки и Apple Music, не привязанные к вашей основной почте, личным данным или устройствам Apple.
+- **Импорт с домашнего ПК для Apple Music:** Всегда предпочитайте **Вариант A (Импорт `apple-auth.json`)**. Запуск авторизации на собственном компьютере через одноразовую команду гарантирует, что ваш пароль Apple и проверочные коды 2FA никогда не попадут на сервер.
+- **Соблюдение задержек между скачиваниями:** Не отключайте и не снижайте паузы между треками ниже рекомендуемых дефолтов (`YADAL_BATCH_PAUSE_MIN_SEC`, `YAMDL_BATCH_PAUSE_MIN_SEC`).
+
+---
+
+## 2. Безопасность веб-панели, HTTP-заголовки и Content-Security-Policy (CSP)
+
+### 2.1 Content-Security-Policy и отказ от inline-скриптов
+Веб-портал отдаёт строгий заголовок CSP на каждом ответе:
+```http
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+```
+- **Полное отсутствие inline-обработчиков:** В файле `index.html` полностью удалены атрибуты `onclick`, `onchange`, `onmousedown`, `onsubmit`. Все события привязаны через делегирование `addEventListener` в статическом файле `static/app.js`.
+- **Внешний скрипт футера:** Инъекция ссылки перехода в Navidrome через Nginx `sub_filter` подключает внешний статический файл (`/run/updatedailydiscovery/static/footer_link.js`) без использования inline-тегов `<script>`.
+- **Безопасная работа с DOM (0 `innerHTML`):** Результаты поиска, карточки задач, очереди и даже просмотрщик документации Markdown генерируются исключительно через DOM API (`createElement`, `textContent`). Пользовательский или сторонний текст никогда не парсится как сырой HTML.
+
+### 2.2 Заголовки защиты браузера
+- `X-Frame-Options: DENY` (защита от кликджекинга и встраивания в iframe).
+- `X-Content-Type-Options: nosniff` (запрет подмены MIME-типов браузером).
+- `Referrer-Policy: no-referrer` (запрет передачи адреса страницы при переходах).
+- `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()` (отключение доступа к датчикам устройства).
+- `Cache-Control: no-store` (запрет кэширования чувствительных данных браузером).
+
+### 2.3 Защитный pre-body ASGI Middleware
+Для предотвращения DoS-атак и исчерпания памяти при отправке объёмных форм middleware выполняет валидацию *до* парсинга тела запроса:
+- **Лимит объёма:** Запросы `multipart/form-data` с телом более 20 МБ немедленно отклоняются кодом `HTTP 413 Payload Too Large`.
+- **Проверка прав до загрузки:** На всех эндпоинтах загрузки файлов и сессий токены авторизации или одноразовые токены сопряжения проверяются *до* того, как файл начнёт записываться в память или временные каталоги. Неавторизованные запросы отсекаются с `HTTP 401 Unauthorized` без нагрузки на диск.
+
+---
+
+## 3. Хранение учётных данных, шифрование и изоляция процессов
+
+### 3.1 Раздельное шифрование ключами пользователей (HKDF-SHA256)
+- При установке генерируется 32-байтный мастер-ключ (`state/.master.key`, права `0600`, владелец `SVC_USER:SVC_GROUP`).
+- Индивидуальные ключи шифрования пользователей вычисляются в оперативной памяти через `HKDF-SHA256`:
+  ```python
+  HKDF(
+      algorithm=hashes.SHA256(),
+      length=32,
+      salt=username.encode("utf-8"),
+      info=b"daily-discovery-user-key-v1"
+  ).derive(master_key)
+  ```
+- Даже имея доступ к зашифрованным файлам `.enc` на диске, один пользователь не может расшифровать токены другого.
+
+### 3.2 Коллизионно-стойкие имена каталогов
+Каталоги пользователей на диске формируются строго по 24-символьному SHA-256 хэшу логина:
+```
+state/users/u_<sha256(username)[:24]>/
+```
+Внутри каждого каталога создаётся защищённый маркер `.owner`. При каждом обращении сервер сверяет владельца, полностью исключая коллизии разноязычных или спецсимвольных логинов.
+
+### 3.3 Работа в оперативной памяти (`/dev/shm`)
+Если стороннему загрузчику (`yadal` или `gamdl`) требуется файл сессии, данные расшифровываются исключительно во временную папку в `/dev/shm` (RAM tmpfs, режим `0700`):
+- Расшифрованные сессии **никогда не записываются на постоянный диск**.
+- По окончании работы обновлённые токены шифруются обратно, а временный каталог в RAM удаляется в блоке `finally`.
+- При недоступности `/dev/shm` система выдаёт предупреждение или останавливает работу при `DD_REQUIRE_SHM=1`.
+
+### 3.4 Очистка окружения дочерних процессов
+Перед запуском бинарников загрузчиков функция `build_sanitized_subprocess_env()` очищает переменные:
+- Переменные `ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN`, мастер-ключи и данные из `.env` **полностью удаляются** из окружения дочернего процесса.
+- В процесс передаются только базовые переменные (`PATH`, `LANG`, `LC_ALL`, системные сертификаты и параметры прокси).
+
+### 3.5 Прокси и особенности Яндекс.Музыки
+- **Персональный зашифрованный прокси:** Пользователь может настроить HTTP/SOCKS5 прокси в веб-панели. Данные шифруются в `yamdl_proxy.enc`, а пароли маскируются в логах.
+- **Особенность CLI yamdl:** Бинарник `yamdl` принимает токен через аргумент `--token`. В Linux параметры запущенных процессов видны в `/proc/<pid>/cmdline`.
+- **Решение:** Для максимальной изоляции используйте плагин `yamdl_native` (выполняет скачивание в памяти процесса Python без вызова внешнего CLI) либо смонтируйте `/proc` с параметром `hidepid=2`.
+
+---
+
+## 4. Локальная авторизация в режиме «Только загрузчики» (`APP_MODE="downloaders_only"`)
+
+- **Модель одного администратора (Вариант 2):** Автономный режим спроектирован как персональный комбайн для одного локального администратора. Создание дополнительных аккаунтов отключено во избежание конфликтов прав при переходе на Navidrome.
+- **Хеширование `scrypt`:** Пароли сохраняются исключительно как хеши `scrypt` (`N=32768, r=8, p=1, dklen=32`) со случайной солью 16 байт. Старые хеши автоматически пересчитываются при успешном входе.
+- **256-битные сессии:** Сессионные токены формируются криптографическим генератором (`secrets.token_urlsafe(32)`). В базе SQLite сохраняется **только SHA-256 хеш** токена.
+- **Немедленный отзыв сессий:** Смена пароля администратором или пользователем моментально инвалидирует все активные сессии.
+- **Защита от случайного удаления:** База данных блокирует удаление или понижение прав последнего администратора.
+
+---
+
+## 5. Защита файлов медиатеки, квоты и архивы ZIP
+
+- **Двухступенчатая защита от удаления:** Ротатор удаляет или перемещает файлы только внутри подтверждённого каталога `discovery_dir` и только если файл зарегистрирован в таблице `managed_files`. Посторонние файлы пользователя никогда не затрагиваются.
+- **Изоляция библиотек дедупликации:** Индекс библиотеки привязан к конкретному пользователю и папке `music_root`. Кросс-пользовательские ссылки по умолчанию отключены (`DEDUP_CROSS_USER=0`).
+- **Учёт квоты по inodes:** Подсчёт занятого места учитывает уникальные `(st_dev, st_ino)` хардлинков и анализирует только управляемые файлы, исключая ложные срабатывания.
+- **Многочастные ZIP и cookie-авторизация:** Большие архивы делятся на части по 1.8 ГБ без сжатия (`ZIP_STORED`). Скачивание защищено одноразовыми `HttpOnly; SameSite=Strict` cookie (токены не светятся в URL и логах Nginx), а завершённые архивы удаляются после 120-секундного таймера.
+
+---
+
+## 6. Защита резервных копий и блокировки обслуживания
+
+- **Шифрование бэкапов AES-256-CBC:** При создании бэкапа в `install.sh` запрашивается пароль шифрования OpenSSL:
+  ```bash
+  openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt
+  ```
+  Пароль находится только в оперативной памяти Bash на время обновления и стирается при выходе.
+- **Предупреждение при отказе:** При отказе от шифрования установщик выводит предупреждение о наличии ключей и токенов и требует подтверждения `y/N`.
+- **Блокировка обслуживания:** Перед обновлением или восстановлением установщик запрашивает блокировки `daily_discovery.lock` и `mb_prefetch.lock`, останавливая службы во избежание повреждения базы данных во время активных задач.
+
+---
+
+## 7. Песочница systemd и принцип наименьших привилегий
+
+Службы `discovery-web.service` и `discovery-mb-prefetch.service` защищены директивами systemd:
+- `ProtectSystem=strict` (системные каталоги доступны только для чтения).
+- `ProtectHome=true` (папки пользователей и root полностью скрыты).
+- `PrivateTmp=true` (изолированный каталог `/tmp`).
+- `PrivateDevices=true` (запрет доступа к физическим устройствам).
+- `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`.
+- `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`.
+- `LockPersonality=true`.
+- `NoNewPrivileges=true` (запрет повышения привилегий через SUID).
+- `CapabilityBoundingSet=` (полный сброс привилегий ядра Linux).
+- `UMask=0027`.
+- Запись разрешена строго в папки состояния, логов, `/dev/shm` и подтверждённую музыкальную папку.

@@ -12,7 +12,9 @@ LOGS_DIR="$APP_DIR/logs"
 BACKUP_ROOT="/var/backups/daily_discovery"
 BACKUP_SNAPSHOTS_DIR="$BACKUP_ROOT/snapshots"
 BACKUP_KEYS_DIR="$BACKUP_ROOT/keys"
-INSTALL_LOG_FILE="$LOGS_DIR/install.log"
+INSTALL_LOG_FILE="/var/log/daily_discovery_install.log"
+BACKUP_ENC_PASS=""
+MAINT_LOCK_FD=""
 APP_LOG_FILE="$LOGS_DIR/daily_discovery.log"
 SVC_USER="navidrome"
 SVC_GROUP="navidrome"
@@ -28,6 +30,8 @@ SYS_LOCALE="C.UTF-8"
 SCREEN_WRAP_DONE=0
 BOOTSTRAPPED_FROM_GIT=0
 REPO_URL="https://github.com/jeiwan10/DailyDiscoveryNavidrome"
+YAMDL_NATIVE_REPO_URL="https://github.com/jeiwan10/DailyDiscoveryNavidrome-yamdl-native"
+YADAL_PINNED_REV="683d16b6bd88c45bc3493411ee384a6fc9ea8b72"
 YADAL_BIN_SELECTED="/usr/local/bin/yadal"
 YADAL_INSTALL_SOURCE="repo_jeiwan10"
 YAMDL_BIN_SELECTED="/usr/local/bin/yamdl"
@@ -86,6 +90,8 @@ explain() { printf "\033[0;36m[?]\033[0m %s\n" "$(t "$1" "$2")" >&2; }
 security_warn() { printf "\033[1;33m[SECURITY]\033[0m %s\n" "$(t "$1" "$2")" >&2; }
 
 cleanup_tmp() {
+  BACKUP_ENC_PASS=""
+  unset BACKUP_ENC_PASS || true
   if [[ -n "$TMP_FETCH_DIR" && -d "$TMP_FETCH_DIR" ]]; then rm -rf "$TMP_FETCH_DIR" || true; fi
 }
 trap cleanup_tmp EXIT
@@ -98,12 +104,16 @@ run_as_svc() {
 
 enable_install_log() {
   [[ "$INSTALL_LOG_ACTIVE" -eq 1 ]] && return 0
-  mkdir -p "$LOGS_DIR"
-  touch "$INSTALL_LOG_FILE"
-  chmod 0640 "$INSTALL_LOG_FILE" || true
-  if [[ -n "${SVC_USER:-}" ]] && id "$SVC_USER" >/dev/null 2>&1; then
-    chown "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$INSTALL_LOG_FILE" 2>/dev/null || true
+  local log_dir
+  log_dir="$(dirname "$INSTALL_LOG_FILE")"
+  mkdir -p "$log_dir"
+  if [[ -L "$INSTALL_LOG_FILE" ]]; then
+    err "Refusing to use symlinked install log: $INSTALL_LOG_FILE"
+    return 1
   fi
+  ( umask 077; touch "$INSTALL_LOG_FILE" )
+  chown root:root "$INSTALL_LOG_FILE" 2>/dev/null || true
+  chmod 0600 "$INSTALL_LOG_FILE" 2>/dev/null || true
   exec > >(tee -a "$INSTALL_LOG_FILE") 2>&1
   INSTALL_LOG_ACTIVE=1
 }
@@ -174,22 +184,52 @@ ask_yn() {
   [[ "$ans" =~ ^[YyДд]$ ]]
 }
 
+_is_allowed_env_key() {
+  case "$1" in
+    APP_MODE|LOCAL_SESSION_TTL_HOURS|LOCAL_SCRYPT_N|UI_LANG|DD_REQUIRE_SHM|DD_MASTER_KEY_FILE|\
+    DB_FILE|STATE_LOCK|NAVIDROME_URL|NAVIDROME_PUBLIC_URL|NAVIDROME_DB_PATH|\
+    ND_USER|ND_TOKEN|ND_SALT|NOW_PLAYING_MAX_MINUTES|SCAN_WAIT_SEC|SSO_AUTO_ALLOW|\
+    DEFAULT_USER_QUOTA_GB|LISTENBRAINZ_USER|LISTENBRAINZ_TOKEN|LISTENBRAINZ_LIMIT|\
+    SITE_URL|MB_USER_AGENT|MB_CACHE_ONLY|MB_PREFETCH_INTERVAL_HOURS|MB_PREFETCH_BATCH_SIZE|\
+    MB_PREFETCH_SLEEP_SEC|MB_RETRY_DELAY_MINUTES|WEB_PORT|YADAL_TMP_DIR|\
+    MAX_QUEUE_TOTAL|MAX_QUEUE_PER_USER|JOBS_RETENTION_HOURS|JOBS_MAX_HISTORY|\
+    YADAL_BIN|YADAL_INSTALL_SOURCE|YADAL_RELEASE_TAG|YADAL_QUALITY|TIDAL_COUNTRY|\
+    TIDAL_TOKEN|TIDAL_SESSION_FILES|YADAL_TIMEOUT_SEC|YADAL_URL_TIMEOUT_SEC|\
+    YADAL_DELAY_MIN_SEC|YADAL_DELAY_MAX_SEC|YADAL_BATCH_SIZE|YADAL_BATCH_PAUSE_MIN_SEC|\
+    YADAL_BATCH_PAUSE_MAX_SEC|YAMDL_BIN|YAMDL_RELEASE_TAG|YAMDL_FORMAT|YAMDL_PROXY|\
+    YAMDL_BACKEND|YAMDL_NATIVE_PLUGIN|YAMDL_TRACK_TIMEOUT_SEC|YAMDL_URL_TIMEOUT_SEC|\
+    YAMDL_DELAY_MIN_SEC|YAMDL_DELAY_MAX_SEC|YAMDL_BATCH_SIZE|YAMDL_BATCH_PAUSE_MIN_SEC|\
+    YAMDL_BATCH_PAUSE_MAX_SEC|GAMDL_BIN|GAMDL_ENABLED|GAMDL_STOREFRONT|GAMDL_CODEC_PRIORITY|\
+    GAMDL_DRM_FALLBACK|GAMDL_PLAYREADY_DEVICE|GAMDL_CONCURRENT_DOWNLOADS|GAMDL_URL_TIMEOUT_SEC|\
+    GAMDL_DELAY_MIN_SEC|GAMDL_DELAY_MAX_SEC|ZIP_PART_MAX_MB|ZIP_MAX_MB|ZIP_MIN_FREE_MB|\
+    PROVIDER_PRIORITY|MAX_DOWNLOADS_PER_RUN|YADAL_MAX_FAILURES|MAX_RUN_MINUTES|\
+    DRY_RUN_DOWNLOAD|TOTAL_TRACKS|MAX_PER_ARTIST|RETENTION_DAYS|CRON_SLEEP_MAX_SEC|\
+    MUSIC_ROOT|DISCOVERY_DIR|VARIOUS_DIR|VARIOUS_ALBUMS_DIR|\
+    NEXTCLOUD_ENABLED|NEXTCLOUD_PUBLIC_URL|NEXTCLOUD_OCC_CMD|NEXTCLOUD_USER|\
+    NC_PATH_MUSIC|NC_PATH_DISCOVERY|NC_PATH_VARIOUS|NC_PATH_VARIOUS_ALBUMS|\
+    LOG_FORMAT|DEDUP_CROSS_USER|SUBSONIC_ALLOW_EMPTY_OWNER)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
 load_env_safe() {
   local target="$1"
-  [[ -f "$target" ]] || return 0
+  [[ -f "$target" && ! -L "$target" ]] || return 0
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "${line:0:1}" == "#" || "$line" != *=* ]] && continue
     local k="${line%%=*}" v="${line#*=}"
     k="${k%"${k##*[![:space:]]}"}"
     [[ ! "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && continue
+    _is_allowed_env_key "$k" || continue
     if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
       v="${v:1:${#v}-2}"
       v="${v//\\n/$'\n'}"; v="${v//\\\\/\\}"; v="${v//\\\"/\"}"; v="${v//\\\$/\$}"; v="${v//\\\`/\`}"
     elif [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
       v="${v:1:${#v}-2}"
     fi
-    [[ "$k" == "LC_ALL" || "$k" == "LANG" ]] && continue
     printf -v "$k" '%s' "$v"
     export "$k"
   done < "$target"
@@ -259,7 +299,7 @@ PY
 }
 
 apply_app_permissions() {
-  mkdir -p "$STATE_DIR/users" "$LOGS_DIR" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
+  mkdir -p "$STATE_DIR/users" "$LOGS_DIR" "$APP_DIR/plugins/yamdl-native" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
   touch "$APP_LOG_FILE" "$INSTALL_LOG_FILE"
 
   # Least-privilege permissions: root:<SVC_GROUP> owns code & static assets (0750 dirs / 0640 files)
@@ -294,40 +334,85 @@ apply_app_permissions() {
     chmod 0600 "$STATE_DIR/.master.key"
   fi
 }
-# --- Consistent Backup (SQLite Backup API + Separate Master Key + 3 snapshots) & Restore ---
+# --- Maintenance Lock + Encrypted Full Backup (SQLite Backup API + .master.key) & Restore ---
+wait_for_active_jobs_lock() {
+  local lock_file="$1" timeout_sec="${2:-60}"
+  [[ -f "$lock_file" ]] || return 0
+  if command -v flock >/dev/null 2>&1; then
+    if ! flock -w "$timeout_sec" "$lock_file" true; then
+      err "$(t "Active job is holding lock ($lock_file) for >${timeout_sec}s; aborting maintenance to protect data." "Активная задача удерживает lock ($lock_file) >${timeout_sec}с; обслуживание отменено для защиты данных.")"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+prompt_backup_encryption_passphrase() {
+  BACKUP_ENC_PASS=""
+  if [[ ! -r /dev/tty ]]; then
+    warn "$(t "No TTY available for backup passphrase prompt; creating unencrypted backup (0700 dir)." "Нет TTY для запроса пароля бэкапа; создаётся незашифрованный архив (каталог 0700).")"
+    return 0
+  fi
+  echo
+  if ask_yn "$(t "Encrypt full backup archive (includes .env & .master.key) with a password?" "Зашифровать полный архив бэкапа (включает .env и .master.key) паролем?")" "y"; then
+    if ! command -v openssl >/dev/null 2>&1; then
+      warn "$(t "openssl is not installed; cannot encrypt backup." "openssl не установлен; шифрование невозможно.")"
+    else
+      local p1="" p2=""
+      while true; do
+        p1="$(ask_secret "$(t 'Backup encryption password (min 8 chars)' 'Пароль шифрования бэкапа (мин. 8 символов)')" "")"
+        if [[ ${#p1} -lt 8 ]]; then
+          warn "$(t 'Password must be at least 8 characters.' 'Пароль должен быть не короче 8 символов.')"
+          continue
+        fi
+        p2="$(ask_secret "$(t 'Confirm backup password' 'Подтвердите пароль бэкапа')" "")"
+        if [[ "$p1" != "$p2" ]]; then
+          warn "$(t 'Passwords do not match.' 'Пароли не совпадают.')"
+          continue
+        fi
+        BACKUP_ENC_PASS="$p1"
+        unset p1 p2 || true
+        ok "$(t 'Backup will be encrypted with AES-256-CBC (PBKDF2 200k). Password kept only in RAM for rollback.' 'Бэкап будет зашифрован AES-256-CBC (PBKDF2 200k). Пароль хранится только в RAM на случай отката.')"
+        return 0
+      done
+    fi
+  fi
+  security_warn "WARNING: Unencrypted backup archive will contain sensitive tokens (.env) AND .master.key!"                 "ВНИМАНИЕ: Незашифрованный бэкап содержит чувствительные токены (.env) И мастер-ключ (.master.key)!"
+  if ! ask_yn "$(t 'Continue creating an UNENCRYPTED backup archive?' 'Продолжить создание НЕЗАШИФРОВАННОГО бэкапа?')" "n"; then
+    err "$(t 'Backup cancelled by user.' 'Создание бэкапа отменено пользователем.')"
+    return 1
+  fi
+  return 0
+}
+
 create_snapshot_backup() {
   [[ -d "$APP_DIR" ]] || return 0
   mkdir -p "$BACKUP_SNAPSHOTS_DIR" "$BACKUP_KEYS_DIR"
   chmod 0700 "$BACKUP_ROOT" "$BACKUP_SNAPSHOTS_DIR" "$BACKUP_KEYS_DIR"
 
-  local ts snap_dir db_path master_key_path
-  ts="$(date +%Y%m%d_%H%M%S)"
-  snap_dir="$BACKUP_SNAPSHOTS_DIR/$ts"
-  mkdir -p "$snap_dir/app" "$snap_dir/systemd"
+  prompt_backup_encryption_passphrase || return 1
 
-  # DDN-02: Exclude state/.master.key from the snapshot tarball containing DB & .env ciphertexts
-  tar -C "$APP_DIR" \
-    --exclude='./venv' \
-    --exclude='./logs/*.gz' \
-    --exclude='./state/daily_discovery.db*' \
-    --exclude='./state/.master.key*' \
-    --exclude='./state/dailydiscoveryjobs' \
-    --exclude='./state/dailydiscoveryjobs/*' \
-    -cf - . | tar -C "$snap_dir/app" -xf -
+  local ts stage_dir db_path master_key_path out_archive=""
+  ts="$(date +%Y%m%d_%H%M%S)"
+  stage_dir="$(mktemp -d "${BACKUP_SNAPSHOTS_DIR}/.stage_${ts}_XXXXXX")"
+  chmod 0700 "$stage_dir"
+  mkdir -p "$stage_dir/app" "$stage_dir/systemd"
+
+  tar -C "$APP_DIR"     --exclude='./venv'     --exclude='./logs/*.gz'     --exclude='./state/daily_discovery.db*'     --exclude='./state/dailydiscoveryjobs'     --exclude='./state/dailydiscoveryjobs/*'     -cf - . | tar -C "$stage_dir/app" -xf -
 
   master_key_path="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
   if [[ -f "$master_key_path" ]]; then
-    install -m 0600 -o root -g root "$master_key_path" "$BACKUP_KEYS_DIR/.master.key.${ts}"
-    security_warn "Master key (.master.key) was EXCLUDED from the DB snapshot and exported separately to: $BACKUP_KEYS_DIR/.master.key.${ts}" \
-                  "Мастер-ключ (.master.key) ИСКЛЮЧЁН из архива с БД и экспортирован отдельно в: $BACKUP_KEYS_DIR/.master.key.${ts}"
-    security_warn "Move $BACKUP_KEYS_DIR/.master.key.${ts} to offline/separate secret storage if snapshots are synced off-host." \
-                  "Перенесите $BACKUP_KEYS_DIR/.master.key.${ts} в отдельное защищённое хранилище, если бэкапы копируются на внешний диск/сервер."
+    mkdir -p "$stage_dir/app/state"
+    install -m 0600 -o root -g root "$master_key_path" "$stage_dir/app/state/.master.key"
+    printf "%s
+" "$master_key_path" > "$stage_dir/master_key.path"
   fi
 
   db_path="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
-  printf "%s\n" "$db_path" > "$snap_dir/db_file.path"
+  printf "%s
+" "$db_path" > "$stage_dir/db_file.path"
   if [[ -f "$db_path" ]]; then
-    python3 - "$db_path" "$snap_dir/db.sqlite" <<'PY'
+    python3 - "$db_path" "$stage_dir/db.sqlite" <<'PY'
 import sqlite3, sys
 from pathlib import Path
 src_p, dst_p = Path(sys.argv[1]), Path(sys.argv[2])
@@ -340,12 +425,10 @@ dst.close()
 src.close()
 PY
   fi
-  if [[ -f "$APP_DIR/requirements.txt" ]]; then
-    cp -f "$APP_DIR/requirements.txt" "$snap_dir/requirements.txt"
-  fi
-  cp -a /etc/systemd/system/discovery-web.service "$snap_dir/systemd/" 2>/dev/null || true
-  cp -a /etc/systemd/system/discovery-mb-prefetch.service "$snap_dir/systemd/" 2>/dev/null || true
-  cp -a /etc/systemd/system/discovery-mb-prefetch.timer "$snap_dir/systemd/" 2>/dev/null || true
+  [[ -f "$APP_DIR/requirements.txt" ]] && cp -f "$APP_DIR/requirements.txt" "$stage_dir/requirements.txt"
+  cp -a /etc/systemd/system/discovery-web.service "$stage_dir/systemd/" 2>/dev/null || true
+  cp -a /etc/systemd/system/discovery-mb-prefetch.service "$stage_dir/systemd/" 2>/dev/null || true
+  cp -a /etc/systemd/system/discovery-mb-prefetch.timer "$stage_dir/systemd/" 2>/dev/null || true
   if [[ -n "${SVC_USER:-}" ]] && command -v crontab >/dev/null 2>&1; then
     local cb_out cb_rc=0
     set +e
@@ -353,43 +436,42 @@ PY
     cb_rc=$?
     set -e
     if [[ "$cb_rc" -eq 0 ]]; then
-      printf "%s\n" "$cb_out" > "$snap_dir/crontab.bak"
-      printf "ok\n" > "$snap_dir/crontab.status"
+      printf "%s
+" "$cb_out" > "$stage_dir/crontab.bak"
+      printf "ok
+" > "$stage_dir/crontab.status"
     elif printf "%s" "$cb_out" | grep -qi "no crontab"; then
-      : > "$snap_dir/crontab.bak"
-      printf "empty\n" > "$snap_dir/crontab.status"
+      : > "$stage_dir/crontab.bak"
+      printf "empty
+" > "$stage_dir/crontab.status"
     else
-      printf "error\n" > "$snap_dir/crontab.status"
+      printf "error
+" > "$stage_dir/crontab.status"
     fi
   fi
-  LAST_SNAPSHOT_DIR="$snap_dir"
-  ok "$(t "Created consistent backup snapshot: $snap_dir" "Создан консистентный бэкап: $snap_dir")"
+
+  if [[ -n "$BACKUP_ENC_PASS" ]]; then
+    out_archive="${BACKUP_SNAPSHOTS_DIR}/${ts}.tar.gz.enc"
+    tar -C "$stage_dir" -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass fd:3 -out "$out_archive" 3<<<"$BACKUP_ENC_PASS"
+    chmod 0600 "$out_archive"
+    ok "$(t "Created ENCRYPTED full backup: $out_archive" "Создан ЗАШИФРОВАННЫЙ полный бэкап: $out_archive")"
+  else
+    out_archive="${BACKUP_SNAPSHOTS_DIR}/${ts}.tar.gz"
+    tar -C "$stage_dir" -czf "$out_archive" .
+    chmod 0600 "$out_archive"
+    ok "$(t "Created full backup archive: $out_archive" "Создан полный архив бэкапа: $out_archive")"
+  fi
+  rm -rf "$stage_dir"
+  LAST_SNAPSHOT_DIR="$out_archive"
 
   local snaps=() i
-  mapfile -t snaps < <(ls -1dt "$BACKUP_SNAPSHOTS_DIR"/*/ 2>/dev/null || true)
+  mapfile -t snaps < <(ls -1dt "$BACKUP_SNAPSHOTS_DIR"/*.tar.gz.enc "$BACKUP_SNAPSHOTS_DIR"/*.tar.gz "$BACKUP_SNAPSHOTS_DIR"/*/ 2>/dev/null || true)
   if [[ ${#snaps[@]} -gt 3 ]]; then
     for ((i=3; i<${#snaps[@]}; i++)); do
       rm -rf "${snaps[$i]}"
       warn "$(t "Pruned old backup: ${snaps[$i]}" "Удалён старый бэкап: ${snaps[$i]}")"
     done
   fi
-  local kept_ts="" pruned_ts="" k
-  if [[ ${#snaps[@]} -gt 3 ]]; then
-    for ((i=3; i<${#snaps[@]}; i++)); do
-      pruned_ts="$(basename "${snaps[$i]%/}")"
-      rm -f "$BACKUP_KEYS_DIR/.master.key.${pruned_ts}" 2>/dev/null || true
-    done
-  fi
-  for ((i=0; i<${#snaps[@]} && i<3; i++)); do
-    kept_ts+=" $(basename "${snaps[$i]%/}") "
-  done
-  for k in "$BACKUP_KEYS_DIR"/.master.key.*; do
-    [[ -e "$k" ]] || continue
-    local kts="${k##*.master.key.}"
-    if [[ "$kept_ts" != *" $kts "* ]]; then
-      rm -f "$k" 2>/dev/null || true
-    fi
-  done
 }
 
 restore_crontab_entry() {
@@ -398,64 +480,71 @@ restore_crontab_entry() {
   [[ -f "$snap_status_file" ]] && snap_status="$(tr -d '[:space:]' < "$snap_status_file")"
   command -v crontab >/dev/null 2>&1 || return 0
   id "$user" >/dev/null 2>&1 || return 0
-
-  if [[ "$snap_status" == "error" ]]; then
-    warn "$(t "Snapshot crontab capture had failed; leaving current crontab untouched" "При создании снимка crontab не прочитался; текущий crontab оставлен без изменений")"
-    return 0
-  fi
+  [[ "$snap_status" == "error" ]] && return 0
 
   local snap_line=""
   [[ -f "$snap_cron_file" ]] && snap_line="$(grep -F "${APP_DIR}/daily_discovery.py" "$snap_cron_file" | head -n1 || true)"
-  if [[ "$snap_status" == "unknown" && -z "$snap_line" ]]; then
-    return 0
-  fi
+  if [[ "$snap_status" == "unknown" && -z "$snap_line" ]]; then return 0; fi
 
-  local old_cron rc=0 had_cron=0
+  local old_cron rc=0 had_cron=0 tmp_cron
   set +e
   old_cron="$(crontab -u "$user" -l 2>&1)"
   rc=$?
   set -e
-
-  local tmp_cron
   tmp_cron="$(mktemp)"
   if [[ "$rc" -eq 0 ]]; then
     had_cron=1
-    printf "%s\n" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
+    printf "%s
+" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
   elif printf "%s" "$old_cron" | grep -qi "no crontab"; then
     : > "$tmp_cron"
   else
     rm -f "$tmp_cron"
-    warn "$(t "Failed to read crontab for ${user}; skipping crontab restore: ${old_cron}" "Ошибка чтения crontab для ${user}; пропуск восстановления cron: ${old_cron}")"
     return 1
   fi
 
   if [[ -n "$snap_line" ]]; then
-    printf "%s\n" "$snap_line" >> "$tmp_cron"
+    printf "%s
+" "$snap_line" >> "$tmp_cron"
     crontab -u "$user" "$tmp_cron"
-    ok "$(t "Restored daily_discovery.py cron entry (preserved other jobs)" "Восстановлена строка cron для daily_discovery.py (остальные задания сохранены)")"
   elif [[ "$had_cron" -eq 1 ]]; then
-    if [[ -s "$tmp_cron" ]]; then
-      crontab -u "$user" "$tmp_cron"
-    else
-      crontab -u "$user" -r 2>/dev/null || true
-    fi
-    ok "$(t "Removed daily_discovery.py cron entry absent in snapshot (preserved other jobs)" "Удалена строка cron daily_discovery.py, отсутствовавшая в снимке (остальные задания сохранены)")"
+    if [[ -s "$tmp_cron" ]]; then crontab -u "$user" "$tmp_cron"
+    else crontab -u "$user" -r 2>/dev/null || true; fi
   fi
   rm -f "$tmp_cron"
 }
 
 restore_from_snapshot() {
-  local snap_dir="$1" snap_ts
-  snap_ts="$(basename "$snap_dir")"
-  [[ -d "$snap_dir/app" ]] || { err "Invalid snapshot: $snap_dir"; return 1; }
-  log "$(t "Restoring from snapshot: $snap_dir" "Восстановление из бэкапа: $snap_dir")"
+  local snap_ref="$1" snap_dir="$1" extract_tmp="" snap_ts=""
+  if [[ -f "$snap_ref" ]]; then
+    extract_tmp="$(mktemp -d "${BACKUP_SNAPSHOTS_DIR}/.restore_XXXXXX")"
+    chmod 0700 "$extract_tmp"
+    trap '[[ -n "${extract_tmp:-}" ]] && rm -rf "$extract_tmp" || true' RETURN
+    if [[ "$snap_ref" == *.tar.gz.enc ]]; then
+      local dec_pass="${BACKUP_ENC_PASS:-}"
+      if [[ -z "$dec_pass" ]]; then
+        dec_pass="$(ask_secret "$(t 'Enter backup decryption password' 'Введите пароль для расшифровки бэкапа')" "")"
+      fi
+      if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass fd:3 -in "$snap_ref" 3<<<"$dec_pass" | tar -C "$extract_tmp" -xzf -; then
+        err "$(t 'Failed to decrypt or extract backup archive (wrong password?).' 'Не удалось расшифровать или распаковать бэкап (неверный пароль?).')"
+        return 1
+      fi
+    else
+      tar -C "$extract_tmp" -xzf "$snap_ref"
+    fi
+    snap_dir="$extract_tmp"
+    snap_ts="$(basename "$snap_ref")"
+    snap_ts="${snap_ts%.tar.gz.enc}"; snap_ts="${snap_ts%.tar.gz}"
+  else
+    snap_ts="$(basename "$snap_ref")"
+  fi
+
+  [[ -d "$snap_dir/app" ]] || { err "Invalid snapshot: $snap_ref"; return 1; }
+  log "$(t "Restoring from snapshot: $snap_ref" "Восстановление из бэкапа: $snap_ref")"
 
   local snap_db=""
-  if [[ -f "$snap_dir/db.sqlite" ]]; then
-    snap_db="$snap_dir/db.sqlite"
-  elif [[ -f "$snap_dir/app/state/daily_discovery.db" ]]; then
-    snap_db="$snap_dir/app/state/daily_discovery.db"
-  fi
+  if [[ -f "$snap_dir/db.sqlite" ]]; then snap_db="$snap_dir/db.sqlite"
+  elif [[ -f "$snap_dir/app/state/daily_discovery.db" ]]; then snap_db="$snap_dir/app/state/daily_discovery.db"; fi
   if [[ -n "$snap_db" ]]; then
     python3 - "$snap_db" <<'PY'
 import sqlite3, sys
@@ -475,14 +564,16 @@ PY
     ( load_env_safe "$APP_DIR/.env"; check_music_overlap_with_app_dir ) || return 1
   fi
 
+  # Synchronize maintenance: stop services & wait for active discovery/prefetch locks
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
+  wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || return 1
+  wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30 || return 1
 
   local live_key="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
   local tmp_live_key=""
-  if [[ -f "$live_key" ]]; then
+  if [[ -f "$live_key" && ! -f "$snap_dir/app/state/.master.key" ]]; then
     tmp_live_key="$(mktemp)"
     install -m 0600 "$live_key" "$tmp_live_key"
-    trap '[[ -n "${tmp_live_key:-}" ]] && rm -f "$tmp_live_key" || true' RETURN
   fi
 
   mkdir -p "$APP_DIR"
@@ -491,15 +582,19 @@ PY
 
   mkdir -p "$STATE_DIR"
   local key_backup="$BACKUP_KEYS_DIR/.master.key.${snap_ts}"
-  if [[ -n "$tmp_live_key" && -s "$tmp_live_key" ]]; then
+  local target_key="$live_key"
+  [[ -s "$snap_dir/master_key.path" ]] && target_key="$(head -n1 "$snap_dir/master_key.path" | tr -d '
+')"
+  if [[ -f "$snap_dir/app/state/.master.key" ]]; then
+    mkdir -p "$(dirname "$target_key")"
+    install -m 0600 "$snap_dir/app/state/.master.key" "$target_key"
+  elif [[ -n "$tmp_live_key" && -s "$tmp_live_key" ]]; then
     install -m 0600 "$tmp_live_key" "$live_key"
-    rm -f "$tmp_live_key"
   elif [[ -f "$key_backup" ]]; then
     install -m 0600 "$key_backup" "$live_key"
-    warn "$(t "Restored .master.key from separate key backup: $key_backup" "Восстановлен .master.key из отдельного хранилища ключей: $key_backup")"
-  else
-    warn "$(t "No .master.key found in live state or $key_backup! Encrypted tokens may be unreadable until key is provided." "Не найден .master.key ни на диске, ни в $key_backup! Зашифрованные токены не смогут быть расшифрованы без ключа.")"
+    warn "$(t "Restored .master.key from legacy key backup: $key_backup" "Восстановлен .master.key из старого хранилища ключей: $key_backup")"
   fi
+  [[ -n "$tmp_live_key" ]] && rm -f "$tmp_live_key"
 
   cp -a "$snap_dir/systemd/"*.service /etc/systemd/system/ 2>/dev/null || true
   cp -a "$snap_dir/systemd/"*.timer /etc/systemd/system/ 2>/dev/null || true
@@ -509,7 +604,8 @@ PY
   SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")}"
 
   local target_db=""
-  [[ -s "$snap_dir/db_file.path" ]] && target_db="$(head -n1 "$snap_dir/db_file.path" | tr -d '\r\n')"
+  [[ -s "$snap_dir/db_file.path" ]] && target_db="$(head -n1 "$snap_dir/db_file.path" | tr -d '
+')"
   if [[ -z "$target_db" ]]; then
     load_env_safe "$APP_DIR/.env"
     target_db="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
@@ -527,34 +623,27 @@ PY
   [[ -d "$APP_DIR/venv/bin" ]] && find "$APP_DIR/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
   if [[ -x "$APP_DIR/venv/bin/pip" && -f "$APP_DIR/requirements.txt" ]]; then
     if ! "$APP_DIR/venv/bin/pip" install --no-input -q -r "$APP_DIR/requirements.txt"; then
-      err "$(t "pip install failed during restore! Dependencies may be incomplete." "Ошибка pip install при восстановлении! Зависимости могут быть неполными.")"
+      err "$(t "pip install failed during restore!" "Ошибка pip install при восстановлении!")"
       pip_ok=0
     elif ! "$APP_DIR/venv/bin/pip" check >/dev/null 2>&1; then
-      err "$(t "pip dependency compatibility check failed after restore!" "Проверка совместимости зависимостей pip не пройдена после восстановления!")"
+      err "$(t "pip check failed after restore!" "Проверка pip check не пройдена после восстановления!")"
       pip_ok=0
     fi
   fi
 
   apply_app_permissions
-
   systemctl daemon-reload
-  systemctl enable --now discovery-web.service discovery-mb-prefetch.timer
-  if ! systemctl restart discovery-web.service; then
-    err "$(t "Failed to restart discovery-web.service after restore!" "Ошибка перезапуска discovery-web.service после отката!")"
-    return 1
-  fi
+  systemctl enable --now discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
+  systemctl restart discovery-web.service || { err "Failed to restart discovery-web.service after restore!"; return 1; }
   systemctl is-active --quiet discovery-web.service || { err "discovery-web.service is not active"; return 1; }
-  if [[ "$pip_ok" -ne 1 ]]; then
-    err "$(t "Restore completed with Python dependency errors! Fix venv manually." "Восстановление завершилось с ошибками Python-зависимостей! Проверьте venv.")"
-    return 1
-  fi
-  ok "$(t "Restored and verified successfully from $snap_dir" "Успешно восстановлено и проверено из $snap_dir")"
+  [[ "$pip_ok" -eq 1 ]] || return 1
+  ok "$(t "Restored and verified successfully from $snap_ref" "Успешно восстановлено и проверено из $snap_ref")"
 }
 
 run_restore_menu() {
   if [[ "$EUID" -ne 0 ]]; then err "Run as root: sudo $0 --restore"; exit 1; fi
   local snaps=()
-  mapfile -t snaps < <(ls -1dt "$BACKUP_SNAPSHOTS_DIR"/*/ 2>/dev/null || true)
+  mapfile -t snaps < <(ls -1dt "$BACKUP_SNAPSHOTS_DIR"/*.tar.gz.enc "$BACKUP_SNAPSHOTS_DIR"/*.tar.gz "$BACKUP_SNAPSHOTS_DIR"/*/ 2>/dev/null || true)
   if [[ ${#snaps[@]} -eq 0 ]]; then
     err "$(t "No snapshots found in $BACKUP_SNAPSHOTS_DIR" "Бэкапы не найдены в $BACKUP_SNAPSHOTS_DIR")"; exit 1
   fi
@@ -572,7 +661,7 @@ rollback_on_update_err() {
   local rc=$?
   [[ "${BASH_SUBSHELL:-0}" -eq 0 ]] || return "$rc"
   trap - ERR
-  if [[ "$rc" -ne 0 && -n "$LAST_SNAPSHOT_DIR" && -d "$LAST_SNAPSHOT_DIR/app" ]]; then
+  if [[ "$rc" -ne 0 && -n "$LAST_SNAPSHOT_DIR" && ( -f "$LAST_SNAPSHOT_DIR" || -d "$LAST_SNAPSHOT_DIR/app" ) ]]; then
     err "$(t "Update failed (rc=$rc)! Rolling back to $LAST_SNAPSHOT_DIR..." "Обновление завершилось ошибкой (rc=$rc)! Откат к $LAST_SNAPSHOT_DIR...")"
     restore_from_snapshot "$LAST_SNAPSHOT_DIR" || true
   fi
@@ -1323,6 +1412,195 @@ if not ok:
 PY_SYNC_ST
 }
 
+verify_file_sha256sums() {
+  local sum_file="$1" target_file="$2" expected="" actual="" base_name=""
+  base_name="$(basename "$target_file")"
+  [[ -s "$sum_file" && -s "$target_file" ]] || return 1
+  expected="$(awk -v f="$base_name" '{n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); if(n==f){print tolower($1); exit}}' "$sum_file" 2>/dev/null || true)"
+  if [[ -z "$expected" ]]; then
+    warn "$(t "Entry for $base_name not found in SHA256SUMS" "Запись для $base_name не найдена в SHA256SUMS")"
+    return 1
+  fi
+  actual="$(sha256sum "$target_file" | awk '{print tolower($1)}')"
+  if [[ "$actual" != "$expected" ]]; then
+    err "$(t "SHA256 mismatch for $base_name! Expected=$expected Actual=$actual" "Несовпадение SHA256 для $base_name! Ожидалось=$expected Получено=$actual")"
+    return 1
+  fi
+  ok "$(t "SHA256 verified for $base_name" "Контрольная сумма SHA256 подтверждена для $base_name")"
+  return 0
+}
+
+cargo_install_yadal_ref() {
+  local suggested="${1:-$YADAL_PINNED_REV}" force_flag="${2:-0}" chosen=""
+  local -a ref_args=()
+  echo >&2
+  explain "Default is the verified commit (${YADAL_PINNED_REV:0:12}). You may also enter a release tag (e.g. v0.1.0), full/short commit SHA, or 'latest' (HEAD, at your own risk)." \
+          "По умолчанию собирается проверенный коммит (${YADAL_PINNED_REV:0:12}). Можно указать тег релиза, SHA коммита или 'latest' (свежий HEAD на свой риск)."
+  while true; do
+    chosen="$(ask "$(t 'yadal git ref [SHA / tag / latest]' 'Git ref для yadal [SHA / тег / latest]')" "$suggested")"
+    chosen="$(trim_spaces "$chosen")"
+    [[ -z "$chosen" ]] && chosen="$YADAL_PINNED_REV"
+    if [[ "$chosen" == "latest" || "$chosen" == "HEAD" ]]; then
+      security_warn "Building unpinned HEAD from codeberg.org/tomkoid/yadal — verify compatibility & supply-chain risk!" \
+                    "Сборка незакреплённого HEAD из codeberg.org/tomkoid/yadal — проверьте совместимость и риски!"
+      ask_yn "$(t 'Proceed with unpinned HEAD?' 'Продолжить сборку свежего HEAD?')" "n" || continue
+      ref_args=()
+      break
+    elif [[ "$chosen" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+      ref_args=(--rev "$chosen")
+      break
+    elif [[ "$chosen" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      ref_args=(--tag "$chosen")
+      break
+    else
+      warn "$(t 'Invalid git ref format. Use SHA, tag, or latest.' 'Неверный формат ref. Укажите SHA, тег или latest.')"
+    fi
+  done
+  local -a cmd=(cargo install --git https://codeberg.org/tomkoid/yadal "${ref_args[@]}" --locked)
+  [[ "$force_flag" -eq 1 ]] && cmd+=(--force)
+  ok "$(t "Building yadal (ref: $chosen)..." "Сборка yadal (ref: $chosen)...")"
+  CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 "${cmd[@]}"
+}
+
+acquire_yamdl_native_plugin() {
+  local plugin_dir="$APP_DIR/plugins/yamdl-native"
+  local plugin_py="$plugin_dir/yamdl_native.py"
+  local plugin_man="$plugin_dir/manifest.json"
+  local cur_ver="" cur_norm="" latest_tag="" latest_norm="" repo_slug="" is_installed=0
+
+  if [[ -f "$plugin_py" ]]; then
+    is_installed=1
+    cur_ver="$(python3 - "$plugin_man" "$plugin_py" <<'PY_YN_VER' 2>/dev/null || true
+import json, re, sys
+from pathlib import Path
+man_p, py_p = Path(sys.argv[1]), Path(sys.argv[2])
+if man_p.is_file():
+    try:
+        v = str(json.loads(man_p.read_text(encoding="utf-8")).get("plugin_version") or "").strip()
+        if v:
+            print(v)
+            raise SystemExit(0)
+    except Exception:
+        pass
+if py_p.is_file():
+    m = re.search(r'^\s*PLUGIN_VERSION\s*=\s*["\']([^"\']+)["\']', py_p.read_text(encoding="utf-8", errors="replace"), re.M)
+    if m:
+        print(m.group(1).strip())
+PY_YN_VER
+)"
+  fi
+
+  repo_slug="${YAMDL_NATIVE_REPO_URL#https://github.com/}"
+  repo_slug="${repo_slug%.git}"
+  repo_slug="${repo_slug%/}"
+  if [[ -n "$repo_slug" ]]; then
+    latest_tag="$(curl -fsSL --max-time 10 "https://api.github.com/repos/${repo_slug}/releases/latest" 2>/dev/null \
+      | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("tag_name") or "").strip())' 2>/dev/null || true)"
+  fi
+
+  cur_norm="${cur_ver#v}"
+  latest_norm="${latest_tag#v}"
+
+  if [[ "$is_installed" -eq 1 ]]; then
+    if [[ -z "$latest_norm" ]]; then
+      warn "$(t "yamdl_native is installed (v${cur_norm:-unknown}); could not check latest release on GitHub. Skipping." "Плагин yamdl_native уже установлен (v${cur_norm:-неизвестна}); не удалось проверить последний релиз на GitHub. Пропуск.")"
+      return 0
+    fi
+    if [[ -n "$cur_norm" && "$cur_norm" == "$latest_norm" ]]; then
+      ok "$(t "yamdl_native is already installed and up to date (v${cur_norm})" "Плагин для нативной загрузки Яндекс.Музыки (yamdl_native) установлен и актуален (v${cur_norm})")"
+      return 0
+    fi
+  fi
+
+  echo
+  printf "\033[1;33m========================================================================\033[0m\n" >&2
+  if [[ "$UI_LANG" == "ru" ]]; then
+    cat >&2 <<'NPDISCRU'
+ОПЦИОНАЛЬНЫЙ ПЛАГИН: DailyDiscoveryNavidrome-yamdl-native
+
+Этот внешний плагин использует yandex-music-api для нативного скачивания
+треков Яндекс.Музыки (включая расшифровку encraw-потоков) БЕЗ передачи
+--token через аргументы командной строки (/proc/<pid>/cmdline).
+
+Неофициальные клиенты могут нарушать правила сервиса и затронуть
+связанный Яндекс ID. При любой ошибке или несовместимости плагина
+Daily Discovery автоматически откатится на обычный бинарник yamdl CLI.
+NPDISCRU
+  else
+    cat >&2 <<'NPDISCEN'
+OPTIONAL PLUGIN: DailyDiscoveryNavidrome-yamdl-native
+
+This external plugin uses yandex-music-api for native Yandex Music downloads
+(including encraw decryption) WITHOUT passing --token via CLI argv (/proc).
+
+Unofficial clients may violate service terms and impact your linked Yandex ID.
+If missing or incompatible, Daily Discovery automatically falls back to yamdl CLI.
+NPDISCEN
+  fi
+  printf "\033[1;33m========================================================================\033[0m\n" >&2
+
+  local prompt_en="" prompt_ru=""
+  if [[ "$is_installed" -eq 1 ]]; then
+    prompt_en="New yamdl_native release (${latest_tag}) available (current: v${cur_norm:-unknown}). Update (with SHA256 check)?"
+    prompt_ru="Доступен новый релиз yamdl_native (${latest_tag}, текущая: v${cur_norm:-неизвестна}). Обновить (с проверкой SHA256)?"
+  elif [[ -n "$latest_tag" ]]; then
+    prompt_en="Install optional yamdl_native plugin (${latest_tag}) from GitHub (with SHA256 check)?"
+    prompt_ru="Установить опциональный плагин yamdl_native (${latest_tag}) с GitHub (с проверкой SHA256)?"
+  else
+    prompt_en="Install optional yamdl_native plugin from GitHub (with SHA256 check)?"
+    prompt_ru="Установить опциональный плагин yamdl_native с GitHub (с проверкой SHA256)?"
+  fi
+
+  if ! ask_yn "$(t "$prompt_en" "$prompt_ru")" "n"; then
+    return 0
+  fi
+
+  local tmp_dir base_dl
+  tmp_dir="$(mktemp -d)"
+  base_dl="${YAMDL_NATIVE_REPO_URL}/releases/latest/download"
+  if ! curl -fsSL "${base_dl}/yamdl_native.py" -o "$tmp_dir/yamdl_native.py" || \
+     ! curl -fsSL "${base_dl}/manifest.json" -o "$tmp_dir/manifest.json" || \
+     ! curl -fsSL "${base_dl}/SHA256SUMS" -o "$tmp_dir/SHA256SUMS"; then
+    rm -rf "$tmp_dir"
+    warn "$(t 'Could not download yamdl_native plugin release (repo/release not published yet?). Skipping; yamdl CLI fallback remains active.' 'Не удалось скачать релиз плагина yamdl_native (релиз ещё не опубликован?). Пропуск; останется yamdl CLI.')"
+    return 0
+  fi
+
+  if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/yamdl_native.py"; then
+    rm -rf "$tmp_dir"
+    err "$(t 'Refusing to install yamdl_native.py: SHA256 check failed!' 'Отказ от установки yamdl_native.py: ошибка SHA256!')"
+    return 1
+  fi
+
+  if grep -qE '[[:space:]](\*|\./)?manifest\.json$' "$tmp_dir/SHA256SUMS"; then
+    if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/manifest.json"; then
+      rm -rf "$tmp_dir"
+      err "$(t 'Refusing to install yamdl_native: manifest.json SHA256 check failed!' 'Отказ от установки yamdl_native: ошибка SHA256 для manifest.json!')"
+      return 1
+    fi
+  fi
+
+  if ! python3 - "$tmp_dir/manifest.json" "$tmp_dir/yamdl_native.py" <<'PY_NP_CHK'
+import json, sys, py_compile
+from pathlib import Path
+man = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if int(man.get("api_version", 0)) != 1:
+    sys.exit("Incompatible plugin api_version")
+py_compile.compile(sys.argv[2], doraise=True)
+PY_NP_CHK
+  then
+    rm -rf "$tmp_dir"
+    err "$(t 'yamdl_native manifest/syntax check failed!' 'Проверка manifest/синтаксиса yamdl_native не пройдена!')"
+    return 1
+  fi
+
+  mkdir -p "$plugin_dir"
+  install -m 0640 -o root -g "$SVC_GROUP" "$tmp_dir/yamdl_native.py" "$plugin_py"
+  install -m 0640 -o root -g "$SVC_GROUP" "$tmp_dir/manifest.json" "$plugin_man"
+  rm -rf "$tmp_dir"
+  ok "$(t "Installed verified yamdl_native plugin${latest_tag:+ ($latest_tag)} to plugins/yamdl-native/yamdl_native.py" "Проверенный плагин yamdl_native${latest_tag:+ ($latest_tag)} установлен в plugins/yamdl-native/yamdl_native.py")"
+}
+
 acquire_yadal_binary() {
   detect_repo_url
   local arch pkg_arch; arch="$(uname -m)"
@@ -1351,12 +1629,27 @@ acquire_yadal_binary() {
     local choice; choice="$(ask "$(t 'Option [1-5]' 'Вариант [1-5]')" "1")"
     case "$choice" in
       1)
-        local archive_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz"
+        local archive_name="yadal-linux-${pkg_arch}.tar.gz"
+        local archive_url="${REPO_URL}/releases/latest/download/${archive_name}"
+        local sums_url="${REPO_URL}/releases/latest/download/SHA256SUMS"
         local raw_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
         local tmp_dir tmp_bin=""; tmp_dir="$(mktemp -d)"
-        if curl -fsSL "$archive_url" -o "$tmp_dir/yadal.tar.gz" && tar -xzf "$tmp_dir/yadal.tar.gz" -C "$tmp_dir"; then
+        if curl -fsSL "$archive_url" -o "$tmp_dir/${archive_name}"; then
+          if curl -fsSL "$sums_url" -o "$tmp_dir/SHA256SUMS"; then
+            if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${archive_name}"; then
+              rm -rf "$tmp_dir"; err "yadal SHA256 verification failed"; return 1
+            fi
+          else
+            warn "$(t 'SHA256SUMS missing in yadal release; proceed only if you trust this release.' 'SHA256SUMS отсутствует в релизе yadal; продолжайте только если доверяете этому релизу.')"
+            ask_yn "$(t 'Continue without SHA256 verification?' 'Продолжить без проверки SHA256?')" "n" || { rm -rf "$tmp_dir"; continue; }
+          fi
+          tar -xzf "$tmp_dir/${archive_name}" -C "$tmp_dir"
           tmp_bin="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
-        elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then tmp_bin="$tmp_dir/yadal"; fi
+        elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
+          warn "$(t 'Raw yadal binary downloaded without SHA256SUMS.' 'Скачан бинарник yadal без SHA256SUMS.')"
+          ask_yn "$(t 'Continue without SHA256 verification?' 'Продолжить без проверки SHA256?')" "n" || { rm -rf "$tmp_dir"; continue; }
+          tmp_bin="$tmp_dir/yadal"
+        fi
         if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
           install -m 0755 "$tmp_bin" /usr/local/bin/yadal; rm -rf "$tmp_dir"
           YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="repo_jeiwan10"; ok "Installed yadal ($pkg_arch)"; return 0
@@ -1379,7 +1672,7 @@ acquire_yadal_binary() {
           INSTALLED_RUSTUP=1; curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
           export PATH="$HOME/.cargo/bin:$PATH"
         fi
-        CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 cargo install --git https://codeberg.org/tomkoid/yadal --locked
+        cargo_install_yadal_ref "$YADAL_PINNED_REV" 0
         install -m 0755 "$(command -v yadal)" /usr/local/bin/yadal
         YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="source_codeberg"; YADAL_BUILT_BY_SCRIPT=1; return 0 ;;
       5) [[ ! -x "$YADAL_BIN_SELECTED" ]] && YADAL_BIN_SELECTED=""; return 0 ;;
@@ -1422,7 +1715,7 @@ check_and_update_yadal() {
       echo "  4) $(t "Skip" "Пропустить")"
       local ch; ch="$(ask "$(t 'Choice [1-4]' 'Выбор [1-4]')" "4")"
       case "$ch" in
-        1) export PATH="$HOME/.cargo/bin:$PATH"; CARGO_PROFILE_RELEASE_DEBUG=0 cargo install --git https://codeberg.org/tomkoid/yadal --locked --force && install -m 0755 "$(command -v yadal)" "$YADAL_BIN_SELECTED" ;;
+        1) export PATH="$HOME/.cargo/bin:$PATH"; cargo_install_yadal_ref "$cb_tag" 1 && install -m 0755 "$(command -v yadal)" "$YADAL_BIN_SELECTED" ;;
         2) local np; np="$(ask_file "$(t 'Path to updated yadal' 'Путь к обновлённому yadal')" "$YADAL_BIN_SELECTED")"; [[ -x "$np" ]] && install -m 0755 "$np" "$YADAL_BIN_SELECTED" ;;
         3) YADAL_INSTALL_SOURCE="repo_jeiwan10"; check_and_update_yadal ;;
       esac
@@ -1486,8 +1779,19 @@ PY
   ask_yn "$(t "Install/update Yandex Music downloader (yamdl ${latest_tag})?" "Установить/обновить загрузчик Яндекс.Музыки (yamdl ${latest_tag})?")" "y" || return 0
   [[ -z "$dl_url" ]] && { warn "Could not resolve yamdl URL"; return 0; }
 
-  local tmp_dir; tmp_dir="$(mktemp -d)"
-  if curl -fsSL "$dl_url" -o "$tmp_dir/yamdl.zip"; then
+  local tmp_dir dl_name sums_url; tmp_dir="$(mktemp -d)"
+  dl_name="$(basename "${dl_url%%\?*}")"
+  sums_url="https://github.com/Stmol/yandex-music-downloader/releases/download/${latest_tag}/SHA256SUMS"
+  if curl -fsSL "$dl_url" -o "$tmp_dir/${dl_name}"; then
+    if curl -fsSL "$sums_url" -o "$tmp_dir/SHA256SUMS"; then
+      if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${dl_name}"; then
+        rm -rf "$tmp_dir"; err "yamdl SHA256 verification failed"; return 1
+      fi
+    else
+      warn "$(t 'Could not download yamdl SHA256SUMS.' 'Не удалось скачать SHA256SUMS для yamdl.')"
+      ask_yn "$(t 'Continue yamdl install without SHA256 verification?' 'Продолжить установку yamdl без проверки SHA256?')" "n" || { rm -rf "$tmp_dir"; return 0; }
+    fi
+    cp -f "$tmp_dir/${dl_name}" "$tmp_dir/yamdl.zip"
     local yb=""
     yb="$(python3 - "$tmp_dir/yamdl.zip" "$tmp_dir" <<'PY'
 import sys, tarfile, zipfile
@@ -1666,18 +1970,48 @@ print_manual_nginx_instructions() {
   echo "3) sudo nginx -t && sudo systemctl reload nginx"
 }
 
+print_colored_nginx_box() {
+  local title="$1" body="$2"
+  printf "\n\033[1;36m=== %s ===\033[0m\n" "$title" >&2
+  printf "\033[0;90m------------------------------------------------------------------------\033[0m\n" >&2
+  while IFS= read -r ln; do
+    if [[ "$ln" =~ ^[[:space:]]*# ]]; then
+      printf "\033[0;90m%s\033[0m\n" "$ln" >&2
+    elif [[ "$ln" =~ ^[[:space:]]*(location|sub_filter|proxy_pass|proxy_set_header|add_header|limit_req|limit_conn|client_max_body_size) ]]; then
+      printf "\033[1;32m%s\033[0m\n" "$ln" >&2
+    else
+      printf "%s\n" "$ln" >&2
+    fi
+  done <<< "$body"
+  printf "\033[0;90m------------------------------------------------------------------------\033[0m\n\n" >&2
+}
+
+nginx_config_is_v2_current() {
+  local cfg_file="$1"
+  [[ -f "$cfg_file" ]] || return 1
+  grep -qF "# --- Daily Discovery BEGIN (v2) ---" "$cfg_file" && \
+  grep -qF "footer_link.js" "$cfg_file" && \
+  grep -qF "Content-Security-Policy" "$cfg_file" && \
+  grep -qF 'proxy_set_header Accept-Encoding "";' "$cfg_file" && \
+  ! grep -qE '^[[:space:]]*sub_filter[[:space:]]+off[[:space:]]*;' "$cfg_file"
+}
+
+find_existing_dd_nginx_file() {
+  local f real_f
+  for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+    [[ -e "$f" ]] || continue
+    real_f="$(readlink -f "$f" 2>/dev/null || echo "$f")"
+    [[ -f "$real_f" ]] || continue
+    if grep -qF "# --- Daily Discovery BEGIN" "$real_f"; then
+      printf "%s\n" "$real_f"
+      return 0
+    fi
+  done
+  return 1
+}
+
 configure_nginx_flow() {
-  local port="$1" footer_url footer_js_url
-  footer_url="$(normalize_dir_path "$SITE_URL_INPUT")/run/updatedailydiscovery/"
-  footer_js_url="$(python3 - "$footer_url" <<'PY'
-import json, sys
-u = sys.argv[1].strip()
-if not u.startswith(("https://", "http://")):
-    u = "https://example.com/run/updatedailydiscovery/"
-escaped = json.dumps(u)[1:-1].replace("'", "\\u0027").replace("<", "\\u003c").replace(">", "\\u003e")
-print(escaped)
-PY
-)"
+  local port="$1" update_mode="${2:-0}"
   local ratelimit_snippet
   ratelimit_snippet="$(cat <<'EOF'
 # /etc/nginx/conf.d/discovery-ratelimit.conf
@@ -1686,15 +2020,20 @@ limit_req_zone $binary_remote_addr zone=discovery_login:10m rate=10r/m;
 limit_conn_zone $binary_remote_addr zone=discovery_conn:10m;
 EOF
 )"
+  local footer_snippet
+  footer_snippet="$(cat <<'EOF'
+    # --- Daily Discovery FOOTER BEGIN ---
+    proxy_set_header Accept-Encoding "";
+    sub_filter_once on;
+    sub_filter_types text/html;
+    sub_filter '</body>' '<script id="dd-footer-loader" src="/run/updatedailydiscovery/static/footer_link.js" defer></script></body>';
+    # --- Daily Discovery FOOTER END ---
+EOF
+)"
   local snippet
   snippet="$(cat <<EOF
-# --- Daily Discovery BEGIN ---
-sub_filter_once on;
-sub_filter_types text/html;
-sub_filter '</body>' '<script>(function(){if(document.getElementById("dd-footer-link"))return;var a=document.createElement("a");a.id="dd-footer-link";a.href="${footer_js_url}";a.target="_blank";a.rel="noopener noreferrer";a.textContent="daily update";a.style.cssText="position:fixed;right:10px;bottom:6px;z-index:9999;font-size:11px;opacity:.65;color:inherit;text-decoration:underline;";document.body.appendChild(a);})();</script></body>';
-
+# --- Daily Discovery BEGIN (v2) ---
 location = /run/updatedailydiscovery/api/auth/login {
-    sub_filter off;
     limit_req zone=discovery_login burst=5 nodelay;
     limit_conn discovery_conn 5;
     limit_req_status 429;
@@ -1702,6 +2041,8 @@ location = /run/updatedailydiscovery/api/auth/login {
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" always;
     add_header Cache-Control "no-store" always;
     proxy_pass http://127.0.0.1:${port}/api/auth/login;
     proxy_http_version 1.1;
@@ -1713,7 +2054,6 @@ location = /run/updatedailydiscovery/api/auth/login {
 }
 
 location ^~ /run/updatedailydiscovery/ {
-    sub_filter off;
     client_max_body_size 20m;
     limit_req zone=discovery_auth burst=60 nodelay;
     limit_conn discovery_conn 15;
@@ -1722,6 +2062,8 @@ location ^~ /run/updatedailydiscovery/ {
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" always;
     add_header Cache-Control "no-store" always;
     proxy_pass http://127.0.0.1:${port}/;
     proxy_http_version 1.1;
@@ -1730,8 +2072,8 @@ location ^~ /run/updatedailydiscovery/ {
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
     proxy_set_header X-Forwarded-Prefix /run/updatedailydiscovery;
-    proxy_read_timeout 1600s;
-    proxy_send_timeout 1600s;
+    proxy_read_timeout 1800s;
+    proxy_send_timeout 1800s;
     proxy_buffering off;
 }
 location = /run/updatedailydiscovery { return 301 /run/updatedailydiscovery/; }
@@ -1739,18 +2081,41 @@ location = /run/updatedailydiscovery { return 301 /run/updatedailydiscovery/; }
 EOF
 )"
 
-  explain "Nginx reverse proxy exposes the Web UI securely under /run/updatedailydiscovery/ with rate limiting and security headers." "Nginx проксирует веб-панель по адресу /run/updatedailydiscovery/ с защитой rate-limit и заголовками безопасности."
-  if ! ask_yn "$(t 'Configure Nginx location block automatically?' 'Настроить блок location в Nginx автоматически?')" "n"; then
-    print_manual_nginx_instructions "$ratelimit_snippet" "$snippet"; return 0
+  local detected_ng=""
+  detected_ng="$(find_existing_dd_nginx_file || true)"
+  if [[ "$update_mode" -eq 1 && -n "$detected_ng" ]] && nginx_config_is_v2_current "$detected_ng"; then
+    ok "$(t "Nginx configuration ($detected_ng) is already up to date (v2 CSP + footer_link.js)." "Конфигурация Nginx ($detected_ng) уже актуальна (v2 CSP + footer_link.js).")"
+    return 0
   fi
 
-  local ng_file real_ng
+  mkdir -p "$BACKUP_ROOT"
+  printf "%s\n\n# Inside Navidrome location / { ... }:\n%s\n\n%s\n" "$ratelimit_snippet" "$footer_snippet" "$snippet" > "$BACKUP_ROOT/nginx_daily_discovery_v2.conf.example"
+
+  if [[ "$update_mode" -eq 1 ]]; then
+    warn "$(t "Nginx configuration requires updating (strict CSP, static footer_link.js, no invalid 'sub_filter off;')." "В процессе обновления нужно обновить NGINX (строгий CSP, внешний footer_link.js, удаление невалидного 'sub_filter off;').")"
+  fi
+  print_colored_nginx_box "Nginx Rate-Limit (${RATELIMIT_CONF})" "$ratelimit_snippet"
+  print_colored_nginx_box "Inside Navidrome location / { ... }" "$footer_snippet"
+  print_colored_nginx_box "Nginx Server Block (Daily Discovery v2)" "$snippet"
+
+  if [[ "$update_mode" -eq 1 ]]; then
+    while ! ask_yn "$(t 'Have you read the new Nginx configuration above?' 'Вы прочитали информацию и новый пример конфигурации Nginx выше?')" "n"; do
+      warn "$(t 'Please review the highlighted Nginx changes before continuing.' 'Пожалуйста, ознакомьтесь с предлагаемыми изменениями Nginx перед продолжением.')"
+    done
+  fi
+
+  if ! ask_yn "$(t 'Attempt to update Nginx configuration automatically (with backup & rollback)?' 'Попытаться обновить конфигурацию Nginx автоматически (с бэкапом и откатом при ошибке)?')" "n"; then
+    warn "$(t "Recommended: update your Nginx configuration manually after updating the app. Saved example: $BACKUP_ROOT/nginx_daily_discovery_v2.conf.example" "Рекомендуем обновить конфигурацию Nginx самостоятельно после обновления приложения. Пример сохранён в: $BACKUP_ROOT/nginx_daily_discovery_v2.conf.example")"
+    return 0
+  fi
+
+  local ng_file="$detected_ng" real_ng=""
   while true; do
-    ng_file="$(ask_file "$(t 'Nginx site config file' 'Файл конфигурации Nginx')" "/etc/nginx/sites-enabled/default")"
+    ng_file="$(ask_file "$(t 'Nginx site config file' 'Файл конфигурации Nginx')" "${ng_file:-/etc/nginx/sites-enabled/default}")"
     real_ng="$(readlink -f "$ng_file" 2>/dev/null || echo "$ng_file")"
     [[ -f "$real_ng" ]] && break
     warn "$(t "Nginx file not found: $real_ng" "Файл Nginx не найден: $real_ng")"
-    ask_yn "$(t 'Retry?' 'Повторить?')" "y" || { print_manual_nginx_instructions "$ratelimit_snippet" "$snippet"; return 0; }
+    ask_yn "$(t 'Retry?' 'Повторить?')" "y" || { warn "$(t "Saved example: $BACKUP_ROOT/nginx_daily_discovery_v2.conf.example" "Пример сохранён в: $BACKUP_ROOT/nginx_daily_discovery_v2.conf.example")"; return 0; }
   done
 
   local server_count server_idx=1 total_servers
@@ -1773,35 +2138,87 @@ PY
   fi
 
   local candidate; candidate="$(mktemp)"
-  python3 - "$real_ng" "$candidate" "$snippet" "$server_idx" <<'PY'
+  python3 - "$real_ng" "$candidate" "$snippet" "$footer_snippet" "$server_idx" <<'PY'
 import pathlib, re, sys
-src, dst, snippet, target_idx = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-txt = re.sub(r"# --- Daily Discovery BEGIN ---.*?# --- Daily Discovery END ---\n?", "", src.read_text(encoding="utf-8"), flags=re.S)
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+snippet = sys.argv[3]
+footer_snippet = sys.argv[4]
+target_idx = int(sys.argv[5])
+
+def find_block_end(s: str, open_brace_pos: int) -> int:
+    depth, in_s, in_d, esc = 0, False, False, False
+    for i in range(open_brace_pos, len(s)):
+        ch = s[i]
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_d:
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+            continue
+        if ch == '"' and not in_s:
+            in_d = not in_d
+            continue
+        if in_s or in_d:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+txt = src.read_text(encoding="utf-8")
+# Remove previous Daily Discovery main and footer blocks cleanly
+txt = re.sub(r"[ \t]*# --- Daily Discovery BEGIN(?: \(v\d+\))? ---.*?# --- Daily Discovery END ---\n?", "", txt, flags=re.S)
+txt = re.sub(r"[ \t]*# --- Daily Discovery FOOTER BEGIN ---.*?# --- Daily Discovery FOOTER END ---\n?", "", txt, flags=re.S)
+# Safety: strip any stray invalid 'sub_filter off;' lines inside DD edits
+txt = re.sub(r"^[ \t]*sub_filter[ \t]+off[ \t]*;\n?", "", txt, flags=re.M)
+
 matches = list(re.finditer(r"\bserver\s*\{", txt))
-if not matches: sys.exit(2)
-start = matches[target_idx - 1 if 1 <= target_idx <= len(matches) else 0].start()
-depth, in_s, in_d, esc, idx = 0, False, False, False, -1
-for i in range(start, len(txt)):
-    ch = txt[i]
-    if esc: esc = False; continue
-    if ch == "\\" and in_d: esc = True; continue
-    if ch == "'" and not in_d: in_s = not in_s; continue
-    if ch == '"' and not in_s: in_d = not in_d; continue
-    if in_s or in_d: continue
-    if ch == "{": depth += 1
-    elif ch == "}":
-        depth -= 1
-        if depth == 0: idx = i; break
-if idx == -1: sys.exit(2)
-dst.write_text(txt[:idx] + "\n" + snippet + "\n" + txt[idx:], encoding="utf-8")
+if not matches:
+    sys.exit(2)
+m_srv = matches[target_idx - 1 if 1 <= target_idx <= len(matches) else 0]
+srv_open = m_srv.end() - 1
+srv_end = find_block_end(txt, srv_open)
+if srv_end == -1:
+    sys.exit(2)
+
+# Insert Daily Discovery locations just before closing brace of server block
+srv_body = txt[srv_open + 1:srv_end]
+
+# Inject footer sub_filter + Accept-Encoding "" strictly inside Navidrome's location / { ... }
+loc_root_m = re.search(r"(^|\n)([ \t]*location[ \t]+/[ \t]*\{)", srv_body)
+if loc_root_m:
+    loc_open = loc_root_m.end() - 1
+    loc_end = find_block_end(srv_body, loc_open)
+    if loc_end != -1:
+        srv_body = (
+            srv_body[:loc_end].rstrip()
+            + "\n"
+            + footer_snippet
+            + "\n"
+            + srv_body[loc_end:]
+        )
+        print("[OK] Injected footer sub_filter & Accept-Encoding \"\" into Navidrome location /", file=sys.stderr)
+else:
+    print("[WARN] Could not find 'location / {' inside server block; add footer sub_filter manually to Navidrome location /.", file=sys.stderr)
+
+new_txt = txt[:srv_open + 1] + srv_body.rstrip() + "\n\n" + snippet + "\n" + txt[srv_end:]
+dst.write_text(new_txt, encoding="utf-8")
 PY
 
-  cat "$candidate"
-  if ! ask_yn "$(t 'Apply this Nginx configuration?' 'Применить эту конфигурацию Nginx?')" "y"; then
-    rm -f "$candidate"; print_manual_nginx_instructions "$ratelimit_snippet" "$snippet"; return 0
+  if ! ask_yn "$(t 'Apply this updated Nginx configuration now?' 'Применить эту обновлённую конфигурацию Nginx сейчас?')" "y"; then
+    rm -f "$candidate"
+    warn "$(t "Skipped applying Nginx change. Saved example: $BACKUP_ROOT/nginx_daily_discovery_v2.conf.example" "Применение отменено. Пример сохранён в: $BACKUP_ROOT/nginx_daily_discovery_v2.conf.example")"
+    return 0
   fi
 
-  mkdir -p "$BACKUP_ROOT"
   local ts backup rl_existed=0 rl_backup=""
   ts="$(date +%Y%m%d_%H%M%S)"; backup="$BACKUP_ROOT/$(basename "$real_ng").${ts}.bak"
   if [[ -f "$RATELIMIT_CONF" ]]; then rl_existed=1; rl_backup="$BACKUP_ROOT/$(basename "$RATELIMIT_CONF").${ts}.bak"; cp -a "$RATELIMIT_CONF" "$rl_backup"; fi
@@ -1836,6 +2253,9 @@ deploy_files_and_perms() {
   fi
   if [[ -d "$SRC_DIR/docs" && "$(readlink -f "$SRC_DIR/docs")" != "$(readlink -f "$APP_DIR/docs" 2>/dev/null || echo "$APP_DIR/docs")" ]]; then
     mkdir -p "$APP_DIR/docs"; cp -rf "$SRC_DIR/docs/." "$APP_DIR/docs/"
+  fi
+  if [[ -d "$SRC_DIR/licenses" && "$(readlink -f "$SRC_DIR/licenses")" != "$(readlink -f "$APP_DIR/licenses" 2>/dev/null || echo "$APP_DIR/licenses")" ]]; then
+    mkdir -p "$APP_DIR/licenses"; cp -rf "$SRC_DIR/licenses/." "$APP_DIR/licenses/"
   fi
 
   # Write version.txt from source git commit message + short SHA
@@ -2038,11 +2458,22 @@ EnvironmentFile=-${APP_DIR}/.env
 Environment="LOGS_DIR=${LOGS_DIR}"
 Environment="LOG_FILE=${log_file}"
 Environment="STATE_LOCK=${state_lock}"
-ExecStart=${APP_DIR}/venv/bin/uvicorn web_panel:app --host 127.0.0.1 --port ${web_port}
+ExecStart=${APP_DIR}/venv/bin/uvicorn web_panel:app --host 127.0.0.1 --port ${web_port} --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
-ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album ${APP_DIR}/.env /tmp /dev/shm ${music_root}
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=
+UMask=0027
+ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album /tmp /dev/shm ${music_root}
 
 [Install]
 WantedBy=multi-user.target
@@ -2062,6 +2493,19 @@ EnvironmentFile=-${APP_DIR}/.env
 Environment="LOGS_DIR=${LOGS_DIR}"
 Environment="LOG_FILE=${log_file}"
 Environment="STATE_LOCK=${state_lock}"
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=
+UMask=0027
+ReadWritePaths=${LOGS_DIR} ${STATE_DIR} /tmp /dev/shm
 ExecStart=${py_bin} -u ${APP_DIR}/mb_prefetch.py
 EOF
 
@@ -2205,6 +2649,7 @@ if [[ "$MODE" == "install" ]]; then
   if confirm_providers_disclaimer; then
     acquire_yadal_binary
     acquire_yamdl_binary
+    acquire_yamdl_native_plugin
     acquire_gamdl
     run_yadal_pkce_auth
   fi
@@ -2244,17 +2689,22 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   load_env_safe "$APP_DIR/.env"
   create_snapshot_backup
   trap rollback_on_update_err ERR
+  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
+  wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60
+  wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
   if confirm_providers_disclaimer; then
     check_and_update_yadal
     acquire_yamdl_binary
+    acquire_yamdl_native_plugin
     acquire_gamdl
   fi
   sync_env_from_example
   SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   run_db_migration "0"
+  configure_nginx_flow "${WEB_PORT:-8765}" 1
   if [[ "$ACTIVATE_NAVIDROME" -eq 1 ]]; then
     activate_navidrome_flow
   else

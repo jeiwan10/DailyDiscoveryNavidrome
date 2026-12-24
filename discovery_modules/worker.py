@@ -19,8 +19,11 @@ from discovery_modules.db import (
     claim_next_job,
     cleanup_expired_zip_jobs,
     cleanup_old_jobs,
+    delete_job_files,
+    record_job_files,
     finish_job,
     get_conn,
+    get_system_nd_creds,
     get_user,
     get_user_storage,
     init_db,
@@ -31,7 +34,13 @@ from discovery_modules.i18n import lang_context, tr
 from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_msg
 from discovery_modules.providers import get_provider
-from discovery_modules.providers.base import redact_secrets
+from discovery_modules.providers.base import (
+    clear_job_cancel,
+    detect_provider_from_url_shared,
+    normalize_media_url_shared,
+    redact_secrets,
+    register_job_cancel,
+)
 from discovery_modules.storage import AUDIO_EXTS, is_path_inside, run_nextcloud_scan_for_user
 
 ZIP_ROOT = Path(env_str("YADAL_TMP_DIR", str(STATE_DIR / "dailydiscoveryjobs")))
@@ -47,11 +56,59 @@ def _mask_sensitive(text: str) -> str:
 
 def _safe_job_error(provider_name: str, detail: str) -> str:
     cleaned = (detail or "").strip()
-    if cleaned in ("No audio files were downloaded", "timeout (900s)", "timeout") or re.fullmatch(r"rc=-?\d+", cleaned):
+    if cleaned in ("No audio files were downloaded", "timeout (900s)", "timeout", "cancelled") or re.fullmatch(r"rc=-?\d+", cleaned):
         return f"{provider_name}: {cleaned}"
-    if cleaned.endswith("not configured for this user") or cleaned.endswith("not installed or unavailable"):
+    if cleaned.startswith("No audio files were downloaded"):
+        return f"{provider_name}: {cleaned[:100]}"
+    if cleaned.endswith("not configured for this user") or cleaned.endswith("not installed or unavailable") or cleaned.endswith("incompatible"):
         return cleaned[:120]
     return f"Provider '{provider_name}' failed"
+
+
+def _build_multipart_zips(
+    dl_dir: Path,
+    job_dir: Path,
+    files: list[Path],
+    base_name: str,
+    part_max_bytes: int,
+) -> list[dict]:
+    """Splits files across one or more ZIP_STORED archives <= part_max_bytes each."""
+    ordered = sorted(files, key=lambda p: str(p.relative_to(dl_dir)))
+    buckets: list[list[Path]] = []
+    cur_bucket: list[Path] = []
+    cur_size = 0
+    for f in ordered:
+        fsize = f.stat().st_size if f.exists() else 0
+        if part_max_bytes > 0 and cur_bucket and (cur_size + fsize) > part_max_bytes:
+            buckets.append(cur_bucket)
+            cur_bucket = []
+            cur_size = 0
+        cur_bucket.append(f)
+        cur_size += fsize
+    if cur_bucket:
+        buckets.append(cur_bucket)
+
+    total_parts = len(buckets)
+    parts_meta: list[dict] = []
+    exp_ts = time.time() + 900
+    for idx, bucket in enumerate(buckets, 1):
+        zip_name = f"{base_name}.zip" if total_parts == 1 else f"{base_name}_part{idx}_of_{total_parts}.zip"
+        zip_path = job_dir / zip_name
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for f in bucket:
+                zf.write(f, arcname=f.relative_to(dl_dir))
+        parts_meta.append({
+            "part": idx,
+            "total": total_parts,
+            "zip_path": str(zip_path),
+            "zip_filename": zip_name,
+            "size_bytes": zip_path.stat().st_size,
+            "ticket": secrets.token_urlsafe(24),
+            "ticket_exp": exp_ts,
+            "downloaded": False,
+            "expired": False,
+        })
+    return parts_meta
 _CURRENT_JOB_LOCK = threading.Lock()
 _CURRENT_JOB: dict = {"running": False, "job_id": "", "task": "idle", "username": "", "started_at": None}
 
@@ -62,28 +119,11 @@ def get_worker_status() -> dict:
 
 
 def detect_provider_from_url(url: str) -> str:
-    val = (url or "").strip()
-    if val.lower().startswith("isrc:"):
-        return "gamdl"
-    host = (urlsplit(val).hostname or "").lower()
-    if host.startswith("music.yandex.") or host in ("music.yandex.ru", "music.yandex.com", "music.yandex.by", "music.yandex.kz"):
-        return "yamdl"
-    if host in ("music.apple.com", "classical.music.apple.com"):
-        return "gamdl"
-    return "yadal"
+    return detect_provider_from_url_shared(url) or "yadal"
 
 
 def normalize_media_input(raw: str) -> str | None:
-    val = raw.strip()
-    if val.startswith(("https://tidal.com/", "https://listen.tidal.com/")):
-        return val
-    if val.startswith(("https://music.yandex.ru/", "https://music.yandex.com/")):
-        return val
-    if val.startswith("https://music.apple.com/") or val.lower().startswith("isrc:"):
-        return val
-    if val.isdigit():
-        return f"https://tidal.com/album/{val}"
-    return None
+    return normalize_media_url_shared(raw)
 
 
 def _sanitize_filename(name: str, fallback: str = "download") -> str:
@@ -106,9 +146,7 @@ def _build_zip_basename(dl_dir: Path, files: list[Path]) -> str:
 
 def _admin_start_scan() -> None:
     nd_url = env_str("NAVIDROME_URL", "http://127.0.0.1:4533").rstrip("/")
-    nd_user = env_str("ND_USER", "")
-    nd_token = env_str("ND_TOKEN", "")
-    nd_salt = env_str("ND_SALT", "")
+    nd_user, nd_token, nd_salt = get_system_nd_creds()
     if not (nd_user and nd_token and nd_salt):
         return
     params = urlencode([
@@ -147,9 +185,9 @@ def _exec_discovery_job(job: dict, payload: dict) -> dict:
     venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
     py_bin = str(venv_py) if venv_py.is_file() else sys.executable or "/usr/bin/python3"
     job_id = str(job.get("job_id") or "")
-    cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), "--user", username]
+    cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), f"--user={username}"]
     if job_id:
-        cmd.extend(["--job-id", job_id])
+        cmd.append(f"--job-id={job_id}")
     update_job_progress(job_id, 5.0, "starting", f"Starting discovery ({username})")
     if is_init:
         cmd.append("--init")
@@ -221,12 +259,70 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             if min_free_mb > 0 and shutil.disk_usage(ZIP_ROOT).free < min_free_mb * 1024 * 1024:
                 raise RuntimeError(f"Insufficient free disk space for ZIP (need >= {min_free_mb} MB)")
 
-        update_job_progress(job_id, 20.0, "downloading", f"{provider_name} → {target}")
-        log_msg(tr("web_yadal_start", job=job_id, url=url, outdir=outdir, provider=provider_name), user=username)
-        ok, detail = prov.download_url(url, outdir, username, target_mode=target, folder_name=payload.get("folder_name", ""))
-        update_job_progress(job_id, 75.0, "organizing", f"Verifying downloaded files ({provider_name})")
+        cancel_ev = register_job_cancel(job_id)
+        created_files: list[Path] = []
+        def _dl_progress(pct: float, stage: str, detail_txt: str = "") -> None:
+            update_job_progress(job_id, pct, stage, detail_txt)
+
+        try:
+            update_job_progress(job_id, 15.0, "downloading", f"{provider_name} → {target}")
+            log_msg(tr("web_yadal_start", job=job_id, url=url, outdir=outdir, provider=provider_name), user=username)
+            ok, detail = prov.download_url(
+                url,
+                outdir,
+                username,
+                target_mode=target,
+                folder_name=payload.get("folder_name", ""),
+                job_id=job_id,
+                cancel_event=cancel_ev,
+                progress_cb=_dl_progress,
+                created_files_out=created_files,
+                allow_lossy=bool(payload.get("allow_lossy")),
+            )
+        finally:
+            clear_job_cancel(job_id)
+
+        if target != "zip" and created_files:
+            record_job_files(job_id, username, created_files)
+
+        if detail == "cancelled" or cancel_ev.is_set():
+            deleted_cnt = 0
+            if target != "zip" and created_files:
+                conn_c = get_conn()
+                try:
+                    crow = conn_c.execute("SELECT result_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
+                finally:
+                    conn_c.close()
+                want_del = False
+                if crow:
+                    with contextlib.suppress(Exception):
+                        want_del = bool(json.loads(crow["result_json"] or "{}").get("delete_on_cancel"))
+                if want_del:
+                    allowed = [Path(p) for p in (storage.get("music_root"), storage.get("discovery_dir"), storage.get("various_dir"), storage.get("various_albums_dir")) if p]
+                    deleted_cnt, _ = delete_job_files(job_id, allowed)
+                    log_msg(f"[DL {job_id}] Cancelled and deleted {deleted_cnt} downloaded file(s)", level="WARN", user=username)
+            log_msg(f"[DL {job_id}] Cancelled by user (files_kept={max(0, len(created_files) - deleted_cnt)}, deleted={deleted_cnt})", level="WARN", user=username)
+            return {
+                "status": "cancelled",
+                "cancelled": True,
+                "created_files_count": max(0, len(created_files) - deleted_cnt),
+                "deleted_files_count": deleted_cnt,
+            }
+
+        if not ok and str(detail).startswith("lossless_unavailable_confirm:"):
+            reason = str(detail).split(":", 1)[1].strip()[:200]
+            log_msg(f"[DL {job_id}] Awaiting user confirmation for lossy fallback: {reason}", level="WARN", user=username)
+            return {
+                "status": "awaiting_lossy_confirm",
+                "lossless_reason": reason,
+                "created_files_count": len(created_files),
+            }
+
+        update_job_progress(job_id, 80.0, "organizing", f"Verifying downloaded files ({provider_name})")
         if not ok:
             raise RuntimeError(_safe_job_error(provider_name, detail))
+
+        partial_summary = detail[8:] if detail.startswith("partial:") else ""
 
         if target == "zip":
             files = [
@@ -235,34 +331,28 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             ]
             if not files:
                 raise RuntimeError(tr("web_yadal_nofiles", job=job_id))
-            max_zip_mb = max(0, env_int("ZIP_MAX_MB", 2048))
-            if max_zip_mb > 0:
-                total_zip_bytes = sum(f.stat().st_size for f in files if f.exists())
-                if total_zip_bytes > max_zip_mb * 1024 * 1024:
-                    raise RuntimeError(f"ZIP exceeds maximum allowed size ({max_zip_mb} MB)")
-            zip_filename = f"{_build_zip_basename(dl_dir, files)}.zip"
-            zip_path = job_dir / zip_filename
-            update_job_progress(job_id, 85.0, "packing_zip", f"Packing {len(files)} files → {zip_filename}")
-            log_msg(tr("web_zip_pack", job=job_id, count=len(files), name=zip_filename), user=username)
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                for f in files:
-                    zf.write(f, arcname=f.relative_to(dl_dir))
+            part_max_mb = max(50, env_int("ZIP_PART_MAX_MB", env_int("ZIP_MAX_MB", 1800)))
+            base_name = _build_zip_basename(dl_dir, files)
+            update_job_progress(job_id, 86.0, "packing_zip", f"Packing {len(files)} files (max {part_max_mb} MB/part)")
+            parts_meta = _build_multipart_zips(dl_dir, job_dir, files, base_name, part_max_mb * 1024 * 1024)
             shutil.rmtree(dl_dir, ignore_errors=True)
             keep_dir = True
-            ticket = secrets.token_urlsafe(24)
-            log_msg(tr("web_zip_ready", job=job_id, name=zip_filename), user=username)
+            first = parts_meta[0]
+            log_msg(f"[DL {job_id}] ZIP ready: {len(parts_meta)} part(s), base={base_name}", user=username)
             return {
                 "status": "ready",
-                "zip_path": str(zip_path),
-                "zip_filename": zip_filename,
+                "zip_path": first["zip_path"],
+                "zip_filename": first["zip_filename"],
                 "job_dir": str(job_dir),
-                "ticket": ticket,
-                "ticket_exp": time.time() + 600,
+                "ticket": first["ticket"],
+                "ticket_exp": first["ticket_exp"],
+                "parts": parts_meta,
+                "partial_summary": partial_summary,
             }
 
         scan_ok = True
         if storage.get("nextcloud_enabled") and nc_rel:
-            update_job_progress(job_id, 88.0, "scanning_nc", f"Nextcloud scan: {nc_rel}")
+            update_job_progress(job_id, 90.0, "scanning_nc", f"Nextcloud scan: {nc_rel}")
             scan_ok = run_nextcloud_scan_for_user(storage, [nc_rel], tag=f"DL {job_id}", username=username)
 
         u = get_user(username)
@@ -276,10 +366,17 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 "scan_failed": True,
                 "scope": target,
                 "nc_paths": [nc_rel],
+                "created_files_count": len(created_files),
+                "partial_summary": partial_summary,
             }
 
+        final_st = "done_partial_error" if partial_summary else "done"
         log_msg(tr("web_yadal_done", job=job_id), user=username)
-        return {"status": "done"}
+        return {
+            "status": final_st,
+            "created_files_count": len(created_files),
+            "partial_summary": partial_summary,
+        }
     finally:
         if not keep_dir and job_dir.exists() and is_path_inside(job_dir, ZIP_ROOT) and job_dir.resolve() != ZIP_ROOT.resolve():
             shutil.rmtree(job_dir, ignore_errors=True)

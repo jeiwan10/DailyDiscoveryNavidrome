@@ -7,16 +7,102 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from discovery_modules.logger import log_msg
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
 MEDIA_FILE_MODE = 0o644
+
+PROVIDER_ALLOWED_HOSTS: dict[str, set[str]] = {
+    "yadal": {"tidal.com", "listen.tidal.com"},
+    "yamdl": {"music.yandex.ru", "music.yandex.com", "music.yandex.by", "music.yandex.kz"},
+    "gamdl": {"music.apple.com", "classical.music.apple.com"},
+}
+
+_SAFE_SUBPROCESS_ENV_KEYS = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+
+def build_sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Returns a minimal env dict for external downloader CLIs without app secrets."""
+    env: dict[str, str] = {}
+    for key in _SAFE_SUBPROCESS_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None and val != "":
+            env[key] = val
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env.setdefault("LANG", "C.UTF-8")
+    if extra:
+        for k, v in extra.items():
+            if v is not None:
+                env[k] = str(v)
+    return env
+
+
+def has_unsafe_url_chars(raw: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+
+
+def detect_provider_from_url_shared(url: str) -> str | None:
+    val = (url or "").strip()
+    if not val or has_unsafe_url_chars(val):
+        return None
+    if val.lower().startswith("isrc:"):
+        return "gamdl"
+    sp = urlsplit(val)
+    if sp.scheme.lower() != "https":
+        return None
+    host = (sp.hostname or "").lower()
+    for pname, hosts in PROVIDER_ALLOWED_HOSTS.items():
+        if host in hosts:
+            return pname
+    return None
+
+
+def normalize_media_url_shared(raw: str) -> str | None:
+    val = (raw or "").strip()
+    if not val or has_unsafe_url_chars(val):
+        return None
+    if val.isdigit():
+        return f"https://tidal.com/album/{val}"
+    if val.lower().startswith("isrc:"):
+        code = val[5:].strip().upper()
+        if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}\d{7}", code):
+            return f"isrc:{code}"
+        return None
+    sp = urlsplit(val)
+    if sp.scheme.lower() != "https":
+        return None
+    host = (sp.hostname or "").lower()
+    if any(host in hosts for hosts in PROVIDER_ALLOWED_HOSTS.values()):
+        return val
+    return None
 
 
 def ensure_media_permissions(path: Path, mode: int = MEDIA_FILE_MODE) -> None:
@@ -213,6 +299,9 @@ _NORM_DASH_RE = re.compile(rf"\s+-\s+.*\b{_NORM_VER_KW}\b.*$", re.IGNORECASE)
 _NORM_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\b.*$", re.IGNORECASE)
 
 
+_DEDUP_KEEP_VER_RE = re.compile(r"\b(?:live|remix|mix|acoustic|demo|instrumental|edit|dub|extended)\b", re.IGNORECASE)
+
+
 def normalize_text(text: str) -> str:
     val = (text or "").strip()
     if not val:
@@ -224,11 +313,106 @@ def normalize_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def normalize_dedup_text(text: str) -> str:
+    """Preserves meaningful version markers (live/remix/acoustic/demo/instrumental) for dedup linking."""
+    val = (text or "").strip()
+    if not val:
+        return ""
+    base = normalize_text(val)
+    kept = sorted({m.group(0).casefold() for m in _DEDUP_KEEP_VER_RE.finditer(val)})
+    return f"{base} {' '.join(kept)}".strip() if kept else base
+
+
 def is_valid_audio_file(path: Path) -> bool:
     try:
         return path.is_file() and not path.is_symlink() and path.suffix.lower() in AUDIO_EXTS and path.stat().st_size > 0
     except OSError:
         return False
+
+
+_JOB_CANCEL_LOCK = threading.Lock()
+_JOB_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_JOB_ACTIVE_PROCS: dict[str, subprocess.Popen] = {}
+_JOB_SIGTERM_COUNT: dict[str, int] = {}
+
+
+def register_job_cancel(job_id: str) -> threading.Event:
+    ev = threading.Event()
+    if not job_id:
+        return ev
+    with _JOB_CANCEL_LOCK:
+        _JOB_CANCEL_EVENTS[job_id] = ev
+        _JOB_SIGTERM_COUNT[job_id] = 0
+    return ev
+
+
+def is_job_cancelled(job_id: str) -> bool:
+    if not job_id:
+        return False
+    with _JOB_CANCEL_LOCK:
+        ev = _JOB_CANCEL_EVENTS.get(job_id)
+        return bool(ev and ev.is_set())
+
+
+def request_job_cancel(job_id: str) -> bool:
+    if not job_id:
+        return False
+    with _JOB_CANCEL_LOCK:
+        ev = _JOB_CANCEL_EVENTS.get(job_id)
+        proc = _JOB_ACTIVE_PROCS.get(job_id)
+        if not ev:
+            return False
+        ev.set()
+        cnt = _JOB_SIGTERM_COUNT.get(job_id, 0) + 1
+        _JOB_SIGTERM_COUNT[job_id] = cnt
+    if proc is not None and proc.poll() is None:
+        sig = signal.SIGTERM if cnt <= 2 else signal.SIGKILL
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            with contextlib.suppress(OSError):
+                proc.send_signal(sig)
+    return True
+
+
+def clear_job_cancel(job_id: str) -> None:
+    if not job_id:
+        return
+    with _JOB_CANCEL_LOCK:
+        _JOB_CANCEL_EVENTS.pop(job_id, None)
+        _JOB_ACTIVE_PROCS.pop(job_id, None)
+        _JOB_SIGTERM_COUNT.pop(job_id, None)
+
+
+def sleep_interruptible(seconds: float, cancel_event: threading.Event | None = None) -> bool:
+    """Sleeps up to seconds. Returns True if cancelled."""
+    delay = max(0.0, float(seconds))
+    if delay <= 0:
+        return bool(cancel_event and cancel_event.is_set())
+    if cancel_event is not None:
+        return cancel_event.wait(timeout=delay)
+    time.sleep(delay)
+    return False
+
+
+def _stop_process_group_graceful(proc: subprocess.Popen, grace_sec: float = 3.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+    deadline = time.monotonic() + max(0.5, grace_sec)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.1)
+    # Second SIGTERM (yamdl two-stage cancel), then SIGKILL
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    time.sleep(0.5)
+    _kill_process_group(proc)
 
 
 def _kill_process_group(proc: subprocess.Popen) -> None:
@@ -248,6 +432,8 @@ def run_streaming_command(
     username: str = "",
     redact_secrets_list: Sequence[str] | None = None,
     max_output_lines: int = 250,
+    job_id: str = "",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, str, bool]:
     """
     Runs a downloader subprocess in its own process group, redacts secrets from
@@ -255,10 +441,11 @@ def run_streaming_command(
     bounds collected lines in memory. Returns (returncode, tail_output, timed_out).
     """
     lines: deque[str] = deque(maxlen=max(1, max_output_lines))
+    safe_env = env if env is not None else build_sanitized_subprocess_env()
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
-        env=env,
+        env=safe_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -281,17 +468,39 @@ def run_streaming_command(
         except Exception:
             pass
 
+    if job_id:
+        with _JOB_CANCEL_LOCK:
+            _JOB_ACTIVE_PROCS[job_id] = proc
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
     timed_out = False
+    deadline = time.monotonic() + max(1, timeout)
+    rc = -1
     try:
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_process_group(proc)
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=5)
-        rc = -1
+        while True:
+            polled = proc.poll()
+            if polled is not None:
+                rc = polled
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                _stop_process_group_graceful(proc, grace_sec=2.5)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+                rc = -2
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _stop_process_group_graceful(proc, grace_sec=2.0)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+                rc = -1
+                break
+            time.sleep(0.2)
+    finally:
+        if job_id:
+            with _JOB_CANCEL_LOCK:
+                if _JOB_ACTIVE_PROCS.get(job_id) is proc:
+                    _JOB_ACTIVE_PROCS.pop(job_id, None)
     t.join(timeout=5)
     return rc, "\n".join(lines), timed_out
 
@@ -348,6 +557,11 @@ class BaseProvider(ABC):
         *,
         target_mode: str = "various",
         folder_name: str = "",
+        job_id: str = "",
+        cancel_event: threading.Event | None = None,
+        progress_cb=None,
+        created_files_out: list[Path] | None = None,
+        allow_lossy: bool = False,
     ) -> tuple[bool, str]:
         ...
 

@@ -9,6 +9,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -21,13 +22,16 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from discovery_modules.config import LOCK_FILE, LOG_FILE, LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_bool, env_float, env_str
 from discovery_modules.db import (
     cleanup_expired_zip_jobs,
+    count_job_files,
     count_mb_cache,
+    delete_job_files,
     db_tx,
     enqueue_job_with_limits,
     ensure_user,
@@ -39,6 +43,8 @@ from discovery_modules.db import (
     get_playlist_state,
     get_setting,
     get_storage_progress as get_storage_progress_db,
+    get_system_nd_creds,
+    set_system_nd_creds,
     set_storage_progress as set_storage_progress_db,
     get_user,
     get_user_storage,
@@ -77,6 +83,7 @@ from discovery_modules.local_auth import (
 )
 from discovery_modules.logger import is_debug_enabled, log_debug, log_msg
 from discovery_modules.providers import get_all_providers, get_provider
+from discovery_modules.providers.base import PROVIDER_ALLOWED_HOSTS, detect_provider_from_url_shared, request_job_cancel
 from discovery_modules.providers import gamdl as gamdl_mod
 from discovery_modules.providers import yadal as yadal_mod
 from discovery_modules.providers import yamdl as yamdl_mod
@@ -119,14 +126,27 @@ _PAIR_RATE_LOCK = threading.Lock()
 _PAIR_IP_HITS: dict[str, collections.deque[float]] = {}
 _SEARCH_RATE_LOCK = threading.Lock()
 _SEARCH_USER_HITS: dict[str, collections.deque[float]] = {}
-_ALLOWED_SEARCH_HOSTS = {
-    "yadal": {"tidal.com", "listen.tidal.com"},
-    "yamdl": {"music.yandex.ru", "music.yandex.com", "music.yandex.by", "music.yandex.kz"},
-    "gamdl": {"music.apple.com", "classical.music.apple.com"},
-}
+_ALLOWED_SEARCH_HOSTS = PROVIDER_ALLOWED_HOSTS
+_LOG_HEADER_RE = re.compile(
+    r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\](?: \[(?P<lvl>[A-Z_]+)\])?(?: \[user:(?P<user>[^\]]+)\])? "
+)
 
-app = FastAPI(title="Daily Discovery Control")
+@contextlib.asynccontextmanager
+async def _app_lifespan(_: FastAPI):
+    migrate_legacy_json_if_needed()
+    ensure_worker_started()
+    ensure_warmup_worker_started()
+    yield
+
+
+app = FastAPI(title="Daily Discovery Control", lifespan=_app_lifespan)
 router = APIRouter()
+
+_AUTH_CACHE_LOCK = threading.Lock()
+_AUTH_CACHE: dict[str, tuple[float, dict | None]] = {}
+_AUTH_CACHE_MAX = 2048
+_AUTH_CACHE_POS_TTL = 45.0
+_AUTH_CACHE_NEG_TTL = 10.0
 
 
 _VERSION_CACHE = {"ts": 0.0, "val": ""}
@@ -171,13 +191,6 @@ def _navidrome_url() -> str:
     return env_str("NAVIDROME_URL", "http://127.0.0.1:4533").rstrip("/")
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    migrate_legacy_json_if_needed()
-    ensure_worker_started()
-    ensure_warmup_worker_started()
-
-
 def _decode_jwt_payload(token: str) -> dict:
     try:
         parts = token.split(".")
@@ -209,6 +222,27 @@ def _nd_api_json(path: str, token: str, timeout: int = 6) -> tuple[int, object]:
 def _verify_navidrome_token(token: str) -> dict | None:
     if not token:
         return None
+    now_m = time.monotonic()
+    tok_key = hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()
+    with _AUTH_CACHE_LOCK:
+        cached = _AUTH_CACHE.get(tok_key)
+        if cached and now_m < cached[0]:
+            return dict(cached[1]) if cached[1] is not None else None
+        if len(_AUTH_CACHE) >= _AUTH_CACHE_MAX:
+            expired_k = [k for k, v in _AUTH_CACHE.items() if now_m >= v[0]]
+            for k in expired_k:
+                _AUTH_CACHE.pop(k, None)
+            if len(_AUTH_CACHE) >= _AUTH_CACHE_MAX:
+                _AUTH_CACHE.clear()
+
+    res = _verify_navidrome_token_uncached(token)
+    ttl = _AUTH_CACHE_POS_TTL if res is not None else _AUTH_CACHE_NEG_TTL
+    with _AUTH_CACHE_LOCK:
+        _AUTH_CACHE[tok_key] = (time.monotonic() + ttl, dict(res) if res is not None else None)
+    return res
+
+
+def _verify_navidrome_token_uncached(token: str) -> dict | None:
     payload = _decode_jwt_payload(token)
     if not payload:
         log_debug("JWT decode returned empty payload")
@@ -337,8 +371,17 @@ def _update_env_keys(updates: dict[str, str], drop_keys: set[str] | None = None)
             os.environ.pop(k, None)
 
 
-def _update_env_navidrome_auth(user: str, token: str, salt: str) -> None:
-    _update_env_keys({"ND_USER": user, "ND_TOKEN": token, "ND_SALT": salt}, drop_keys={"ND_PASS"})
+def _try_update_env_keys(updates: dict[str, str], drop_keys: set[str] | None = None) -> None:
+    try:
+        _update_env_keys(updates, drop_keys=drop_keys)
+    except OSError as exc:
+        log_msg(f"Could not persist settings to .env (SQLite remains authoritative): {exc}", level="WARN")
+
+
+def _update_env_navidrome_auth(user: str, token: str, salt: str, *, only_if_unset_or_same: bool = False) -> None:
+    updated_sys = set_system_nd_creds(user, token, salt, only_if_unset_or_same=only_if_unset_or_same)
+    if updated_sys:
+        _try_update_env_keys({"ND_USER": user, "ND_TOKEN": token, "ND_SALT": salt}, drop_keys={"ND_PASS"})
 
 
 def _extract_bearer_token(request: Request) -> str:
@@ -361,9 +404,19 @@ def check_auth(request: Request) -> dict:
         local_info = verify_local_session(nd_token) if nd_token else None
         if not local_info:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        if local_info.get("must_change"):
+            req_path = request.url.path.rstrip("/")
+            if not req_path.endswith(("/api/auth/change-password", "/api/auth/logout", "/api/auth/me")):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Password change required before continuing.")
         uname = local_info["username"]
         ensure_user(uname, is_admin=bool(local_info["is_admin"]), sso_enabled=True)
-        return {"username": uname, "is_admin": bool(local_info["is_admin"]), "nd_token": nd_token, "auth_type": "local"}
+        return {
+            "username": uname,
+            "is_admin": bool(local_info["is_admin"]),
+            "nd_token": nd_token,
+            "auth_type": "local",
+            "must_change": bool(local_info.get("must_change")),
+        }
 
     nd_info = _verify_navidrome_token(nd_token) if nd_token else None
     if not nd_info:
@@ -550,35 +603,52 @@ def read_log_tail(
             else:
                 partial = b""
 
+            def _match_log_line(ln_txt: str) -> bool:
+                if not ln_txt:
+                    return False
+                if ln_txt.startswith("  | "):
+                    return include_raw_dl and not username_filter and level_filter in ("ALL", "ERROR", "DEBUG")
+                m_hdr = _LOG_HEADER_RE.match(ln_txt)
+                if not m_hdr:
+                    return False
+                lvl_val = (m_hdr.group("lvl") or "INFO").upper()
+                usr_val = m_hdr.group("user") or ""
+                if not include_raw_dl and lvl_val == "DL_RAW":
+                    return False
+                if username_filter and usr_val != username_filter:
+                    return False
+                if level_filter != "ALL":
+                    if level_filter == "ERROR" and lvl_val not in ("ERROR", "WARN"):
+                        return False
+                    if level_filter == "DEBUG" and lvl_val not in ("DEBUG", "DL_RAW"):
+                        return False
+                return True
+
             for raw_ln in reversed(lines):
                 ln = raw_ln.decode("utf-8", errors="replace").rstrip("\r")
-                if not ln:
-                    continue
-                if not include_raw_dl and "[DL_RAW]" in ln:
-                    continue
-                if username_filter and f"[user:{username_filter}]" not in ln:
-                    continue
-                if level_filter != "ALL":
-                    if level_filter == "ERROR" and "[ERROR]" not in ln and "[WARN]" not in ln:
-                        continue
-                    if level_filter == "DEBUG" and "[DEBUG]" not in ln and "[DL_RAW]" not in ln:
-                        continue
-                matched_rev.append(ln)
-                if len(matched_rev) >= n:
-                    break
+                if _match_log_line(ln):
+                    matched_rev.append(ln)
+                    if len(matched_rev) >= n:
+                        break
 
         if pos == 0 and partial and len(matched_rev) < n:
             ln = partial.decode("utf-8", errors="replace").rstrip("\r")
             if ln:
-                ok_line = True
-                if not include_raw_dl and "[DL_RAW]" in ln:
-                    ok_line = False
-                elif username_filter and f"[user:{username_filter}]" not in ln:
-                    ok_line = False
-                elif level_filter == "ERROR" and "[ERROR]" not in ln and "[WARN]" not in ln:
-                    ok_line = False
-                elif level_filter == "DEBUG" and "[DEBUG]" not in ln and "[DL_RAW]" not in ln:
-                    ok_line = False
+                m_hdr = _LOG_HEADER_RE.match(ln)
+                ok_line = False
+                if m_hdr:
+                    lvl_val = (m_hdr.group("lvl") or "INFO").upper()
+                    usr_val = m_hdr.group("user") or ""
+                    ok_line = True
+                    if not include_raw_dl and lvl_val == "DL_RAW":
+                        ok_line = False
+                    elif username_filter and usr_val != username_filter:
+                        ok_line = False
+                    elif level_filter != "ALL":
+                        if level_filter == "ERROR" and lvl_val not in ("ERROR", "WARN"):
+                            ok_line = False
+                        if level_filter == "DEBUG" and lvl_val not in ("DEBUG", "DL_RAW"):
+                            ok_line = False
                 if ok_line:
                     matched_rev.append(ln)
 
@@ -651,7 +721,7 @@ def _request_mb_prefetch_for_user(username: str) -> bool:
     set_setting(cooldown_key, str(now))
     set_setting("mb_prefetch_requested", "1")
     venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
-    py_bin = str(venv_py) if venv_py.is_file() else os.sys.executable
+    py_bin = str(venv_py) if venv_py.is_file() else sys.executable
     with contextlib.suppress(Exception):
         subprocess.Popen(
             [py_bin, "-u", str(SCRIPT_DIR / "mb_prefetch.py")],
@@ -782,7 +852,8 @@ def navidrome_login(request: Request, username: str = Form(...), password: str =
         _record_login_failure(ip, uname_in)
         raise HTTPException(status_code=401, detail="Invalid Navidrome credentials")
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Navidrome unreachable: {exc}")
+        log_msg(f"Navidrome login unreachable: {exc}", level="WARN")
+        raise HTTPException(status_code=502, detail="Navidrome is currently unreachable.")
 
     _clear_login_failures(ip, uname_in)
     uname = str(data.get("username") or uname_in).strip()
@@ -808,15 +879,21 @@ def navidrome_login(request: Request, username: str = Form(...), password: str =
         clear_nd_creds=not sub_ok,
     )
     if is_admin and sub_ok:
-        with contextlib.suppress(OSError):
-            _update_env_navidrome_auth(uname, sub_tok, sub_salt)
+        _update_env_navidrome_auth(uname, sub_tok, sub_salt, only_if_unset_or_same=True)
 
     return JSONResponse({"ok": True, "token": data.get("token"), "username": uname, "is_admin": is_admin, "app_mode": "full"})
 
 
 @router.get("/api/auth/me")
 def auth_me(user: dict = Depends(check_auth)) -> JSONResponse:
-    return JSONResponse({"ok": True, "username": user["username"], "is_admin": user["is_admin"], "app_mode": get_app_mode(), "app_version": get_app_version_info()})
+    return JSONResponse({
+        "ok": True,
+        "username": user["username"],
+        "is_admin": user["is_admin"],
+        "app_mode": get_app_mode(),
+        "app_version": get_app_version_info(),
+        "must_change": bool(user.get("must_change")),
+    })
 
 
 @router.post("/api/auth/logout")
@@ -854,41 +931,53 @@ def auth_change_password(
 def admin_get_local_users(_: dict = Depends(check_admin)) -> JSONResponse:
     if not is_downloaders_only():
         raise HTTPException(status_code=409, detail="Local users are used only in downloaders-only mode.")
-    return JSONResponse({"users": list_local_users()})
+    return JSONResponse({"users": list_local_users(), "single_admin_mode": True})
 
 
 @router.post("/api/admin/local-users")
 def admin_upsert_local_user(
     username: str = Form(...),
     password: str = Form(""),
-    is_admin: str = Form("0"),
+    is_admin: str | None = Form(None),
+    must_change: str | None = Form(None),
     _: dict = Depends(check_admin),
 ) -> JSONResponse:
     if not is_downloaders_only():
         raise HTTPException(status_code=409, detail="Local users are used only in downloaders-only mode.")
+    adm_val = (is_admin in ("1", "true", "on")) if is_admin is not None else None
+    mc_val = (must_change in ("1", "true", "on")) if must_change is not None else None
     try:
         upsert_local_user(
             username.strip(),
             password if password != "" else None,
-            is_admin=is_admin in ("1", "true", "on"),
-            must_change=False,
+            is_admin=adm_val,
+            must_change=mc_val,
+            single_admin_mode=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    log_msg(f"Admin updated local user '{username.strip()}'")
+    log_msg(f"Admin updated local account '{username.strip()}'")
     return JSONResponse({"ok": True})
 
 
 @router.delete("/api/admin/local-users/{target_username}")
-def admin_delete_local_user(target_username: str, admin: dict = Depends(check_admin)) -> JSONResponse:
+def admin_delete_local_user(
+    target_username: str,
+    purge_data: int = 0,
+    admin: dict = Depends(check_admin),
+) -> JSONResponse:
     if not is_downloaders_only():
         raise HTTPException(status_code=409, detail="Local users are used only in downloaders-only mode.")
     target = target_username.strip()
     if target == admin["username"]:
         raise HTTPException(status_code=400, detail="Cannot delete your own active admin account.")
-    if not delete_local_user(target):
+    try:
+        deleted = delete_local_user(target, purge_data=(purge_data == 1))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not deleted:
         raise HTTPException(status_code=404, detail="Local user not found.")
-    log_msg(f"Admin deleted local user '{target}'")
+    log_msg(f"Admin deleted local user '{target}' (purge_data={purge_data == 1})")
     return JSONResponse({"ok": True})
 
 
@@ -901,8 +990,7 @@ def set_ui_language(lang: str = Form(...), user: dict = Depends(check_auth)) -> 
     update_user_profile(uname, ui_lang=raw)
     if user["is_admin"]:
         set_setting("ui_lang", raw)
-        with contextlib.suppress(OSError):
-            _update_env_keys({"UI_LANG": raw})
+        _try_update_env_keys({"UI_LANG": raw})
     with lang_context(raw):
         log_msg(tr("lang_updated", code=raw), user=uname)
     return JSONResponse({"ok": True, "lang": raw})
@@ -949,6 +1037,12 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
         if p.name == "gamdl":
             from discovery_modules.providers.gamdl import get_user_gamdl_storefront
             p_item["storefront"] = get_user_gamdl_storefront(uname)
+        elif p.name == "yamdl":
+            eff_proxy = yamdl_mod.get_user_proxy(uname)
+            p_item["has_proxy"] = bool(eff_proxy)
+            p_item["has_personal_proxy"] = yamdl_mod.has_personal_proxy(uname)
+            p_item["proxy_masked"] = yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else ""
+
         providers_info.append(p_item)
 
     disk = None
@@ -1029,8 +1123,7 @@ def navidrome_reauth(username: str = Form(...), password: str = Form(...), user:
         raise HTTPException(status_code=400, detail="Invalid Navidrome credentials")
     ensure_user(target_user, nd_token=token, nd_salt=salt)
     if user["is_admin"] and target_user == user["username"]:
-        with contextlib.suppress(OSError):
-            _update_env_navidrome_auth(target_user, token, salt)
+        _update_env_navidrome_auth(target_user, token, salt, only_if_unset_or_same=True)
     log_msg("Navidrome Subsonic token updated", user=target_user)
     return JSONResponse({"ok": True})
 
@@ -1299,6 +1392,34 @@ def yamdl_auth_status(user: dict = Depends(check_auth)) -> JSONResponse:
     return JSONResponse(yamdl_mod.get_device_auth_status(user["username"]))
 
 
+@router.get("/api/providers/yamdl/proxy")
+def yamdl_proxy_get(user: dict = Depends(check_auth)) -> JSONResponse:
+    uname = user["username"]
+    eff_proxy = yamdl_mod.get_user_proxy(uname)
+    return JSONResponse({
+        "ok": True,
+        "has_proxy": bool(eff_proxy),
+        "has_personal_proxy": yamdl_mod.has_personal_proxy(uname),
+        "proxy_masked": yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else "",
+    })
+
+
+@router.post("/api/providers/yamdl/proxy")
+def yamdl_proxy_save(proxy_url: str = Form(""), user: dict = Depends(check_auth)) -> JSONResponse:
+    uname = user["username"]
+    ok, res_or_err = yamdl_mod.save_user_proxy(uname, proxy_url)
+    if not ok:
+        raise HTTPException(status_code=400, detail=res_or_err)
+    log_msg(f"Updated Yandex Music proxy ({'set: ' + res_or_err if res_or_err else 'cleared'})", user=uname)
+    eff_proxy = yamdl_mod.get_user_proxy(uname)
+    return JSONResponse({
+        "ok": True,
+        "has_proxy": bool(eff_proxy),
+        "has_personal_proxy": yamdl_mod.has_personal_proxy(uname),
+        "proxy_masked": yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else "",
+    })
+
+
 @router.post("/api/providers/gamdl/auth/start")
 def gamdl_auth_start(user: dict = Depends(check_auth)) -> JSONResponse:
     return JSONResponse(gamdl_mod.start_pty_auth(user["username"]))
@@ -1380,19 +1501,20 @@ async def gamdl_auth_import(request: Request, file: UploadFile = File(...)) -> J
     pair_tok = (request.headers.get("x-pairing-token") or "").strip()
     if pair_tok:
         _check_pairing_rate_limit(_client_ip(request))
-        target_user = gamdl_mod.consume_pairing_token(pair_tok)
+        target_user = await run_in_threadpool(gamdl_mod.consume_pairing_token, pair_tok)
         if not target_user:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired pairing token")
     else:
-        auth_info = check_auth(request)
+        auth_info = await run_in_threadpool(check_auth, request)
         target_user = auth_info["username"]
 
     raw = await file.read(gamdl_mod.MAX_AUTH_STATE_BYTES + 1)
     if len(raw) > gamdl_mod.MAX_AUTH_STATE_BYTES:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="apple-auth.json exceeds 16 MB limit")
-    res = gamdl_mod.import_auth_snapshot(target_user, raw)
+    res = await run_in_threadpool(gamdl_mod.import_auth_snapshot, target_user, raw)
     if not res.get("ok"):
-        return JSONResponse(res, status_code=400)
+        code = 423 if res.get("busy") else 400
+        return JSONResponse(res, status_code=code)
     return JSONResponse(res)
 
 
@@ -1532,7 +1654,7 @@ def get_logs(lines: int = 200, mine: int = 0, level: str = "ALL", user: dict = D
 
 
 def _enqueue_checked(username: str, job_type: str, payload: dict) -> str:
-    job_id = uuid.uuid4().hex[:8]
+    job_id = uuid.uuid4().hex
     ok, kind, lim = enqueue_job_with_limits(job_id, username, job_type, payload)
     if not ok:
         u_obj = get_user(username) or {}
@@ -1580,9 +1702,15 @@ def media_download(
         raise HTTPException(status_code=400, detail="Provide a valid TIDAL, Yandex Music, Apple Music URL, isrc:... or numeric TIDAL ID")
     if target not in ("music", "various", "various_albums", "zip"):
         raise HTTPException(status_code=400, detail="Unknown destination.")
+    detected_prov = detect_provider_from_url_shared(normalized_url)
     chosen_prov = provider.strip().lower()
     if chosen_prov not in ("yadal", "yamdl", "gamdl"):
-        chosen_prov = detect_provider_from_url(normalized_url)
+        chosen_prov = detected_prov or detect_provider_from_url(normalized_url)
+    elif detected_prov and chosen_prov != detected_prov:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Selected provider '{chosen_prov}' does not match URL service '{detected_prov}'.",
+        )
     job_id = _enqueue_checked(
         user["username"],
         "provider_download",
@@ -1618,7 +1746,7 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
         jtype = str(r.get("job_type") or "")
         created_at = float(r.get("created_at") or 0.0)
         finished_at = float(r.get("finished_at") or 0.0)
-        is_active = st in ("queued", "running", "ready", "downloading", "done_scan_failed")
+        is_active = st in ("queued", "running", "ready", "downloading", "done_scan_failed", "awaiting_lossy_confirm")
         is_recent = (now - (finished_at or created_at)) < (900 if payload.get("target") == "zip" else 1800)
         if not (is_active or is_recent):
             continue
@@ -1628,6 +1756,21 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
         if st in ("done", "ready", "downloaded", "done_scan_failed"):
             pct = 100.0
         can_ticket = st in ("ready", "downloading") and (str(r.get("username")) == uname or bool(user.get("is_admin")))
+        raw_parts = res.get("parts") if isinstance(res.get("parts"), list) else []
+        zip_parts = []
+        if can_ticket and raw_parts:
+            for pt in raw_parts:
+                if not isinstance(pt, dict):
+                    continue
+                zip_parts.append({
+                    "part": int(pt.get("part") or 1),
+                    "total": int(pt.get("total") or len(raw_parts)),
+                    "zip_filename": str(pt.get("zip_filename") or ""),
+                    "size_bytes": int(pt.get("size_bytes") or 0),
+                    "downloaded": bool(pt.get("downloaded")),
+                    "expired": bool(pt.get("expired")),
+                })
+        files_cnt = count_job_files(jid) if jtype == "provider_download" else 0
         out.append({
             "job_id": jid,
             "username": str(r.get("username") or ""),
@@ -1641,11 +1784,15 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
             "queue_pos": queue_pos_map.get(jid, 0),
             "queue_total": queue_total,
             "zip_filename": res.get("zip_filename"),
-            "download_ticket": res.get("ticket") if can_ticket else None,
+            "zip_parts": zip_parts,
+            "download_ticket": res.get("ticket") if (can_ticket and not zip_parts) else None,
+            "created_files_count": files_cnt,
+            "partial_summary": str(res.get("partial_summary") or ""),
+            "lossless_reason": str(res.get("lossless_reason") or ""),
             "error": str(r.get("error") or ""),
             "scan_failed": bool(res.get("scan_failed")),
             "scope": str(res.get("scope") or payload.get("scope") or ""),
-            "can_cancel": st == "queued",
+            "can_cancel": (st in ("queued", "awaiting_lossy_confirm")) or (st == "running" and jtype == "provider_download"),
             "created_at": created_at,
             "started_at": float(r.get("started_at") or 0.0),
             "finished_at": finished_at,
@@ -1668,8 +1815,39 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
     return JSONResponse({"jobs": out[:lim], "queue_len": queue_total})
 
 
+def _allowed_delete_roots(username: str) -> list[Path]:
+    st = get_user_storage(username)
+    return [Path(p) for p in (st.get("music_root"), st.get("discovery_dir"), st.get("various_dir"), st.get("various_albums_dir")) if p and str(p).strip()]
+
+
+@router.post("/api/jobs/{job_id}/confirm-lossy")
+def confirm_lossy_download(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
+    jid = (job_id or "").strip()
+    if not _JOB_ID_RE.match(jid):
+        raise HTTPException(status_code=400, detail="Invalid job_id")
+    with db_tx() as conn:
+        row = conn.execute("SELECT username, status, payload_json FROM jobs_queue WHERE job_id=?", (jid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if str(row["username"]) != user["username"] and not user["is_admin"]:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        if str(row["status"]) != "awaiting_lossy_confirm":
+            raise HTTPException(status_code=409, detail=f"Job is not awaiting lossy confirmation (status={row['status']})")
+        payload = json.loads(row["payload_json"] or "{}")
+        payload["allow_lossy"] = True
+        conn.execute(
+            "UPDATE jobs_queue SET status='queued', payload_json=?, result_json='{}', error='', "
+            "progress_pct=0.0, progress_stage='queued', progress_detail='Confirmed lossy (max available quality)', finished_at=0.0 "
+            "WHERE job_id=?",
+            (json.dumps(payload, ensure_ascii=False), jid),
+        )
+    wake_worker()
+    log_msg(f"[DL {jid}] User confirmed max available lossy fallback", user=user["username"])
+    return JSONResponse({"ok": True, "job_id": jid})
+
+
 @router.post("/api/jobs/{job_id}/cancel")
-def cancel_any_job(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
+def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
     jid = (job_id or "").strip()
     if jid.startswith("lbw_"):
         if is_downloaders_only():
@@ -1684,22 +1862,56 @@ def cancel_any_job(job_id: str, user: dict = Depends(check_auth)) -> JSONRespons
 
     if not _JOB_ID_RE.match(jid):
         raise HTTPException(status_code=400, detail="Invalid job_id")
+    want_del = (delete_files == 1)
     with db_tx() as conn:
-        row = conn.execute("SELECT username, status FROM jobs_queue WHERE job_id=?", (jid,)).fetchone()
+        row = conn.execute("SELECT username, job_type, status, result_json FROM jobs_queue WHERE job_id=?", (jid,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
-        if str(row["username"]) != user["username"] and not user["is_admin"]:
+        owner = str(row["username"])
+        if owner != user["username"] and not user["is_admin"]:
             raise HTTPException(status_code=403, detail="Cannot cancel another user's job")
         st = str(row["status"])
+        jtype = str(row["job_type"])
         if st == "running":
-            raise HTTPException(status_code=409, detail="Running main-queue job cannot be cancelled mid-operation")
-        if st != "queued":
+            if jtype != "provider_download":
+                raise HTTPException(status_code=409, detail="Only running download jobs can be cancelled mid-operation")
+            res = json.loads(row["result_json"] or "{}")
+            if want_del:
+                res["delete_on_cancel"] = True
+            conn.execute(
+                "UPDATE jobs_queue SET progress_stage='cancelling', progress_detail='Stopping download...', result_json=? WHERE job_id=?",
+                (json.dumps(res, ensure_ascii=False), jid),
+            )
+            signalled = request_job_cancel(jid)
+            return JSONResponse({"ok": True, "cancelling": True, "signalled": signalled, "delete_files": want_del})
+        if st not in ("queued", "awaiting_lossy_confirm"):
             raise HTTPException(status_code=409, detail=f"Job is already '{st}'")
+        if remove == 1 and st == "awaiting_lossy_confirm":
+            conn.execute("DELETE FROM jobs_queue WHERE job_id=?", (jid,))
+            return JSONResponse({"ok": True, "removed": True})
         conn.execute(
             "UPDATE jobs_queue SET status='cancelled', progress_stage='cancelled', finished_at=? WHERE job_id=?",
             (time.time(), jid),
         )
-    return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, "cancelling": False})
+
+
+@router.post("/api/jobs/{job_id}/files/delete")
+def delete_downloaded_job_files(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
+    jid = (job_id or "").strip()
+    if not _JOB_ID_RE.match(jid):
+        raise HTTPException(status_code=400, detail="Invalid job_id")
+    job = get_job(jid)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    owner = str(job["username"])
+    if owner != user["username"] and not user["is_admin"]:
+        raise HTTPException(status_code=403, detail="Cannot delete another user's files")
+    if job["status"] in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="Job is still active; cancel it first.")
+    deleted, skipped = delete_job_files(jid, _allowed_delete_roots(owner))
+    log_msg(f"[DL {jid}] User deleted {deleted} file(s) from job (skipped={skipped})", user=user["username"])
+    return JSONResponse({"ok": True, "deleted": deleted, "skipped": skipped})
 
 
 @router.get("/api/tidal/jobs")
@@ -1767,51 +1979,179 @@ def tidal_status(job_id: str, user: dict = Depends(check_auth)) -> JSONResponse:
     })
 
 
-def _mark_zip_grace_ttl(job_id: str) -> None:
-    """Keeps ZIP valid briefly after streaming starts so dropped downloads can retry within 120s."""
+def _mark_zip_part_state(job_id: str, part_num: int, *, completed: bool) -> None:
+    """Updates grace TTL after a ZIP part streams; full transfer sets downloaded=True and 120s cleanup TTL."""
     with db_tx() as conn:
         row = conn.execute("SELECT result_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
         if not row:
             return
         res = json.loads(row["result_json"] or "{}")
-        orig_exp = float(res.get("ticket_exp") or (time.time() + 120))
-        res["ticket_exp"] = min(orig_exp, time.time() + 120)
+        now = time.time()
+        parts = res.get("parts")
+        if isinstance(parts, list) and parts:
+            for pt in parts:
+                if isinstance(pt, dict) and int(pt.get("part") or 1) == part_num:
+                    if completed:
+                        pt["downloaded"] = True
+                        pt["ticket_exp"] = min(float(pt.get("ticket_exp") or (now + 120)), now + 120)
+                    break
+        else:
+            orig_exp = float(res.get("ticket_exp") or (now + 120))
+            res["ticket_exp"] = min(orig_exp, now + 120)
         conn.execute(
             "UPDATE jobs_queue SET result_json=?, finished_at=? WHERE job_id=?",
-            (json.dumps(res, ensure_ascii=False), time.time(), job_id),
+            (json.dumps(res, ensure_ascii=False), now, job_id),
         )
 
 
-@router.get("/api/tidal/zip/{job_id}")
-def tidal_zip(job_id: str, ticket: str = ""):
+def _find_zip_part_meta(res: dict, part_num: int) -> dict | None:
+    parts = res.get("parts")
+    if isinstance(parts, list) and parts:
+        for pt in parts:
+            if isinstance(pt, dict) and int(pt.get("part") or 1) == part_num:
+                return pt
+        return None
+    if part_num == 1 and res.get("zip_path"):
+        return {
+            "part": 1,
+            "total": 1,
+            "zip_path": res.get("zip_path"),
+            "zip_filename": res.get("zip_filename"),
+            "ticket": res.get("ticket"),
+            "ticket_exp": res.get("ticket_exp"),
+            "expired": False,
+        }
+    return None
+
+
+@router.post("/api/tidal/zip/{job_id}/prepare-cookie")
+def tidal_zip_prepare_cookie(
+    job_id: str,
+    part: int = 1,
+    request: Request = None,
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
     if not _JOB_ID_RE.match(job_id):
         raise HTTPException(status_code=400, detail="Invalid job_id")
     cleanup_expired_zip_jobs(ZIP_ROOT)
+    job = get_job(job_id)
+    if not job or (str(job["username"]) != user["username"] and not user["is_admin"]):
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job["status"] not in ("ready", "downloading"):
+        raise HTTPException(status_code=404, detail="ZIP is not ready or expired")
+    res = json.loads(job.get("result_json") or "{}")
+    pt = _find_zip_part_meta(res, max(1, int(part)))
+    if not pt or pt.get("expired") or not pt.get("ticket"):
+        raise HTTPException(status_code=404, detail="ZIP part missing or expired")
+    prefix = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/") if request else ""
+    if prefix and not _PREFIX_RE.fullmatch(prefix):
+        prefix = ""
+    is_https = bool(request and ((request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower() == "https" or request.url.scheme == "https"))
+    cookie_name = f"dd_zip_{int(pt.get('part') or 1)}"
+    cookie_path = f"{prefix}/api/tidal/zip/{job_id}"
+    resp = JSONResponse({"ok": True, "url": f"./api/tidal/zip/{job_id}?part={int(pt.get('part') or 1)}", "zip_filename": pt.get("zip_filename")})
+    resp.set_cookie(
+        key=cookie_name,
+        value=str(pt["ticket"]),
+        max_age=900,
+        httponly=True,
+        samesite="strict",
+        secure=is_https,
+        path=cookie_path,
+    )
+    return resp
+
+
+@router.delete("/api/tidal/zip/{job_id}")
+def tidal_zip_delete(job_id: str, part: int = 0, user: dict = Depends(check_auth)) -> JSONResponse:
+    if not _JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job_id")
+    with db_tx() as conn:
+        row = conn.execute("SELECT username, status, result_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if str(row["username"]) != user["username"] and not user["is_admin"]:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        res = json.loads(row["result_json"] or "{}")
+        parts = res.get("parts")
+        if part > 0 and isinstance(parts, list) and parts:
+            alive = 0
+            for pt in parts:
+                if not isinstance(pt, dict):
+                    continue
+                if int(pt.get("part") or 1) == part:
+                    zp = Path(str(pt.get("zip_path") or ""))
+                    if zp.is_file() and is_path_inside(zp, ZIP_ROOT):
+                        with contextlib.suppress(OSError):
+                            zp.unlink()
+                    pt["expired"] = True
+                    pt["downloaded"] = True
+                    pt.pop("ticket", None)
+                elif not pt.get("expired"):
+                    alive += 1
+            if alive == 0:
+                _safe_rmtree_job_dir(str(res.get("job_dir") or ""))
+                conn.execute("UPDATE jobs_queue SET status='downloaded', result_json=?, finished_at=? WHERE job_id=?", (json.dumps({"status": "downloaded", "parts": []}, ensure_ascii=False), time.time(), job_id))
+            else:
+                conn.execute("UPDATE jobs_queue SET result_json=? WHERE job_id=?", (json.dumps(res, ensure_ascii=False), job_id))
+        else:
+            _safe_rmtree_job_dir(str(res.get("job_dir") or ""))
+            conn.execute("UPDATE jobs_queue SET status='downloaded', result_json=?, finished_at=? WHERE job_id=?", (json.dumps({"status": "downloaded", "parts": []}, ensure_ascii=False), time.time(), job_id))
+    return JSONResponse({"ok": True})
+
+
+@router.get("/api/tidal/zip/{job_id}")
+def tidal_zip(job_id: str, part: int = 1, ticket: str = "", request: Request = None):
+    if not _JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job_id")
+    part_num = max(1, int(part))
+    cleanup_expired_zip_jobs(ZIP_ROOT)
+    cookie_ticket = (request.cookies.get(f"dd_zip_{part_num}") or "").strip() if request else ""
+    provided_ticket = cookie_ticket or (ticket or "").strip()
+
     with db_tx() as conn:
         row = conn.execute("SELECT * FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
         if not row or row["status"] not in ("ready", "downloading"):
             raise HTTPException(status_code=404, detail="ZIP is not ready or expired")
         res = json.loads(row["result_json"] or "{}")
-        expected = res.get("ticket") or ""
-        exp = float(res.get("ticket_exp") or 0.0)
-        if not ticket or not expected or not secrets.compare_digest(ticket, expected) or time.time() > exp:
-            if exp and time.time() > exp:
-                _safe_rmtree_job_dir(str(res.get("job_dir") or ""))
-                conn.execute("UPDATE jobs_queue SET status='expired', finished_at=? WHERE job_id=?", (time.time(), job_id))
+        pt = _find_zip_part_meta(res, part_num)
+        if not pt or pt.get("expired"):
+            raise HTTPException(status_code=404, detail="ZIP part is not ready or expired")
+        expected = str(pt.get("ticket") or "")
+        exp = float(pt.get("ticket_exp") or 0.0)
+        if not provided_ticket or not expected or not secrets.compare_digest(provided_ticket, expected) or time.time() > exp:
             raise HTTPException(status_code=401, detail="Invalid or expired download ticket")
-        zip_path = Path(res["zip_path"])
+        zip_path = Path(str(pt["zip_path"]))
         if not zip_path.is_file() or not is_path_inside(zip_path, ZIP_ROOT):
-            conn.execute("UPDATE jobs_queue SET status='expired', finished_at=? WHERE job_id=?", (time.time(), job_id))
             raise HTTPException(status_code=404, detail="ZIP file missing")
+        file_size = zip_path.stat().st_size
         conn.execute("UPDATE jobs_queue SET status='downloading' WHERE job_id=?", (job_id,))
 
-    zip_filename = res.get("zip_filename") or zip_path.name
+    zip_filename = str(pt.get("zip_filename") or zip_path.name)
     ascii_fallback = re.sub(r"[^\x20-\x7E]+", "_", zip_filename)
-    return FileResponse(
-        path=str(zip_path),
+
+    def _iter_zip():
+        sent = 0
+        completed = False
+        try:
+            with zip_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    yield chunk
+            completed = (sent == file_size)
+        finally:
+            _mark_zip_part_state(job_id, part_num, completed=completed)
+
+    return StreamingResponse(
+        _iter_zip(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(zip_filename)}'},
-        background=BackgroundTask(_mark_zip_grace_ttl, job_id),
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(zip_filename)}',
+            "Content-Length": str(file_size),
+        },
     )
 
 
@@ -1884,8 +2224,7 @@ def admin_save_prefetch(
         raise HTTPException(status_code=400, detail="interval_hours must be between 1 and 168")
     val_str = str(int(interval_hours)) if interval_hours.is_integer() else f"{interval_hours:.1f}"
     set_setting("mb_prefetch_interval_hours", val_str)
-    with contextlib.suppress(OSError):
-        _update_env_keys({"MB_PREFETCH_INTERVAL_HOURS": val_str})
+    _try_update_env_keys({"MB_PREFETCH_INTERVAL_HOURS": val_str})
     log_msg(f"Admin updated MusicBrainz prefetch interval to {val_str}h")
     return JSONResponse({"ok": True, "mb_prefetch": _get_prefetch_status()})
 
@@ -1893,11 +2232,12 @@ def admin_save_prefetch(
 @router.post("/api/admin/prefetch/run")
 def admin_run_prefetch_now(_: dict = Depends(check_admin)) -> JSONResponse:
     require_full_mode()
-    lock_info = get_lock_info(LOCK_FILE)
+    prefetch_lock = Path(env_str("MB_PREFETCH_LOCK", str(STATE_DIR / "mb_prefetch.lock")))
+    lock_info = get_lock_info(prefetch_lock)
     if lock_info.get("held"):
         raise HTTPException(
             status_code=409,
-            detail=f"Lock is busy ({lock_info.get('holder') or 'another job'}). Try again shortly.",
+            detail=f"Prefetch lock is busy ({lock_info.get('holder') or 'mb_prefetch'}). Try again shortly.",
         )
     now = time.time()
     try:
@@ -1909,7 +2249,7 @@ def admin_run_prefetch_now(_: dict = Depends(check_admin)) -> JSONResponse:
     set_setting("mb_prefetch_force_ts", str(now))
     set_setting("mb_prefetch_last_status", "running")
     venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
-    py_bin = str(venv_py) if venv_py.is_file() else os.sys.executable
+    py_bin = str(venv_py) if venv_py.is_file() else sys.executable
     try:
         subprocess.Popen(
             [py_bin, "-u", str(SCRIPT_DIR / "mb_prefetch.py"), "--force"],
@@ -1957,8 +2297,7 @@ def admin_save_global_nextcloud(
     set_setting("global_nc_occ_cmd", cmd_val)
     set_setting("nc_occ_profiles", json.dumps(clean_profs, ensure_ascii=False))
     invalidate_nc_url_cache()
-    with contextlib.suppress(OSError):
-        _update_env_keys({"NEXTCLOUD_ENABLED": en_val, "NEXTCLOUD_OCC_CMD": cmd_val})
+    _try_update_env_keys({"NEXTCLOUD_ENABLED": en_val, "NEXTCLOUD_OCC_CMD": cmd_val})
     log_msg(f"Admin updated global Nextcloud OCC (enabled={en_val}, profiles={len(clean_profs)})")
     return JSONResponse({"ok": True, "enabled": en_val == "1", "occ_cmd": cmd_val, "profiles": clean_profs})
 
@@ -1987,8 +2326,8 @@ def admin_update_user(
     target = username.strip()
     if not target:
         raise HTTPException(status_code=400, detail="Username required")
-    if quota_gb is not None and quota_gb < 0:
-        raise HTTPException(status_code=400, detail="quota_gb must be >= 0")
+    if quota_gb is not None and (not math.isfinite(quota_gb) or quota_gb < 0 or quota_gb > 100000):
+        raise HTTPException(status_code=400, detail="quota_gb must be a finite number between 0 and 100000")
     for nc_val in (nc_path_music, nc_path_discovery, nc_path_various, nc_path_various_albums):
         if nc_val is not None:
             ok_np, np_err = validate_nc_path(nc_val.strip())
@@ -2129,7 +2468,7 @@ def debug_diagnostics(admin: dict = Depends(check_admin)) -> JSONResponse:
         f"=== Daily Discovery Diagnostics ({time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}) ===",
         f"App version: {get_app_version_info()}",
         f"App mode: {get_app_mode()}",
-        f"Python: {os.sys.version.split()[0]}",
+        f"Python: {sys.version.split()[0]}",
         f"Debug logging: {is_debug_enabled()}",
         f"MB cache entries: {count_mb_cache()}",
         f"MB prefetch: {_get_prefetch_status()}",
@@ -2156,6 +2495,113 @@ def debug_diagnostics(admin: dict = Depends(check_admin)) -> JSONResponse:
     return JSONResponse({"ok": True, "report": "\n".join(lines)})
 
 
+_README_PATH = SCRIPT_DIR / "README.md"
+_MAX_MULTIPART_BODY_BYTES = 20 * 1024 * 1024
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+
+
+@router.get("/api/docs/readme")
+def get_readme_docs(lang: str = "", user: dict = Depends(check_auth)) -> JSONResponse:
+    if not _README_PATH.is_file():
+        raise HTTPException(status_code=404, detail="README.md not found")
+    u = get_user(user["username"]) or {}
+    req_lang = (lang or "").strip().lower()
+    if req_lang not in SUPPORTED_LANGS:
+        req_lang = (u.get("ui_lang") or get_setting("ui_lang", "") or UI_LANG or "en").strip().lower()
+        if req_lang not in SUPPORTED_LANGS:
+            req_lang = "en"
+    raw = _README_PATH.read_text(encoding="utf-8", errors="replace")
+    marker = '<a name="-русская-версия"></a>'
+    if marker in raw:
+        en_part, ru_part = raw.split(marker, 1)
+        content = ru_part.strip() if req_lang == "ru" else en_part.strip()
+    else:
+        content = raw.strip()
+    return JSONResponse({"ok": True, "lang": req_lang, "markdown": content})
+
+
+_ALLOWED_DOC_FILES: dict[str, dict] = {
+    "README.md": {"candidates": ("README.md",), "kind": "md", "title_en": "User Guide (README.md)", "title_ru": "Инструкция (README.md)"},
+    "SECURITY.md": {"candidates": ("SECURITY.md",), "kind": "md", "title_en": "Security Policy (SECURITY.md)", "title_ru": "Политика безопасности (SECURITY.md)"},
+    "docs/DOCUMENTATION_EN.md": {"candidates": ("docs/DOCUMENTATION_EN.md",), "kind": "md", "title_en": "Technical Docs (EN)", "title_ru": "Техническая документация (EN)"},
+    "docs/DOCUMENTATION_RU.md": {"candidates": ("docs/DOCUMENTATION_RU.md",), "kind": "md", "title_en": "Technical Docs (RU)", "title_ru": "Техническая документация (RU)"},
+    "LICENSE": {"candidates": ("LICENSE",), "kind": "text", "title_en": "License (LICENSE)", "title_ru": "Лицензия (LICENSE)"},
+    "licenses/yadal.txt": {"candidates": ("licenses/yadal.txt", "LICENSE-yadal-GPL3.txt"), "kind": "text", "title_en": "yadal License (GPL-3.0)", "title_ru": "Лицензия yadal (GPL-3.0)"},
+    "LICENSE-yadal-GPL3.txt": {"candidates": ("LICENSE-yadal-GPL3.txt", "licenses/yadal.txt"), "kind": "text", "title_en": "yadal License (GPL-3.0)", "title_ru": "Лицензия yadal (GPL-3.0)"},
+}
+
+
+def _resolve_doc_lang(req_lang: str, username: str) -> str:
+    val = (req_lang or "").strip().lower()
+    if val in SUPPORTED_LANGS:
+        return val
+    u = get_user(username) or {}
+    val = (u.get("ui_lang") or get_setting("ui_lang", "") or UI_LANG or "en").strip().lower()
+    return val if val in SUPPORTED_LANGS else "en"
+
+
+def _slice_bilingual_doc(doc_key: str, raw: str, lang: str) -> str:
+    if doc_key == "README.md":
+        marker = '<a name="-русская-версия"></a>'
+        if marker in raw:
+            en_part, ru_part = raw.split(marker, 1)
+            return ru_part.strip() if lang == "ru" else en_part.strip()
+    elif doc_key == "SECURITY.md":
+        ru_marker = "# 🇷🇺 Русская версия"
+        if ru_marker in raw:
+            en_part, ru_part = raw.split(ru_marker, 1)
+            if lang == "ru":
+                return (ru_marker + "\n" + ru_part).strip()
+            return en_part.strip()
+    return raw.strip()
+
+
+@router.get("/api/docs/file")
+def get_doc_file(path: str = "README.md", lang: str = "", user: dict = Depends(check_auth)) -> JSONResponse:
+    rel_key = (path or "README.md").strip().lstrip("./")
+    if rel_key not in _ALLOWED_DOC_FILES:
+        raise HTTPException(status_code=404, detail="Document not found or not allowed")
+    meta = _ALLOWED_DOC_FILES[rel_key]
+    target_path: Path | None = None
+    root_resolved = SCRIPT_DIR.resolve()
+    for cand in meta["candidates"]:
+        p = (SCRIPT_DIR / cand).resolve()
+        try:
+            p.relative_to(root_resolved)
+        except ValueError:
+            continue
+        if p.is_file() and not p.is_symlink():
+            target_path = p
+            break
+    if target_path is None:
+        raise HTTPException(status_code=404, detail=f"File missing on server: {rel_key}")
+
+    eff_lang = _resolve_doc_lang(lang, user["username"])
+    raw = target_path.read_text(encoding="utf-8", errors="replace")
+    if meta["kind"] == "text":
+        content = "```text\n" + raw.rstrip() + "\n```"
+    else:
+        content = _slice_bilingual_doc(rel_key, raw, eff_lang)
+    title = meta["title_ru"] if eff_lang == "ru" else meta["title_en"]
+    return JSONResponse({
+        "ok": True,
+        "path": rel_key,
+        "lang": eff_lang,
+        "title": title,
+        "markdown": content,
+    })
+
+
 app.include_router(router)
 
 
@@ -2166,8 +2612,37 @@ async def prefix_middleware(request: Request, call_next):
     prefix = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/")
     if prefix and _PREFIX_RE.fullmatch(prefix):
         request.scope["root_path"] = prefix
+
+    # Pre-body guard: enforce Content-Length cap and auth/rate-limit BEFORE FastAPI parses multipart/form-data
+    raw_path = request.url.path
+    norm_path = raw_path[len(prefix):] if (prefix and raw_path.startswith(prefix)) else raw_path
+    norm_path = norm_path.rstrip("/") or "/"
+    ctype = (request.headers.get("content-type") or "").lower()
+    if request.method in ("POST", "PUT", "PATCH") and "multipart/form-data" in ctype and norm_path.startswith("/api/"):
+        cl_hdr = request.headers.get("content-length")
+        if cl_hdr:
+            try:
+                if int(cl_hdr) > _MAX_MULTIPART_BODY_BYTES:
+                    return JSONResponse({"detail": "Request body exceeds 20 MB limit"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
+        if norm_path != "/api/auth/login":
+            if norm_path == "/api/providers/gamdl/auth/import" and (request.headers.get("x-pairing-token") or "").strip():
+                try:
+                    _check_pairing_rate_limit(_client_ip(request))
+                except HTTPException as exc:
+                    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            else:
+                try:
+                    await run_in_threadpool(check_auth, request)
+                except HTTPException as exc:
+                    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+    response.headers["Content-Security-Policy"] = _CSP_HEADER
     return response

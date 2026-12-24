@@ -234,6 +234,27 @@ def init_db() -> None:
             conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_stage TEXT NOT NULL DEFAULT '';")
         if "progress_detail" not in jq_cols:
             conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_detail TEXT NOT NULL DEFAULT '';")
+        with contextlib.suppress(sqlite3.IntegrityError):
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_lb_warmup_one_active "
+                "ON lb_warmup_jobs(username) WHERE status IN ('queued', 'running');"
+            )
+        gli_cols = {r["name"] for r in conn.execute("PRAGMA table_info(global_library_index)").fetchall()}
+        if "username" not in gli_cols:
+            conn.execute("ALTER TABLE global_library_index ADD COLUMN username TEXT NOT NULL DEFAULT '';")
+        if "music_root" not in gli_cols:
+            conn.execute("ALTER TABLE global_library_index ADD COLUMN music_root TEXT NOT NULL DEFAULT '';")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_global_user_norm ON global_library_index(username, norm);")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS job_files ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "job_id TEXT NOT NULL, "
+            "username TEXT NOT NULL, "
+            "file_path TEXT NOT NULL, "
+            "created_at REAL NOT NULL DEFAULT 0.0, "
+            "UNIQUE(job_id, file_path));"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_job_files_job ON job_files(job_id);")
     finally:
         conn.close()
 
@@ -257,6 +278,36 @@ def set_setting(key: str, value: str, *, conn: sqlite3.Connection | None = None)
         return
     with db_tx() as tx_conn:
         tx_conn.execute(sql, (key, value))
+
+
+def get_system_nd_creds() -> tuple[str, str, str]:
+    """Returns (nd_user, nd_token, nd_salt) from SQLite app_settings, falling back to .env."""
+    sys_u = get_setting("system_nd_user", "").strip()
+    sys_t_enc = get_setting("system_nd_token_enc", "").strip()
+    sys_s_enc = get_setting("system_nd_salt_enc", "").strip()
+    if sys_u and sys_t_enc and sys_s_enc:
+        tok = decrypt_secret(sys_t_enc, "")
+        salt = decrypt_secret(sys_s_enc, "")
+        if tok and salt:
+            return sys_u, tok, salt
+    return env_str("ND_USER", ""), env_str("ND_TOKEN", ""), env_str("ND_SALT", "")
+
+
+def set_system_nd_creds(nd_user: str, nd_token: str, nd_salt: str, *, only_if_unset_or_same: bool = False) -> bool:
+    """Stores system Subsonic scan credentials encrypted in SQLite app_settings."""
+    u = (nd_user or "").strip()
+    if not (u and nd_token and nd_salt):
+        return False
+    with db_tx() as conn:
+        if only_if_unset_or_same:
+            row = conn.execute("SELECT value FROM app_settings WHERE key='system_nd_user'").fetchone()
+            cur_u = str(row["value"]).strip() if row else ""
+            if cur_u and cur_u != u:
+                return False
+        set_setting("system_nd_user", u, conn=conn)
+        set_setting("system_nd_token_enc", encrypt_secret(nd_token, ""), conn=conn)
+        set_setting("system_nd_salt_enc", encrypt_secret(nd_salt, ""), conn=conn)
+    return True
 
 
 def ensure_user(
@@ -616,9 +667,20 @@ def register_managed_file(
     mpath = normalize_managed_path(file_path)
     size = file_path.stat().st_size if (file_path.exists() and not file_path.is_symlink()) else 0
     with db_tx() as conn:
+        existing = conn.execute(
+            "SELECT username FROM managed_files WHERE file_path=?",
+            (mpath,),
+        ).fetchone()
+        if existing and str(existing["username"]) != username:
+            log_msg(
+                f"Blocked managed_files owner reassignment for '{mpath}' (existing={existing['username']}, requested={username})",
+                level="WARN",
+                user=username,
+            )
+            return
         conn.execute(
             "INSERT INTO managed_files(username, file_path, target_path, norm, size_bytes, source_provider, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(file_path) DO UPDATE SET username=excluded.username, target_path=excluded.target_path, norm=excluded.norm, size_bytes=excluded.size_bytes",
+            "ON CONFLICT(file_path) DO UPDATE SET target_path=excluded.target_path, norm=excluded.norm, size_bytes=excluded.size_bytes",
             (username, mpath, target_path, norm, size, provider, time.time()),
         )
 
@@ -792,13 +854,51 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
                     safe_jdir = jr
 
         if st in ("ready", "downloading"):
-            exp = float(res.get("ticket_exp") or 0.0)
-            zp = str(res.get("zip_path") or "").strip()
-            missing_file = bool(zp) and not Path(zp).is_file()
-            if (exp and now > exp) or missing_file:
-                if safe_jdir and safe_jdir.exists():
-                    shutil.rmtree(safe_jdir, ignore_errors=True)
-                finish_job(job_id, "expired", result={"status": "expired"}, error="ZIP expired")
+            parts = res.get("parts")
+            if isinstance(parts, list) and parts:
+                changed = False
+                alive_count = 0
+                downloaded_count = 0
+                for pt in parts:
+                    if not isinstance(pt, dict):
+                        continue
+                    zp_s = str(pt.get("zip_path") or "").strip()
+                    p_exp = float(pt.get("ticket_exp") or 0.0)
+                    p_done = bool(pt.get("downloaded"))
+                    zp_obj = Path(zp_s) if zp_s else None
+                    file_exists = bool(zp_obj and zp_obj.is_file())
+                    if p_done:
+                        downloaded_count += 1
+                    if not file_exists or (p_exp and now > p_exp):
+                        if file_exists and safe_jdir and zp_obj is not None:
+                            with contextlib.suppress(Exception):
+                                if zp_obj.resolve().is_relative_to(safe_jdir):
+                                    zp_obj.unlink(missing_ok=True)
+                        if not pt.get("expired"):
+                            pt["expired"] = True
+                            pt.pop("ticket", None)
+                            changed = True
+                    else:
+                        alive_count += 1
+                if alive_count == 0:
+                    if safe_jdir and safe_jdir.exists():
+                        shutil.rmtree(safe_jdir, ignore_errors=True)
+                    final_st = "downloaded" if downloaded_count >= len(parts) else "expired"
+                    finish_job(job_id, final_st, result={"status": final_st, "parts": []}, error="" if final_st == "downloaded" else "ZIP expired")
+                elif changed:
+                    with db_tx() as wconn:
+                        wconn.execute(
+                            "UPDATE jobs_queue SET result_json=? WHERE job_id=?",
+                            (json.dumps(res, ensure_ascii=False), job_id),
+                        )
+            else:
+                exp = float(res.get("ticket_exp") or 0.0)
+                zp = str(res.get("zip_path") or "").strip()
+                missing_file = bool(zp) and not Path(zp).is_file()
+                if (exp and now > exp) or missing_file:
+                    if safe_jdir and safe_jdir.exists():
+                        shutil.rmtree(safe_jdir, ignore_errors=True)
+                    finish_job(job_id, "expired", result={"status": "expired"}, error="ZIP expired")
         else:
             if safe_jdir and safe_jdir.exists():
                 shutil.rmtree(safe_jdir, ignore_errors=True)
@@ -814,10 +914,27 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
                     )
 
 
+TERMINAL_JOB_STATUSES = (
+    "done",
+    "done_scan_failed",
+    "done_partial_error",
+    "done_no_tracks",
+    "skipped_lock_busy",
+    "skipped_busy",
+    "partial_error",
+    "error",
+    "awaiting_lossy_confirm",
+    "cancelled",
+    "expired",
+    "downloaded",
+    "interrupted",
+)
+
+
 def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None = None) -> int:
     hours = env_int("JOBS_RETENTION_HOURS", 168) if retention_hours is None else retention_hours
     keep_max = env_int("JOBS_MAX_HISTORY", 500) if max_history is None else max_history
-    terminal = ("done", "done_scan_failed", "error", "cancelled", "expired", "downloaded", "interrupted")
+    terminal = TERMINAL_JOB_STATUSES
     placeholders = ",".join("?" for _ in terminal)
     deleted = 0
     with db_tx() as conn:
@@ -828,6 +945,11 @@ def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None
                 (*terminal, cutoff),
             )
             deleted += cur.rowcount or 0
+            cur_w = conn.execute(
+                f"DELETE FROM lb_warmup_jobs WHERE status IN ({placeholders}) AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
+                (*terminal, cutoff),
+            )
+            deleted += cur_w.rowcount or 0
         if keep_max > 0:
             cur2 = conn.execute(
                 f"""
@@ -840,6 +962,17 @@ def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None
                 (*terminal, keep_max),
             )
             deleted += cur2.rowcount or 0
+            cur_w2 = conn.execute(
+                f"""
+                DELETE FROM lb_warmup_jobs
+                WHERE status IN ({placeholders})
+                  AND job_id NOT IN (
+                      SELECT job_id FROM lb_warmup_jobs ORDER BY created_at DESC LIMIT ?
+                  )
+                """,
+                (*terminal, keep_max),
+            )
+            deleted += cur_w2.rowcount or 0
     return deleted
 
 
@@ -1285,3 +1418,84 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
             "any": bool(c_tot or c_art or c_loc),
         },
     }
+
+
+def record_job_files(job_id: str, username: str, paths: list[Path | str]) -> None:
+    if not job_id or not paths:
+        return
+    now = time.time()
+    rows = []
+    for p in paths:
+        if not p:
+            continue
+        fp = Path(p)
+        mpath = normalize_managed_path(fp)
+        rows.append((job_id, username, mpath, now))
+    if not rows:
+        return
+    with contextlib.suppress(Exception):
+        with db_tx() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO job_files(job_id, username, file_path, created_at) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+
+
+def list_job_files(job_id: str) -> list[str]:
+    if not job_id:
+        return []
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT file_path FROM job_files WHERE job_id=? ORDER BY id ASC",
+            (job_id,),
+        ).fetchall()
+        return [str(r["file_path"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def count_job_files(job_id: str) -> int:
+    if not job_id:
+        return 0
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT COUNT(*) AS c FROM job_files WHERE job_id=?", (job_id,)).fetchone()
+        return int(row["c"]) if row else 0
+    finally:
+        conn.close()
+
+
+def delete_job_files(job_id: str, allowed_roots: list[Path]) -> tuple[int, int]:
+    """Deletes only regular non-symlink files recorded for job_id inside allowed_roots. Returns (deleted, skipped)."""
+    paths = list_job_files(job_id)
+    if not paths:
+        return 0, 0
+    roots = [r.resolve() for r in allowed_roots if r]
+    deleted = 0
+    skipped = 0
+    parent_dirs: set[Path] = set()
+    for p_str in paths:
+        fp = Path(p_str)
+        try:
+            if fp.is_symlink() or not fp.exists() or not fp.is_file():
+                skipped += 1
+                continue
+            rp = fp.resolve(strict=True)
+            if not any(rp.is_relative_to(rt) and rp != rt for rt in roots):
+                skipped += 1
+                continue
+            parent_dirs.add(rp.parent)
+            rp.unlink()
+            deleted += 1
+        except OSError:
+            skipped += 1
+    # Remove empty subdirectories created inside allowed roots
+    for d in sorted(parent_dirs, key=lambda x: len(x.parts), reverse=True):
+        with contextlib.suppress(OSError):
+            if d not in roots and any(d.is_relative_to(rt) for rt in roots) and d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+    with contextlib.suppress(Exception):
+        with db_tx() as conn:
+            conn.execute("DELETE FROM job_files WHERE job_id=?", (job_id,))
+    return deleted, skipped

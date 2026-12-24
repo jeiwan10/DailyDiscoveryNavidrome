@@ -221,10 +221,133 @@ def safe_username(username: str) -> str:
     return f"{slug}_{digest}"
 
 
+def hashed_user_dir_name(username: str) -> str:
+    """Collision-free ASCII directory name derived solely from SHA-256 of exact username."""
+    digest = hashlib.sha256((username or "").encode("utf-8")).hexdigest()[:24]
+    return f"u_{digest}"
+
+
+def _write_dir_owner_marker(user_dir: Path, username: str) -> None:
+    marker = user_dir / ".owner"
+    fd, tmp_name = tempfile.mkstemp(prefix=".owner_", dir=str(user_dir))
+    tmp_p = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((username or "").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, marker)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_p.unlink(missing_ok=True)
+        raise
+
+
+def _read_dir_owner_marker(user_dir: Path) -> str | None:
+    marker = user_dir / ".owner"
+    if not marker.is_file():
+        return None
+    try:
+        return marker.read_text(encoding="utf-8", errors="strict")
+    except Exception:
+        return None
+
+
+def _count_db_users_for_legacy_dir(target_dir_name: str) -> list[str]:
+    from discovery_modules.config import DB_FILE
+    import sqlite3
+    if not DB_FILE.is_file():
+        return []
+    matches: list[str] = []
+    try:
+        conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute("SELECT username FROM users").fetchall()
+            for r in rows:
+                u = str(r[0])
+                if safe_username(u) == target_dir_name or (legacy_safe_username(u) == target_dir_name and legacy_safe_username(u) != "default"):
+                    matches.append(u)
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    return matches
+
+
 def get_user_state_dir(username: str) -> Path:
+    raw_user = (username or "").strip()
+    if not raw_user:
+        raise ValueError("username must not be empty")
     base = (STATE_DIR / "users").resolve()
     base.mkdir(parents=True, exist_ok=True)
-    user_dir = (base / safe_username(username)).resolve()
+    user_dir = (base / hashed_user_dir_name(raw_user)).resolve()
     user_dir.relative_to(base)
-    user_dir.mkdir(parents=True, exist_ok=True)
-    return user_dir
+
+    if user_dir.is_dir():
+        owner = _read_dir_owner_marker(user_dir)
+        if owner is not None and owner != raw_user:
+            raise RuntimeError(f"State directory ownership conflict for user '{raw_user}'")
+        if owner is None:
+            _write_dir_owner_marker(user_dir, raw_user)
+        return user_dir
+
+    lock_path = base / ".user_dir_mig.lock"
+    lf = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if user_dir.is_dir():
+            owner = _read_dir_owner_marker(user_dir)
+            if owner is not None and owner != raw_user:
+                raise RuntimeError(f"State directory ownership conflict for user '{raw_user}'")
+            if owner is None:
+                _write_dir_owner_marker(user_dir, raw_user)
+            return user_dir
+
+        legacy_candidates: list[Path] = []
+        for cand_name in (safe_username(raw_user), legacy_safe_username(raw_user)):
+            if not cand_name or cand_name == hashed_user_dir_name(raw_user):
+                continue
+            if cand_name == "default" and raw_user != "default":
+                continue
+            cand = (base / cand_name).resolve()
+            with contextlib.suppress(ValueError):
+                cand.relative_to(base)
+                if cand.is_dir() and not cand.is_symlink() and cand not in legacy_candidates:
+                    legacy_candidates.append(cand)
+
+        migrated = False
+        for cand in legacy_candidates:
+            cand_owner = _read_dir_owner_marker(cand)
+            if cand_owner is not None and cand_owner != raw_user:
+                continue
+            if cand_owner is None:
+                claimants = _count_db_users_for_legacy_dir(cand.name)
+                if len(claimants) > 1:
+                    with contextlib.suppress(Exception):
+                        from discovery_modules.logger import log_msg
+                        log_msg(
+                            f"Refusing ambiguous state dir migration for '{cand.name}' (multiple users match); creating fresh directory",
+                            level="ERROR",
+                            user=raw_user,
+                        )
+                    continue
+            try:
+                os.replace(cand, user_dir)
+                _write_dir_owner_marker(user_dir, raw_user)
+                migrated = True
+                break
+            except OSError:
+                continue
+
+        if not migrated:
+            user_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(user_dir, 0o750)
+            _write_dir_owner_marker(user_dir, raw_user)
+        return user_dir
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            lf.close()

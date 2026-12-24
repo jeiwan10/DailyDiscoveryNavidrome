@@ -1,161 +1,244 @@
 <div align="center">
 
-<!-- Custom Logo / Banner Placeholder (600x100 PNG) -->
 <p>
   <img src="docs/banner.png" alt="Daily Discovery for Navidrome" width="600" height="100">
 </p>
 
 # Daily Discovery for Navidrome 🎵
 
-**A self-hosted Spotify Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and optional pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
+**A self-hosted Spotify Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
 
 <p>
   <a href="docs/DOCUMENTATION_EN.md"><img src="https://img.shields.io/badge/Docs-English-a8c7fa?style=flat-square&labelColor=f3f6fc" alt="English Docs"></a>
   <a href="#-русская-версия"><img src="https://img.shields.io/badge/Русский-в_этом_файле-c2e7ff?style=flat-square&labelColor=f3f6fc" alt="Russian Version"></a>
   <a href="docs/DOCUMENTATION_RU.md"><img src="https://img.shields.io/badge/Документация-RU-d3e3fd?style=flat-square&labelColor=f3f6fc" alt="Документация RU"></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-HKDF--SHA256_%2B_%2Fdev%2Fshm-d6eadf?style=flat-square&labelColor=f3f6fc" alt="Security"></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-Strict_CSP_%2B_HKDF--SHA256-d6eadf?style=flat-square&labelColor=f3f6fc" alt="Security"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-eac4d5?style=flat-square&labelColor=f3f6fc" alt="License"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-fde2e4?style=flat-square&labelColor=f3f6fc" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/FastAPI_%2B_SQLite_WAL-e2ece9?style=flat-square&labelColor=f3f6fc" alt="FastAPI + SQLite WAL">
   <img src="https://img.shields.io/badge/UI_Themes-5_Responsive-cddafd?style=flat-square&labelColor=f3f6fc" alt="5 Themes">
 </p>
 
-[🇬🇧 English](#what-it-does) • [🇷🇺 Русская версия](#-русская-версия) • [📘 Architecture EN](docs/DOCUMENTATION_EN.md) • [📘 Архитектура RU](docs/DOCUMENTATION_RU.md) • [🔐 Security Policy](SECURITY.md)
+[🇬🇧 English](#what-it-does-in-plain-words) • [🇷🇺 Русская версия](#-русская-версия) • [📘 Technical Docs EN](docs/DOCUMENTATION_EN.md) • [📘 Техническая документация RU](docs/DOCUMENTATION_RU.md) • [🔐 Security Policy](SECURITY.md)
 
 </div>
 
 > [!NOTE]
-> **🤖 AI / Vibe-Coding Disclaimer:** This project was generated with AI assistance (vibe-coded), thoroughly reviewed, debugged, and tested by a human on a live server. It runs reliably in production; keep backups (`--restore` is built in) and review settings before deploying.
+> **🤖 Human & AI Co-Engineering Disclaimer:** This project was originally designed with AI assistance and thoroughly audited, hardened, refined, and verified in production Linux environments by human engineers. Always keep backups (`--restore` with optional AES-256-CBC passphrase encryption is built into `install.sh`).
 
 > [!WARNING]
-> **⚖️ Legal & Service Terms Notice:** Daily Discovery is **NOT** a DRM circumvention tool, protection bypass utility, or Terms-of-Service violator. It is a self-hosted playlist and library orchestration portal with optional adapters for external tools (`yadal`, `yamdl`, `gamdl`). Connecting external services via third-party clients **may violate** their Terms of Service or applicable local laws and may lead to token revocation, rate limits, device-limit locks (Apple), or account suspension (including linked Yandex ID / Apple Account services). **Where possible**, consider using separate/secondary accounts. See [SECURITY.md](SECURITY.md).
+> **⚖️ Legal & Service Terms Notice:** Daily Discovery is **NOT** a DRM circumvention tool, protection bypass utility, or Terms-of-Service violator. It is a self-hosted media orchestration hub for Navidrome with optional adapters for external utilities (`yadal`, `yamdl`, `gamdl`, and optional `yamdl_native` plugin). Connecting third-party streaming services **may violate** their Terms of Service and could cause token revocation or account restrictions. **Where possible**, use secondary accounts. See [SECURITY.md](SECURITY.md).
 
 ---
 
-## ✨ What It Does
+## 🌟 What It Does in Plain Words
 
-1. **Automated Rotating Discovery Playlists (`Daily Discovery 1..3`) & Weekly Sync**:
-   - Configurable **per user** right in the Web UI (tracks count, max tracks per artist, and centered **Own Library / Recommendations** slider with server-side non-destructive admin limits) + **`LB Weekly Exploration`** and **`LB Weekly Jams`** (`search3` strict matching).
-   - **Two-level library & playlist protection:** files inside `DailyDiscovery` are tracked in SQLite `managed_files` (`1775` permissions), and generated playlists are bound strictly by **`playlist_state.playlist_id` + Subsonic `owner == username`** (explicit `public=false` on creation — never overwrites unrelated user or shared playlists by name!).
-   - Starred tracks move to `Various`; unstarred tracks expire after `RETENTION_DAYS` or FIFO-evict by `quota_gb` (`0` = unlimited), guarded against incomplete `search3` scans and active `getNowPlaying` playback.
-2. **Configurable MusicBrainz/ListenBrainz Cache Prefetcher**:
-   - Global interval (default **12 hours**, editable by Admin in `#tab-admin`, counts only after a completely successful run across all active users) + manual **`Run Now (--force)`** button, smart backoff on transient outages, and automatic immediate first-time prefetch when a user activates recommendations.
-3. **Standalone Downloaders-Only Mode (`--downloaders-only`) & Upgrade (`--activate-navidrome`)**:
-   - Run **without** Navidrome or ListenBrainz using built-in `scrypt` + SHA-256 session auth (`install.sh --downloaders-only`). Upgrade to full Navidrome SSO anytime (`--update --activate-navidrome`) with automatic HKDF session re-encryption.
-4. **Dedicated Media Downloader Window, Single-Service Search & Isolated LB Warm-Up**:
-   - Separate window in **Retro XP** and dedicated column block in modern themes, with a collapsible **Advanced: Search in service** table (`| Artist - Album - Track | Year | Link | Download |`), direct/folder/ZIP downloads, and an isolated **ListenBrainz Warm-Up** thread (`.m3u/.m3u8/.txt/.csv/.json`, text list, or Favorites from Navidrome/TIDAL/Yandex).
-5. **Unified Persistent Progress & Cross-Device Sync**:
-   - Live progress bars in SQLite for **all** queues (`discovery_run`, `provider_download`/ZIP, `nextcloud_scan`, `lb_warmup`, and storage setup) — start on desktop and pick up seamlessly on mobile or after reload.
+Daily Discovery brings automated discovery playlists to your self-hosted Navidrome server:
+1. **Understands your taste:** Connects to **ListenBrainz** and uses Collaborative Filtering to discover tracks matching your listening habits.
+2. **Reuses what you already have:** If recommended songs exist in your library, they are instantly linked via hardlinks or symlinks without redownloading.
+3. **Pulls missing recommendations:** Missing tracks are downloaded via authenticated lossless adapters (**TIDAL**, **Yandex Music**, **Apple Music**) directly into your `DailyDiscovery` directory.
+4. **Builds rotating playlists:** Automatically updates three rotating discovery slots (`Daily Discovery 1..3`) plus weekly playlists (`LB Weekly Exploration`, `LB Weekly Jams`).
+5. **Smart feedback loop:**
+   - Star a track in Navidrome (heart icon) — Daily Discovery automatically moves it to your permanent `Various` collection.
+   - Leave it unstarred — it expires after retention days or gets evicted FIFO when your personal storage quota is reached.
+6. **Nextcloud integration:** Optional automated `occ files:scan` ensures all changes show up in your Nextcloud instance immediately.
+
+---
+
+<details>
+<summary><b>📋 What to Prepare Before Installation (Checklist & Requirements)</b></summary>
+
+| Requirement | Full Mode (`APP_MODE="full"`) | Standalone Mode (`--downloaders-only`) | Details & How to Configure |
+|---|:---:|:---:|---|
+| **Linux OS** | Required (Debian 12+, Ubuntu 22.04+, Arch, Fedora) | Required | Root privileges (`sudo`) via SSH or console |
+| **Navidrome Server** | Required | Not required | Existing Navidrome installation (systemd unit or Docker container) |
+| **Navidrome Admin** | Required | Not required | User and password used in RAM once to generate Subsonic API token & salt |
+| **ListenBrainz Account** | Required for recommendations | Not required | Free account at [listenbrainz.org](https://listenbrainz.org/) -> Profile -> User Token |
+| **Music Directory** | Required (e.g. `/srv/music`) | Required | Target directory on disk set to `1775` permissions |
+| **TIDAL Account** | Optional | Optional | For FLAC / Hi-Res downloads via official PKCE OAuth (`yadal`) |
+| **Yandex Music Account** | Optional | Optional | For FLAC / MP3 downloads via official Device Flow (`yamdl` / `yamdl_native`) |
+| **Apple Music Account** | Optional | Optional | For ALAC / AAC downloads via direct API or local `apple-auth.json` pairing (`gamdl`) |
+| **Nextcloud (occ)** | Optional | Optional | If your music directory is hosted inside Nextcloud (e.g. `php /var/www/nextcloud/occ`) |
+
+</details>
+
+---
+
+## 🚀 Quick Installation
+
+```bash
+git clone https://github.com/jeiwan10/DailyDiscoveryNavidrome.git
+cd DailyDiscoveryNavidrome
+
+# Full Mode: Navidrome SSO + ListenBrainz + Rotations + Downloaders
+sudo bash install.sh
+
+# Or Standalone Mode: Downloader portal, catalog search, ZIP downloads & Nextcloud only
+# sudo bash install.sh --downloaders-only
+```
+
+The interactive installer guides you through:
+1. Interface language selection (**en** or **ru**).
+2. Unprivileged service user selection (e.g. `navidrome` or `www-data`).
+3. Connecting Navidrome Subsonic credentials and ListenBrainz token.
+4. Setting up downloaders with integrity verification (`SHA256SUMS`).
+5. Configuring the Nginx reverse proxy block with strict **Content-Security-Policy (CSP)** and rate limits.
+
+---
+
+<details>
+<summary><b>🖥️ User Interface Overview & Every Button Explained</b></summary>
+
+### Desktop & Taskbar Shortcuts
+- **Nextcloud / Navidrome / Streaming links:** Direct shortcuts to your cloud, player, and music providers.
+- **Guide:** Opens this comprehensive user manual in an integrated modal window across all 5 themes.
+- **(?) Help Tooltips:** Hover on desktop (or tap on mobile) on any `(?)` button to see an explanation of that setting.
+
+---
+
+### Tab 1: Control
+- **Discovery Status & Quota:** Shows real-time disk consumption, active quota bar, and API integration badges.
+- **Playlist parameters (Collapsible):**
+  - `Tracks per playlist`: Target number of songs per playlist (default: 150).
+  - `Max per artist`: Maximum tracks from the same artist (0 = unlimited).
+  - `Own / Recs ratio`: Centered slider controlling the balance between familiar library tracks and new discoveries.
+  - `Save parameters`: Saves your custom settings (clamped non-destructively to server admin limits).
+- **Playlist Action Buttons:**
+  - `Rebuild playlist`: Rotates the oldest idle playlist slot (1, 2, or 3) in the background.
+  - `Initialize all 3 (--init)`: Generates all three discovery playlists from scratch.
+  - `Preview (--dry-run)`: Simulates playlist rotation and logs decisions without modifying files.
+  - `Rebuild (local only)`: Rebuilds playlists strictly from existing library files without downloading new tracks.
+- **Nextcloud Scan:** Triggers asynchronous `occ files:scan` for `all`, `music`, `Various`, `Various Albums`, or `DailyDiscovery`.
+- **Active Tasks & Queues:** Live task cards showing queue position, percentage bar, stage detail, and cancellation buttons.
+
+---
+
+### Tab 2: Profile & Storage
+- **ListenBrainz User & Token:** Connects your personal ListenBrainz profile for recommendations.
+- **Downloader priority:** Comma-separated provider fallback order (e.g. `yadal,yamdl,gamdl`).
+- **Sync Weekly Exploration/Jams:** Automatically creates and updates ListenBrainz weekly playlists matching your library.
+- **Recommendation Service Activation:**
+  - `Activate Recommendation Service`: Prepares `DailyDiscovery`, `Various`, and `Various Albums` inside your library (`1775` sticky bit) with two-level protection.
+  - `Stop Recommendations`: Pauses automated rotations while keeping all your files completely intact.
+- **Change Local Password (Standalone Mode):** Allows changing your local account password.
+- **Storage Folders (Admin):** Configure absolute root paths and Nextcloud OCC profile presets.
+
+---
+
+### Tab 3: LB Warm-Up
+An isolated background engine that teaches ListenBrainz your music taste without blocking downloads:
+- **Import Track List:** Paste any text list (`Artist - Title` or `Artist - Album - Title`).
+- **Upload Playlist File:** Upload `.m3u`, `.m3u8`, `.txt`, `.csv`, or `.json` playlists (up to 5 MB).
+- **Import Favorites (Liked Tracks):** One-click import of liked songs directly from **Navidrome**, **TIDAL**, or **Yandex Music**.
+
+---
+
+### Tab 4: Downloaders Auth
+All credentials are encrypted per user with HKDF-SHA256 and stored in `state/users/<user>/`:
+- **TIDAL (yadal):** Interactive PKCE OAuth login. Click `Start TIDAL PKCE Auth`, sign in on the official TIDAL page, and submit the redirect URL.
+- **Yandex Music (yamdl):** Official Device Flow. Click `Start Yandex Device Auth`, visit `ya.ru/device`, and enter the displayed 6-character code.
+  - *Optional Proxy:* Expand the proxy block to configure personal `http://`, `https://`, or `socks5://` proxy for Yandex Music.
+- **Apple Music (gamdl):**
+  - *Option B (Direct API):* Sign in with Apple ID and password (2FA code prompted in UI, processed in server RAM only).
+  - *Option A (Local PC import):* Generate a one-time pairing command to log in on your own PC, then import `apple-auth.json`.
+  - *Verify session:* Tests your saved session and checks active subscription status.
+
+---
+
+### Window 2: Media Downloader & Search
+- **Advanced: Search in service:**
+  - Select service (**TIDAL**, **Yandex Music**, **Apple Music**), choose **Track** or **Album**, type query, and search.
+  - Click **Download** on any result to pre-fill the form and start downloading immediately.
+- **Direct Download Form:**
+  - `Provider`: Auto-detected from URL, or manually selected.
+  - `URL or ID`: Paste album/track link from TIDAL, Yandex, Apple Music, or enter `isrc:...`.
+  - `Folder (optional)`: Custom subfolder name inside your destination.
+  - `Destination`: Choose `Various`, `Various Albums`, `music`, or `Download ZIP`.
+- **Multipart ZIP Archives:** Large downloads are automatically split into manageable parts (e.g. 1.8 GB). Each part can be downloaded with a single click via secure temporary cookies and cleaned up afterwards with `Delete archive`.
+- **Safe Task Cancellation:** Stopping an active download gives you the option to keep or delete partially downloaded files.
+
+---
+
+### Window 3: Execution Log
+Live server log viewer with UTC to local timezone conversion, level filtering (ALL, DEBUG, ERROR), user log isolation, and one-click copy or download.
+
+</details>
+
+---
+
+<details>
+<summary><b>⚙️ Admin Panel Overview & Server Management</b></summary>
+
+The **Admin** tab is available exclusively to administrators:
+- **Diagnostics & Debug Mode:** Toggle verbose runtime logging and run environmental checks (`systemctl`, `journalctl`, lock statuses).
+- **Global Playlist Limits:** Set server-wide non-destructive boundaries for users:
+  - `Max tracks per playlist`: Upper limit on playlist track count.
+  - `Max per artist`: Upper limit on tracks per artist.
+  - `Max new/recs share (%)`: Ceiling on the recommendations share to guarantee minimum own-library representation.
+- **Cache Prefetcher:**
+  - `Full run interval`: Interval in hours (`1..168`, default 12h) between complete MusicBrainz cache prefetch cycles across all users.
+  - `Run Now (--force)`: Triggers immediate non-blocking prefetch run.
+- **Global Server Nextcloud OCC:** Set default system `occ` command and define named presets (e.g. `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
+- **Users, SSO, Quotas & Storage:** Manage user quotas, enable/disable SSO, and review individual disk usage.
+- **Local Administrator (Downloaders-Only Mode):** Standalone mode operates as a single-admin appliance (Variant 2). To use multiple users and playlists, upgrade to Navidrome mode via `sudo bash install.sh --update --activate-navidrome`.
+
+</details>
+
+---
+
+<details>
+<summary><b>🛠️ CLI Management Commands (install.sh)</b></summary>
+
+| Command | Action |
+|---|---|
+| `sudo bash install.sh --check` | Verify systemd units, timer, cron, database integrity, binaries, and listening port |
+| `sudo bash install.sh --dry-run` | Run rotation simulation without writing or deleting any files |
+| `sudo bash install.sh --update` | Fetch latest release, prompt for backup passphrase, update, verify dependencies, reload |
+| `sudo bash install.sh --update --activate-navidrome` | Upgrade standalone deployment to full Navidrome SSO (re-encrypts tokens automatically) |
+| `sudo bash install.sh --reset-admin-password` | Reset local administrator password in `--downloaders-only` mode |
+| `sudo bash install.sh --restore` | Interactive restore from saved snapshots (supports `.tar.gz.enc`, `.tar.gz`, and legacy dirs) |
+| `sudo bash install.sh --reniew-session` | Interactive CLI TIDAL PKCE login (encrypts session to `yadal_session.enc`) |
+| `sudo bash install.sh --lang ru` | Switch interface and log language (`en` or `ru`) |
+| `sudo bash install.sh --remove` | Cleanly uninstall app and units (never deletes music files or backups) |
+
+</details>
 
 ---
 
 ## ⚖️ Mode & Provider Comparison
 
 | Feature / Aspect | Full Mode (`APP_MODE=full`) | Downloaders-Only (`--downloaders-only`) |
-|---|---|---|
-| **Authentication** | Navidrome SSO + Subsonic MD5(pass+salt) | Built-in local `scrypt` + SHA-256 sessions |
-| **Playlists (`Daily Discovery 1..3`, Weekly)** | ✅ Enabled (per-user params + admin limits) | ➖ Disabled (`daily_discovery.py` exits `0`) |
-| **ListenBrainz Warm-Up & MB Prefetch** | ✅ Enabled (isolated worker + 12h cycle) | ➖ Disabled (`mb_prefetch.py` exits `0`) |
-| **Downloader, Search & ZIP Archives** | ✅ Enabled | ✅ Enabled |
+|---|:---:|:---:|
+| **Authentication** | Navidrome SSO + Subsonic MD5(pass+salt) | Built-in local `scrypt` + SHA-256 sessions (Single Admin) |
+| **Playlists (`Daily Discovery 1..3`, Weekly)** | ✅ Enabled (per-user parameters + admin limits) | ➖ Disabled |
+| **ListenBrainz Warm-Up & MB Prefetch** | ✅ Enabled (isolated worker + 12h cycle) | ➖ Disabled |
+| **Downloader, Search & Multipart ZIP** | ✅ Enabled | ✅ Enabled |
 | **Storage Setup (`1775`) & Nextcloud `occ`** | ✅ Enabled | ✅ Enabled |
 | **Upgrade Path** | — | ✅ `install.sh --update --activate-navidrome` |
 
 | Provider | Auth Method | Web Search | LB Favorites Import | Lossless | Key Security / ToS Notes |
 |---|---|---|---|---|---|
-| **TIDAL (`yadal`)** | PKCE OAuth (`pty`) | ✅ TIDAL API | ✅ Favorites API | ✅ FLAC / Hi-Res | `yadal_session.enc` in `/dev/shm`; no hardcoded `TIDAL_TOKEN` |
-| **Yandex Music (`yamdl`)** | OAuth Device Flow | ✅ `yandex-music-api` | ✅ Liked Tracks | ✅ FLAC / MP3 | `--token` visible in `/proc/<pid>/cmdline` while running; linked **Yandex ID** risk |
-| **Apple Music (`gamdl`)** | Direct API (RAM) or local `apple-auth.json` import | ✅ iTunes Search API | ➖ Upload playlist file | ✅ ALAC / AAC | Highest account/device-limit risk; prefer local `apple-auth.json` import |
+| **TIDAL (`yadal`)** | PKCE OAuth (`pty`) | ✅ TIDAL API | ✅ Favorites API | ✅ FLAC / Hi-Res | Session encrypted in RAM (`/dev/shm`); no hardcoded `TIDAL_TOKEN` |
+| **Yandex Music (`yamdl` / `yamdl_native`)** | OAuth Device Flow | ✅ `yandex-music-api` | ✅ Liked Tracks | ✅ FLAC / MP3 | Optional `yamdl_native` plugin downloads in RAM without `--token` in `/proc`; optional HTTP/SOCKS5 proxy |
+| **Apple Music (`gamdl`)** | Direct API (RAM) or local `apple-auth.json` | ✅ iTunes Search API | ➖ Upload playlist file | ✅ ALAC / AAC | Paced download (`--concurrent-downloads 1`); prefer local `apple-auth.json` pairing |
 
 ---
 
-## 🎨 5 Responsive UI Themes (Screenshots)
+## 🎨 5 Responsive UI Themes
 
-All themes persist **per user** in SQLite (`users.ui_theme`) and display the **version + GitHub commit SHA** in the footer/drawer.
+All themes persist **per user** in SQLite (`users.ui_theme`) and display the **version + commit SHA** in the footer and drawer.
 
-<details>
-<summary><b>🖥️ 1. Retro XP — Classic Floating Windows</b></summary>
-
-Draggable, minimizable floating windows (`Control`, `Downloader & Search`, `Logs`) with locked desktop wallpaper, desktop shortcuts, and classic bottom taskbar.
-
-| Desktop | Mobile |
-|---|---|
-| ![Retro XP Desktop](docs/screenshots/retro_desktop.png) | ![Retro XP Mobile](docs/screenshots/retro_mobile.png) |
-
-</details>
-
-<details>
-<summary><b>☀️ 2. Material Light — Material You (M3)</b></summary>
-
-Material 3 design tokens, tonal cards (`elevation: 0`), outlined text fields, `8px` status chips, pill buttons, 2-column desktop layout (`Control` left | `Downloader` + `Logs` right), natural page scroll, and mobile slide-out drawer.
-
-| Desktop | Mobile |
-|---|---|
-| ![Material Light Desktop](docs/screenshots/material_light_desktop.png) | ![Material Light Mobile](docs/screenshots/material_light_mobile.png) |
-
-</details>
-
-<details>
-<summary><b>🌙 3. Material Dark — Material You (M3 Tonal Elevation)</b></summary>
-
-Dark Material 3 palette where higher surfaces gain lightness instead of drop shadows, paired with the same 2-column desktop layout, scroll chaining, and mobile navigation drawer.
-
-| Desktop | Mobile |
-|---|---|
-| ![Material Dark Desktop](docs/screenshots/material_dark_desktop.png) | ![Material Dark Mobile](docs/screenshots/material_dark_mobile.png) |
-
-</details>
-
-<details>
-<summary><b>🪟 4. Metro Light — Windows Phone / Windows 8 Hub</b></summary>
-
-Flat `0px`-radius typography-first layout in `Segoe UI Light`, panorama tabs, Start-screen shortcut tiles, animated pulsing live tiles, and mobile slide-out drawer.
-
-| Desktop | Mobile |
-|---|---|
-| ![Metro Light Desktop](docs/screenshots/metro_desktop.png) | ![Metro Light Mobile](docs/screenshots/metro_mobile.png) |
-
-</details>
-
-<details>
-<summary><b>💿 5. Y2K / Aero — Loud Kitsch Parody Edition</b></summary>
-
-Early-2000s Winamp + Frutiger Aero parody with animated glossy gradients, `ridge` neon borders, 3D gel buttons, Winamp CRT log box, and compact bottom footer on mobile — fully readable and functional.
-
-| Desktop | Mobile |
-|---|---|
-| ![Y2K Aero Desktop](docs/screenshots/y2k_desktop.png) | ![Y2K Aero Mobile](docs/screenshots/y2k_mobile.png) |
-
-</details>
+- **Retro XP:** Windows XP desktop with floating, draggable, minimizable windows and bottom taskbar.
+- **Material Light:** Clean Google Material You (M3) design tokens, outlined inputs, pill buttons, tonal cards, and 2-column desktop layout.
+- **Material Dark:** Dark Material You palette using tonal elevation, paired with natural scroll chaining.
+- **Metro Light:** Flat typography-first design inspired by Windows Phone and Windows 8. Live status tiles and panorama layout.
+- **Y2K / Aero:** Early-2000s Winamp + Frutiger Aero parody featuring glossy gradients, 3D gel buttons, and CRT log box.
 
 ---
-
-## 🚀 Quick Installation & Management
-
-```bash
-git clone https://github.com/jeiwan10/DailyDiscoveryNavidrome.git
-cd DailyDiscoveryNavidrome
-sudo bash install.sh                     # Full mode (Navidrome SSO + ListenBrainz + Downloaders)
-# sudo bash install.sh --downloaders-only # Standalone mode without Navidrome / ListenBrainz
-```
-
-<details>
-<summary><b>🛠️ Useful CLI Commands (install.sh)</b></summary>
-
-| Command | Action |
-|---|---|
-| `sudo bash install.sh --check` | Check systemd units, timer, cron, SQLite counts, binaries, and port |
-| `sudo bash install.sh --update` | Fetch latest GitHub release, create 3-version backup (separate `.master.key`), update |
-| `sudo bash install.sh --update --activate-navidrome` | Upgrade standalone mode to full Navidrome SSO (migrates & re-encrypts sessions) |
-| `sudo bash install.sh --reset-admin-password` | Reset local admin password in `--downloaders-only` mode |
-| `sudo bash install.sh --restore` | Interactive restore from the 3 saved snapshots |
-| `sudo bash install.sh --reniew-session` | Interactive CLI TIDAL PKCE login (encrypts to `yadal_session.enc`) |
-| `sudo bash install.sh --remove` | Cleanly uninstall app & units (never deletes music or backups) |
-
-</details>
 
 ## 📄 License
-Licensed for **free non-commercial use** under the **PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE).
-Third-party components retain their own licenses: `yadal` (GPL-3.0, [LICENSE-yadal-GPL3.txt](LICENSE-yadal-GPL3.txt), upstream `https://codeberg.org/tomkoid/yadal` commit `683d16b6bd88`), `yandex-music-api` (LGPL-3.0), `yamdl` & `gamdl` (MIT).
+Licensed for **free non-commercial use** under the **PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE).  
+Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/yadal.txt](licenses/yadal.txt), upstream `codeberg.org/tomkoid/yadal` commit `683d16b6bd88`), `yandex-music-api` (LGPL-3.0), `yamdl` and `gamdl` (MIT).
 
 ---
 
@@ -163,27 +246,227 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, [LICENSE-yad
 
 ## 🇷🇺 Русская версия
 
-**Self-hosted аналог Spotify Discover Weekly для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и опциональных адаптеров (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
+<div align="center">
+
+# Daily Discovery для Navidrome 🎵
+
+**Self-hosted аналог Discover Weekly и Release Radar из Spotify для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и подключаемых загрузчиков (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
+
+</div>
 
 > [!NOTE]
-> **🤖 Дисклеймер (AI / Вайбкодинг):** Код проекта сгенерирован с помощью нейросети (вайбкоженное производство), проверен, отлажен и протестирован человеком на живом сервере — всё работает. Перед использованием в продакшене рекомендуется делать бэкапы (в `install.sh` встроены 3 авто-снапшота с отдельным `.master.key` и `--restore`).
+> **🤖 Дисклеймер о совместной разработке:** Проект изначально спроектирован при участии нейросетей и тщательно проверен, доработан, защищён и протестирован инженерами на живых серверах Linux. Рекомендуется делать бэкапы (в `install.sh` встроен механизм `--restore` с опциональным шифрованием AES-256-CBC по паролю).
 
 > [!WARNING]
-> **⚖️ Предупреждение о правилах сервисов:** Daily Discovery **НЕ является** средством обхода DRM, систем защиты или нарушителем пользовательских соглашений (ToS). Это self-hosted оркестратор плейлистов и библиотеки с опциональными адаптерами к сторонним утилитам (`yadal`, `yamdl`, `gamdl`). Подключение внешних сервисов через сторонние клиенты **может нарушать** их правила или применимое законодательство и потенциально привести к отзыву токенов, rate-limit, лимитам устройств (Apple) или блокировке аккаунта (включая связанные сервисы Яндекс ID / Apple Account). **По возможности** используйте отдельные/второстепенные аккаунты. Подробнее — в [SECURITY.md](SECURITY.md).
+> **⚖️ Предупреждение о правилах сервисов:** Daily Discovery **НЕ является** средством обхода DRM, систем защиты или нарушителем правил сервисов. Это self-hosted оркестратор медиатеки Navidrome с опциональными адаптерами к внешним утилитам (`yadal`, `yamdl`, `gamdl` и плагину `yamdl_native`). Использование сторонних клиентов **может нарушать** правила стриминговых платформ и привести к отзыву токенов или ограничениям аккаунта. **По возможности** используйте отдельные аккаунты. Подробнее — в [SECURITY.md](SECURITY.md).
 
-### ✨ Основные возможности
-- **Плейлисты `Daily Discovery 1..3`, `LB Weekly Exploration` и `LB Weekly Jams`:**
-  - Настраиваемые **каждым пользователем** параметры сборки над кнопками плейлистов (кол-во треков, макс. треков на артиста, центрированный слайдер `Своя музыка / Рекомендации`) с неразрушающими глобальными лимитами админа (без искусственных потолков для админа!).
-  - **Двухступенчатая защита файлов и плейлистов:** `managed_files` + `1775` на диске и привязка плейлистов по `playlist_state.playlist_id` + `owner == username` (явный `public=false` при создании — не затирает пользовательские и общие плейлисты по одному имени).
-- **Умное автопополнение кэша MusicBrainz / ListenBrainz:** глобальный интервал в админке (по умолчанию **12 ч**, отсчёт только после полного успеха по всем пользователям), кнопка **`Запустить сейчас (--force)`**, экспоненциальные повторы и мгновенный первый запуск при активации сервиса пользователем.
-- **Автономный режим `--downloaders-only` и переход `--activate-navidrome`:** встроенная локальная аутентификация (`scrypt` + SHA-256 сессии в SQLite) с последующим бесшовным переходом на Navidrome SSO и перешифровкой сессий.
-- **Отдельное окно загрузчика (Retro XP) / блок справа (остальные темы):** сворачиваемый поиск по одному сервису (`| Исполнитель - Альбом - Трек | Год | Ссылка | Скачать |`), скачивание в `music` / `Various` / `Various Albums` / свою папку / `ZIP` и **изолированный прогрев ListenBrainz** (текст, `.m3u/.m3u8/.txt/.csv/.json`, любимое из Navidrome / TIDAL / Яндекс.Музыки).
-- **Единый прогресс всех очередей и задач:** не слетает при перезагрузке, подхватывается между ПК и телефоном.
-- **5 адаптивных тем** (`Retro XP`, `Material Light`, `Material Dark`, `Metro Light`, китч-пародия `Y2K / Aero`), естественный скролл со scroll chaining, мобильное боковое меню (Material/Metro) и компактный подвал (Retro/Y2K), вывод **версии + SHA коммита GitHub**, шифрование `HKDF-SHA256` + `/dev/shm`.
+---
 
-### 📖 Документация
-- 📘 [Полная техническая документация (EN)](docs/DOCUMENTATION_EN.md)
-- 📘 [Полная техническая документация (RU)](docs/DOCUMENTATION_RU.md)
-- 🔐 [Политика безопасности (SECURITY.md)](SECURITY.md)
+## 🌟 Как это работает простыми словами
 
-<div align="right"><a href="#daily-discovery-for-navidrome-">↑ Back to top</a></div>
+Daily Discovery переносит привычный опыт персональных рекомендаций Spotify в ваш личный музыкальный сервер Navidrome:
+1. **Анализирует ваш вкус:** Подключается к **ListenBrainz** и на основе истории ваших прослушиваний строит персональные рекомендации через Collaborative Filtering.
+2. **Использует то, что уже есть:** Если рекомендованные треки уже есть в вашей локальной медиатеке, они мгновенно связываются хардлинками или симлинками без повторного скачивания.
+3. **Скачивает недостающее:** Новые треки автоматически загружаются через авторизованные адаптеры (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) прямо в вашу папку `DailyDiscovery`.
+4. **Формирует ротируемые плейлисты:** Создаёт в Navidrome три сменяющих друг друга плейлиста (`Daily Discovery 1..3`) и еженедельные плейлисты (`LB Weekly Exploration`, `LB Weekly Jams`).
+5. **Поддерживает порядок в библиотеке (обратная связь):**
+   - Песня понравилась? **Поставьте ей лайк в Navidrome** (сердечко) — Daily Discovery автоматически перенесёт файл в постоянную папку `Various`.
+   - Не лайкнули? Файл удалится по истечении срока хранения или при исчерпании личной дисковой квоты.
+6. **Синхронизация с Nextcloud:** Опциональное автоматическое сканирование через `occ files:scan` гарантирует, что все новые и перемещённые треки сразу появятся в Nextcloud.
+
+---
+
+<details>
+<summary><b>📋 Что подготовить перед установкой (Чек-лист и требования)</b></summary>
+
+| Требование | Полный режим (`APP_MODE="full"`) | Автономный режим (`--downloaders-only`) | Где взять / Как настроить |
+|---|:---:|:---:|---|
+| **ОС Linux** | Обязательно (Debian 12+, Ubuntu 22.04+, Arch, Fedora) | Обязательно | Доступ с правами `sudo` по SSH или в консоли |
+| **Сервер Navidrome** | Обязательно | Не требуется | Работающий Navidrome (systemd служба или контейнер Docker) |
+| **Администратор Navidrome** | Обязательно | Не требуется | Логин и пароль (используются один раз в RAM для создания токена и соли Subsonic API) |
+| **Аккаунт ListenBrainz** | Обязательно для рекомендаций | Не требуется | Бесплатный аккаунт на [listenbrainz.org](https://listenbrainz.org/) -> Profile -> User Token |
+| **Папка с музыкой** | Обязательно (например `/srv/music`) | Обязательно | Папка на диске, доступная пользователю службы (права `1775`) |
+| **Аккаунт TIDAL** | Опционально | Опционально | Для скачивания FLAC / Hi-Res через официальный вход PKCE (`yadal`) |
+| **Аккаунт Яндекс.Музыки** | Опционально | Опционально | Для скачивания FLAC / MP3 через официальный Device Flow (`yamdl` / `yamdl_native`) |
+| **Аккаунт Apple Music** | Опционально | Опционально | Для скачивания ALAC / AAC через прямой API или импорт `apple-auth.json` (`gamdl`) |
+| **Nextcloud (occ)** | Опционально | Опционально | Если папка с музыкой подключена к Nextcloud (например `php /var/www/nextcloud/occ`) |
+
+</details>
+
+---
+
+## 🚀 Быстрая установка
+
+```bash
+git clone https://github.com/jeiwan10/DailyDiscoveryNavidrome.git
+cd DailyDiscoveryNavidrome
+
+# Полный режим: Navidrome SSO + ListenBrainz + Ротации + Загрузчики
+sudo bash install.sh
+
+# Автономный режим: только веб-панель загрузчика, поиск, ZIP и Nextcloud
+# sudo bash install.sh --downloaders-only
+```
+
+Интерактивный установщик поэтапно запросит:
+1. Выбор языка интерфейса (**ru** или **en**).
+2. Выбор системного пользователя службы (например `navidrome` или `www-data`).
+3. Подключение к Navidrome и токен ListenBrainz.
+4. Настройку загрузчиков с проверкой контрольных сумм (`SHA256SUMS`).
+5. Настройку проксирования Nginx со строгим заголовком **CSP** и защитой rate limit.
+
+---
+
+<details>
+<summary><b>🖥️ Обзор интерфейса пользователя и описание каждой кнопки</b></summary>
+
+### Ярлыки на рабочем столе и панели задач
+- **Ссылки на Nextcloud / Navidrome / Стриминги:** Быстрый переход в облако, плеер и стриминговые сервисы.
+- **Инструкция:** Открывает это руководство во встроенном всплывающем окне во всех 5 темах и на мобильных устройствах.
+- **Подсказки (?):** Наведите курсор на десктопе (или нажмите на смартфоне) на любой знак `(?)` для получения краткой справки по полю или кнопке.
+
+---
+
+### Вкладка 1: Управление
+- **Статус и квота:** Отображает текущее использование диска, полосу квоты и статус интеграций.
+- **Параметры сборки плейлистов (Сворачиваемый блок):**
+  - `Треков в плейлисте`: Размер каждого ротируемого плейлиста (по умолчанию: 150).
+  - `Макс. на артиста`: Ограничение числа песен одного исполнителя в плейлисте (0 = без ограничений).
+  - `Своя / Рекомендации`: Центрированный слайдер соотношения знакомых треков из медиатеки и новых открытий.
+  - `Сохранить параметры`: Сохраняет персональные настройки (мягко ограничиваются лимитами администратора).
+- **Кнопки управления плейлистами:**
+  - `Пересобрать плейлист`: Запускает фоновое обновление самого старого свободного слота (1, 2 или 3).
+  - `Инициализировать все 3 (--init)`: Заполняет все три плейлиста рекомендаций одновременно.
+  - `Предпросмотр (--dry-run)`: Симулирует сборку плейлиста и записывает план в лог без скачивания и удаления файлов.
+  - `Обновить только из локальных файлов`: Собирает плейлисты строго из имеющихся локальных треков без загрузки из сети.
+- **Сканирование Nextcloud:** Запуск асинхронного сканирования `occ files:scan` для `all`, `music`, `Various`, `Various Albums` или `DailyDiscovery`.
+- **Активные задачи и очереди:** Карточки выполняемых задач с отображением позиции в очереди, процента, этапа и кнопками отмены.
+
+---
+
+### Вкладка 2: Профиль и папки
+- **Пользователь и токен ListenBrainz:** Привязка профиля ListenBrainz для получения персональных рекомендаций.
+- **Приоритет загрузчиков:** Список сервисов через запятую в порядке приоритета (например `yadal,yamdl,gamdl`).
+- **Синхронизация Weekly Exploration/Jams:** Включение автоматического создания еженедельных плейлистов ListenBrainz.
+- **Активация рекомендательного сервиса:**
+  - `Активировать рекомендательный сервис`: Создаёт и настраивает папки `DailyDiscovery`, `Various` и `Various Albums` с правами `1775` и двухступенчатой защитой.
+  - `Остановить рекомендации`: Приостанавливает фоновую ротацию плейлистов без удаления файлов.
+- **Смена локального пароля (Автономный режим):** Обновление пароля текущего локального аккаунта.
+- **Папки хранения и подтверждение (Админ):** Настройка корневых путей на диске и пресетов Nextcloud OCC.
+
+---
+
+### Вкладка 3: Прогрев LB
+Изолированный фоновый модуль для обучения алгоритма ListenBrainz вашему музыкальному вкусу:
+- **Импорт списка треков:** Вставка текстового списка (`Исполнитель - Трек` или `Исполнитель - Альбом - Трек`).
+- **Загрузить файл плейлиста:** Загрузка файлов `.m3u`, `.m3u8`, `.txt`, `.csv` или `.json` (до 5 МБ).
+- **Выгрузить любимое (лайки):** Импорт треков с отметкой «Мне нравится» напрямую из **Navidrome**, **TIDAL** или **Яндекс.Музыки**.
+
+---
+
+### Вкладка 4: Загрузчики
+Все токены и сессии шифруются индивидуально ключом HKDF-SHA256 в `state/users/<user>/`:
+- **TIDAL (yadal):** Интерактивная авторизация PKCE OAuth. Нажмите `Авторизация TIDAL (PKCE)`, войдите на сайте TIDAL и вставьте полученную ссылку перенаправления.
+- **Яндекс.Музыка (yamdl):** Официальный Device Flow. Нажмите `Авторизация Яндекс.Музыки`, перейдите на `ya.ru/device` и введите отображённый 6-значный код.
+  - *Опциональный прокси:* Разверните блок прокси для ввода персонального адреса `http://`, `https://` или `socks5://`.
+- **Apple Music (gamdl):**
+  - *Вариант B (Прямой API):* Вход по Apple ID и паролю (код 2FA запрашивается прямо в интерфейсе, данные обрабатываются только в RAM).
+  - *Вариант A (Импорт с ПК):* Генерация одноразовой команды для авторизации на своём компьютере с последующей загрузкой `apple-auth.json`.
+  - *Проверить сессию:* Проверка валидности сохранённой сессии и активности подписки.
+
+---
+
+### Окно 2: Загрузчик и поиск
+- **Дополнительно: поиск по сервису:**
+  - Выберите сервис (**TIDAL**, **Яндекс.Музыка**, **Apple Music**), тип (**Трек** или **Альбом**), введите запрос и нажмите `Найти`.
+  - Нажмите `Скачать` в таблице результатов, чтобы автоматически заполнить форму и начать загрузку.
+- **Форма загрузки медиа:**
+  - `Провайдер`: Определяется автоматически по ссылке или выбирается вручную.
+  - `Ссылка или ID`: Ссылка на альбом или трек из TIDAL, Яндекс.Музыки, Apple Music, либо код `isrc:...`.
+  - `Папка (опционально)`: Имя подпапки в месте назначения.
+  - `Назначение`: `Various`, `Various Albums`, `music` или `Скачать ZIP`.
+- **Многочастные ZIP-архивы:** Большие загрузки автоматически делятся на части (например по 1.8 ГБ). Каждая часть скачивается по защищённой временной cookie и может быть удалена кнопкой `Удалить архив`.
+- **Безопасная отмена загрузки:** При остановке активного скачивания система предложит сохранить или удалить частично скачанные файлы.
+
+---
+
+### Окно 3: Журнал логов
+Интерактивный просмотрщик лога с автоматическим переводом времени из UTC в ваш часовой пояс, фильтрацией по уровням (ALL, DEBUG, ERROR), изоляцией логов пользователей и кнопками копирования и скачивания.
+
+</details>
+
+---
+
+<details>
+<summary><b>⚙️ Обзор панели администратора и управление сервером</b></summary>
+
+Вкладка **Админ** видна только пользователям с правами администратора:
+- **Диагностика и режим отладки:** Включение подробного логирования DEBUG и запуск проверки системного окружения (`systemctl`, `journalctl`, состояние блокировок).
+- **Глобальные лимиты плейлистов:** Установка неразрушающих серверных ограничений для пользователей:
+  - `Макс. треков в плейлисте`: Максимальный размер плейлиста.
+  - `Макс. на артиста`: Верхний предел песен одного исполнителя.
+  - `Макс. доля новых песен (%)`: Максимальный процент рекомендаций для гарантии доли знакомой музыки.
+- **Автопополнение кэша MusicBrainz / ListenBrainz:**
+  - `Интервал полного запуска`: Периодичность полного цикла прогрева кэша в часах (`1..168`, по умолчанию 12 ч).
+  - `Запустить сейчас (--force)`: Немедленный фоновый запуск прогрева кэша.
+- **Глобальный Nextcloud OCC сервера:** Основная команда `occ` и именованные пресеты (например `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
+- **Пользователи, SSO, квоты и папки:** Назначение квот, включение доступа SSO и мониторинг использования диска.
+- **Локальный администратор (Режим «только загрузчики»):** Автономный режим рассчитан на одного администратора (Вариант 2). Для перехода на многопользовательский режим с плейлистами выполните `sudo bash install.sh --update --activate-navidrome`.
+
+</details>
+
+---
+
+<details>
+<summary><b>🛠️ Полезные команды CLI (install.sh)</b></summary>
+
+| Команда | Действие |
+|---|---|
+| `sudo bash install.sh --check` | Проверка служб systemd, таймера, cron, базы SQLite, бинарников и порта |
+| `sudo bash install.sh --dry-run` | Симуляция ротации без записи и удаления файлов |
+| `sudo bash install.sh --update` | Обновление до свежей версии с запросом пароля шифрования бэкапа и автопроверкой |
+| `sudo bash install.sh --update --activate-navidrome` | Переход из режима «только загрузчик» в полный режим Navidrome SSO |
+| `sudo bash install.sh --reset-admin-password` | Сброс пароля локального администратора в режиме `--downloaders-only` |
+| `sudo bash install.sh --restore` | Восстановление из сохранённых бэкапов (`.tar.gz.enc`, `.tar.gz` и старых каталогов) |
+| `sudo bash install.sh --reniew-session` | Интерактивный вход в TIDAL PKCE через консоль с сохранением в `yadal_session.enc` |
+| `sudo bash install.sh --lang en` | Смена языка интерфейса и логов (`ru` или `en`) |
+| `sudo bash install.sh --remove` | Полное удаление приложения и служб (музыка и бэкапы никогда не удаляются) |
+
+</details>
+
+---
+
+## ⚖️ Сравнение режимов и провайдеров
+
+| Возможность | Полный режим (`APP_MODE=full`) | Только загрузчики (`--downloaders-only`) |
+|---|:---:|:---:|
+| **Аутентификация** | Navidrome SSO + Subsonic MD5(пароль+соль) | Встроенный `scrypt` + SHA-256 сессии (Один админ) |
+| **Плейлисты (`Daily Discovery 1..3`, Weekly)** | ✅ Включено (параметры пользователя + лимиты админа) | ➖ Отключено |
+| **Прогрев ListenBrainz и кэш MusicBrainz** | ✅ Включено (отдельный воркер + цикл 12 ч) | ➖ Отключено |
+| **Загрузчик, поиск и многочастный ZIP** | ✅ Включено | ✅ Включено |
+| **Настройка папок (`1775`) и Nextcloud `occ`** | ✅ Включено | ✅ Включено |
+| **Обновление до полного режима** | — | ✅ `install.sh --update --activate-navidrome` |
+
+| Провайдер | Авторизация | Поиск | Импорт избранного | Lossless | Особенности безопасности |
+|---|---|---|---|---|---|
+| **TIDAL (`yadal`)** | PKCE OAuth (`pty`) | ✅ API TIDAL | ✅ API избранного | ✅ FLAC / Hi-Res | Сессия в RAM (`/dev/shm`), без открытого `TIDAL_TOKEN` |
+| **Яндекс.Музыка (`yamdl` / `yamdl_native`)** | Device Flow OAuth | ✅ `yandex-music-api` | ✅ Лайкнутые треки | ✅ FLAC / MP3 | Опциональный плагин `yamdl_native` качает в RAM без `--token` в `/proc`; поддержка HTTP/SOCKS5 прокси |
+| **Apple Music (`gamdl`)** | Прямой API (RAM) или локальный `apple-auth.json` | ✅ API поиска iTunes | ➖ Загрузка плейлиста | ✅ ALAC / AAC | Загрузка по одному треку (`--concurrent-downloads 1`); рекомендуется локальный импорт |
+
+---
+
+## 🎨 5 адаптивных тем интерфейса
+
+Выбранная тема сохраняется **для каждого пользователя** в базе SQLite (`users.ui_theme`).
+
+- **Retro XP:** Рабочий стол Windows XP с перетаскиваемыми окнами, кнопками сворачивания и классической панелью задач.
+- **Material Light:** Светлая тема Material You (M3), скруглённые поля ввода, карточки без лишних теней и двухколоночный макет.
+- **Material Dark:** Тёмная палитра Material You с тональным повышением высоты поверхностей и естественной прокруткой.
+- **Metro Light:** Строгий плоский дизайн в стиле Windows Phone и Windows 8 с живыми плитками и панорамными вкладками.
+- **Y2K / Aero:** Пародия на эстетику Winamp и Frutiger Aero начала 2000-х с неоновыми градиентами, гелевыми кнопками и стилизованным экраном логов.
+
+---
+
+## 📄 Лицензия
+Проект распространяется для **бесплатного некоммерческого использования** на условиях **PolyForm Noncommercial License 1.0.0** — см. [LICENSE](LICENSE).  
+Сторонние компоненты сохраняют свои лицензии: `yadal` (GPL-3.0, [licenses/yadal.txt](licenses/yadal.txt), апстрим `codeberg.org/tomkoid/yadal` коммит `683d16b6bd88`), `yandex-music-api` (LGPL-3.0), `yamdl` и `gamdl` (MIT).

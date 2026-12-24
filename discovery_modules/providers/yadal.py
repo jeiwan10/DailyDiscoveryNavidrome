@@ -25,6 +25,7 @@ from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    build_sanitized_subprocess_env,
     ensure_media_permissions,
     is_valid_audio_file,
     move_file_unique_atomic,
@@ -386,16 +387,17 @@ class YadalProvider(BaseProvider):
         yadal_dir = Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal")))
         yadal_cache = yadal_dir / ".cache"
         yadal_cache.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["HOME"] = str(yadal_dir)
         if target_mode == "music":
-            env["XDG_CONFIG_HOME"] = str(yadal_dir.parent)
+            xdg_cfg = str(yadal_dir.parent)
         elif target_mode in ("various_albums", "zip", "album"):
-            env["XDG_CONFIG_HOME"] = env_str("YADAL_ALBUM_CONFIG_HOME", str(SCRIPT_DIR / "config_album"))
+            xdg_cfg = env_str("YADAL_ALBUM_CONFIG_HOME", str(SCRIPT_DIR / "config_album"))
         else:
-            env["XDG_CONFIG_HOME"] = env_str("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))
-        env["XDG_CACHE_HOME"] = str(yadal_cache)
-        return env
+            xdg_cfg = env_str("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))
+        return build_sanitized_subprocess_env({
+            "HOME": str(yadal_dir),
+            "XDG_CONFIG_HOME": xdg_cfg,
+            "XDG_CACHE_HOME": str(yadal_cache),
+        })
 
     def _pick_session(self, username: str) -> str | None:
         files = get_user_session_files(username)
@@ -471,7 +473,20 @@ class YadalProvider(BaseProvider):
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
-    def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
+    def download_url(
+        self,
+        url: str,
+        outdir: Path,
+        username: str,
+        *,
+        target_mode: str = "various",
+        folder_name: str = "",
+        job_id: str = "",
+        cancel_event: threading.Event | None = None,
+        progress_cb=None,
+        created_files_out: list[Path] | None = None,
+        allow_lossy: bool = False,
+    ) -> tuple[bool, str]:
         clean_folder = sanitize_path_component(folder_name, fallback="") if folder_name.strip() else ""
         dest = (outdir / clean_folder) if clean_folder else outdir
         dest.mkdir(parents=True, exist_ok=True)
@@ -487,28 +502,35 @@ class YadalProvider(BaseProvider):
                         cmd,
                         cwd=stage,
                         env=self._build_env(target_mode),
-                        timeout=900,
+                        timeout=env_int("YADAL_URL_TIMEOUT_SEC", 1800),
                         username=username,
                         redact_secrets_list=secret_list,
+                        job_id=job_id,
+                        cancel_event=cancel_event,
                     )
             except OSError:
                 return False, "yadal execution error"
 
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "cancelled"
             if timed_out:
-                return False, "timeout (900s)"
+                return False, "timeout"
             if rc != 0:
                 return False, f"rc={rc}"
 
             staged_audio = [p for p in sorted(stage.rglob("*")) if is_valid_audio_file(p)]
             if not staged_audio:
                 return False, "No audio files were downloaded"
-            for src in sorted(stage.rglob("*")):
-                if src.is_file() and src.name != "dl_logs.txt":
-                    rel = src.relative_to(stage)
-                    safe_rel_dir = sanitize_relative_dir(rel.parent)
-                    safe_stem = sanitize_filename_stem(src.stem, fallback="track")
-                    dst = move_file_unique_atomic(src, dest / safe_rel_dir, safe_stem, src.suffix)
-                    ensure_media_permissions(dst)
+            for src in staged_audio:
+                if src.is_symlink() or not is_valid_audio_file(src):
+                    continue
+                rel = src.relative_to(stage)
+                safe_rel_dir = sanitize_relative_dir(rel.parent)
+                safe_stem = sanitize_filename_stem(src.stem, fallback="track")
+                dst = move_file_unique_atomic(src, dest / safe_rel_dir, safe_stem, src.suffix)
+                ensure_media_permissions(dst)
+                if created_files_out is not None:
+                    created_files_out.append(dst)
             return True, "ok"
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -527,11 +549,12 @@ def start_pty_auth(username: str) -> dict:
     enc_target = _user_enc_session_path(username)
     bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
 
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_dir)
-    env["XDG_CONFIG_HOME"] = str(tmp_dir)
-    env["XDG_DATA_HOME"] = str(tmp_dir)
-    env["XDG_CACHE_HOME"] = str(tmp_dir / ".cache")
+    env = build_sanitized_subprocess_env({
+        "HOME": str(tmp_dir),
+        "XDG_CONFIG_HOME": str(tmp_dir),
+        "XDG_DATA_HOME": str(tmp_dir),
+        "XDG_CACHE_HOME": str(tmp_dir / ".cache"),
+    })
 
     master_fd = -1
     slave_fd = -1

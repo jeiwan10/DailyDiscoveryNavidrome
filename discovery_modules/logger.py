@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 import re
 import sqlite3
@@ -21,6 +22,22 @@ _TB_REDACT = (
     (re.compile(r"\by0_[A-Za-z0-9_-]{16,}\b"), "<REDACTED>"),
     (re.compile(r"((?:https?|socks5h?)://)[^/\s@:]+:[^/\s@]+@", re.I), r"\1<REDACTED>@"),
 )
+
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _escape_ctrl(text: str) -> str:
+    def _rep(m: re.Match) -> str:
+        ch = m.group(0)
+        if ch == "\n":
+            return "\\n"
+        if ch == "\r":
+            return "\\r"
+        if ch == "\t":
+            return "\\t"
+        return f"\\x{ord(ch):02x}"
+    return _CTRL_RE.sub(_rep, text)
 
 
 def _redact_log_text(text: str) -> str:
@@ -70,12 +87,23 @@ def log_msg(
     if lvl == "DEBUG" and not is_debug_enabled(cli_debug):
         return
     ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-    user_tag = f" [user:{user}]" if user else ""
-    lvl_tag = f" [{lvl}]" if lvl != "INFO" else ""
-    line = f"[{ts}]{lvl_tag}{user_tag} {_redact_log_text(str(msg))}"
-    extra = ""
-    if exc is not None and (lvl == "ERROR" or is_debug_enabled(cli_debug)):
-        extra = _redact_log_text(traceback.format_exc().rstrip())
+    safe_user = _escape_ctrl(str(user).strip()) if user else ""
+    safe_msg = _escape_ctrl(_redact_log_text(str(msg)))
+    log_fmt = os.getenv("LOG_FORMAT", "text").strip().lower()
+    if log_fmt == "json":
+        rec = {"ts": ts, "level": lvl, "user": safe_user, "msg": safe_msg}
+        if exc is not None and (lvl == "ERROR" or is_debug_enabled(cli_debug)):
+            rec["traceback"] = _redact_log_text(traceback.format_exc().rstrip())
+        line = json.dumps(rec, ensure_ascii=False)
+        extra = ""
+    else:
+        user_tag = f" [user:{safe_user}]" if safe_user else ""
+        lvl_tag = f" [{lvl}]" if lvl != "INFO" else ""
+        line = f"[{ts}]{lvl_tag}{user_tag} {safe_msg}"
+        extra = ""
+        if exc is not None and (lvl == "ERROR" or is_debug_enabled(cli_debug)):
+            tb_raw = _redact_log_text(traceback.format_exc().rstrip())
+            extra = "\n".join(f"  | {_escape_ctrl(ln)}" for ln in tb_raw.splitlines())
     with _LOG_LOCK:
         print(line, flush=True)
         try:

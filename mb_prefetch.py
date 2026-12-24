@@ -14,7 +14,7 @@ import urllib.request
 from urllib.parse import quote
 from pathlib import Path
 
-from discovery_modules.config import LOCK_FILE, env_float, env_int, env_str
+from discovery_modules.config import STATE_DIR, env_float, env_int, env_str
 from discovery_modules.db import (
     count_mb_cache,
     get_mb_cache_bulk,
@@ -186,7 +186,8 @@ def main() -> None:
     sleep_sec = env_float("MB_PREFETCH_SLEEP_SEC", 1.6)
     retry_delay_minutes = env_int("MB_RETRY_DELAY_MINUTES", 15)
 
-    with managed_lock(LOCK_FILE) as ok_lock:
+    prefetch_lock = Path(env_str("MB_PREFETCH_LOCK", str(STATE_DIR / "mb_prefetch.lock")))
+    with managed_lock(prefetch_lock) as ok_lock:
         if not ok_lock:
             return
         migrate_legacy_json_if_needed()

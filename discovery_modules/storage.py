@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from discovery_modules.config import LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_str
+from discovery_modules.config import LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_bool, env_str
 from discovery_modules.db import (
     get_conn,
     is_managed_file,
@@ -279,8 +279,12 @@ def _is_allowed_symlink_target(full_path: Path, username: str) -> bool:
                 return target_real == Path(str(row["target_path"])).resolve()
             except OSError:
                 return False
-        if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=?", (str(target_real),)).fetchone():
-            return True
+        if env_bool("DEDUP_CROSS_USER", False):
+            if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=?", (str(target_real),)).fetchone():
+                return os.access(target_real, os.R_OK)
+        else:
+            if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=? AND username=?", (str(target_real), username)).fetchone():
+                return os.access(target_real, os.R_OK)
         st_row = conn.execute("SELECT music_root FROM user_storage WHERE username=?", (username,)).fetchone()
         if st_row and st_row["music_root"]:
             with contextlib.suppress(OSError, ValueError):
@@ -593,16 +597,30 @@ def confirm_and_setup_user_storage(
         return False, err_msg
 
 
-def get_dir_size_bytes(path: Path) -> int:
+def get_dir_size_bytes(
+    path: Path,
+    *,
+    dedup_inodes: bool = True,
+    managed_paths: set[str] | None = None,
+) -> int:
     if not path.exists():
         return 0
     total = 0
+    seen_inodes: set[tuple[int, int]] = set()
     for root, _, files in os.walk(path):
         for fn in files:
             fp = Path(root) / fn
+            if managed_paths is not None and normalize_managed_path(fp) not in managed_paths:
+                continue
             with contextlib.suppress(OSError):
                 if fp.is_file() and not fp.is_symlink():
-                    total += fp.stat().st_size
+                    st = fp.stat()
+                    if dedup_inodes:
+                        ino_key = (int(st.st_dev), int(st.st_ino))
+                        if ino_key in seen_inodes:
+                            continue
+                        seen_inodes.add(ino_key)
+                    total += st.st_size
     return total
 
 
@@ -620,8 +638,13 @@ def enforce_user_quota(
 ) -> bool:
     if quota_gb is None or quota_gb <= 0 or not discovery_dir.exists():
         return False
+    import math
+    if not math.isfinite(quota_gb):
+        return False
     limit_bytes = int(quota_gb * (1024 ** 3))
-    cur_bytes = get_dir_size_bytes(discovery_dir)
+    managed_rows = list_managed_files_fifo(username)
+    managed_set = {str(r["file_path"]) for r in managed_rows}
+    cur_bytes = get_dir_size_bytes(discovery_dir, dedup_inodes=True, managed_paths=managed_set)
     if cur_bytes <= limit_bytes:
         return False
 
@@ -633,7 +656,7 @@ def enforce_user_quota(
 
     active_norms = active_song_norms or set()
     changed = False
-    for entry in list_managed_files_fifo(username):
+    for entry in managed_rows:
         if cur_bytes <= limit_bytes:
             break
         fp = Path(entry["file_path"])
@@ -648,20 +671,28 @@ def enforce_user_quota(
             if not fp.exists() and not fp.is_symlink():
                 unregister_managed_file(fp)
             continue
-        size_b = int(entry.get("size_bytes") or (fp.stat().st_size if not fp.is_symlink() else 0))
+        if fp.is_symlink():
+            size_b = 0
+            st_nlink = 1
+        else:
+            st_info = fp.stat()
+            st_nlink = int(st_info.st_nlink)
+            size_b = int(st_info.st_size)
         log_msg(tr("quota_evict", mb=size_b / (1024 * 1024), name=fp.name), user=username)
         if not dry_run:
             fp.unlink(missing_ok=True)
             unregister_managed_file(fp)
             changed = True
-        cur_bytes -= size_b
+        if st_nlink <= 1:
+            cur_bytes -= size_b
     return changed
 
 
-def index_library_songs(songs: list[dict], music_root: Path) -> None:
+def index_library_songs(songs: list[dict], music_root: Path, username: str = "") -> None:
     if not songs or not music_root.exists():
         return
     now = time.time()
+    mr_resolved = str(music_root.resolve())
     rows = []
     for s in songs:
         rel = (s.get("path") or "").lstrip("/")
@@ -671,16 +702,18 @@ def index_library_songs(songs: list[dict], music_root: Path) -> None:
         with contextlib.suppress(OSError):
             if fp.is_file():
                 st = fp.stat()
-                rows.append((s["norm"], s["artist_norm"], str(fp.resolve()), st.st_dev, st.st_size, now))
+                dedup_key = s.get("dedup_norm") or s["norm"]
+                rows.append((dedup_key, s["artist_norm"], str(fp.resolve()), st.st_dev, st.st_size, now, username, mr_resolved))
     if not rows:
         return
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE;")
         conn.executemany(
-            "INSERT INTO global_library_index(norm, artist_norm, file_path, dev_id, size_bytes, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(file_path) DO UPDATE SET norm=excluded.norm, dev_id=excluded.dev_id, size_bytes=excluded.size_bytes, updated_at=excluded.updated_at",
+            "INSERT INTO global_library_index(norm, artist_norm, file_path, dev_id, size_bytes, updated_at, username, music_root) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(file_path) DO UPDATE SET norm=excluded.norm, dev_id=excluded.dev_id, size_bytes=excluded.size_bytes, "
+            "updated_at=excluded.updated_at, username=excluded.username, music_root=excluded.music_root",
             rows,
         )
         conn.execute("COMMIT;")
@@ -698,15 +731,29 @@ def find_and_link_from_global_index(
     *,
     nextcloud_enabled: bool,
     dry_run: bool = False,
+    music_root: Path | None = None,
 ) -> Path | None:
     if not norm or not discovery_dir.exists():
         return None
+    allow_cross = env_bool("DEDUP_CROSS_USER", False)
+    mr_str = str(music_root.resolve()) if (music_root and music_root.exists()) else ""
     conn = get_conn()
     try:
-        rows = conn.execute(
-            "SELECT file_path, dev_id FROM global_library_index WHERE norm=?",
-            (norm,),
-        ).fetchall()
+        if allow_cross:
+            rows = conn.execute(
+                "SELECT file_path, dev_id FROM global_library_index WHERE norm=?",
+                (norm,),
+            ).fetchall()
+        elif mr_str:
+            rows = conn.execute(
+                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND (username=? OR music_root=?)",
+                (norm, username, mr_str),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND username=?",
+                (norm, username),
+            ).fetchall()
     finally:
         conn.close()
 
@@ -716,7 +763,9 @@ def find_and_link_from_global_index(
     target_dev = discovery_dir.stat().st_dev
     for r in rows:
         src = Path(r["file_path"])
-        if not src.is_file():
+        if not src.is_file() or not os.access(src, os.R_OK):
+            continue
+        if mr_str and not allow_cross and not is_path_inside(src, Path(mr_str)):
             continue
         with contextlib.suppress(ValueError):
             src.resolve().relative_to(discovery_dir.resolve())

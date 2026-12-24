@@ -29,3 +29,4 @@ config/**/*.toml
 config_single/**/*.toml
 config_album/**/*.toml
 dl_logs.txt
+plugins/

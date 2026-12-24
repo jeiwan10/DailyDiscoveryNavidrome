@@ -224,7 +224,40 @@ const I18N = {
     btn_start_gamdl_pty: "Start legacy PTY auth",
     gamdl_cmd_copied: "Command copied (valid for 10 min, single use).",
     gamdl_pick_file: "Select an apple-auth.json file first.",
-    gamdl_verifying: "Verifying saved session with Apple..."
+    gamdl_verifying: "Verifying saved session with Apple...",
+    nav_docs: "Guide",
+    docs_title: "📖 User Guide",
+    btn_close: "Close",
+    btn_back: "← Back",
+    docs_loading: "Loading guide...",
+    docs_error: "Failed to load guide.",
+    yamdl_proxy_title: "Optional: HTTP / SOCKS5 proxy for Yandex Music",
+    yamdl_proxy_lbl: "Proxy URL:",
+    yamdl_proxy_ph: "http://host:port or socks5://user:pass@host:port",
+    btn_save_proxy: "Save proxy",
+    btn_clear_proxy: "Clear proxy",
+    yamdl_proxy_saved: "Proxy saved (encrypted):",
+    yamdl_proxy_cleared: "Personal proxy cleared.",
+    yamdl_proxy_none: "No personal proxy configured (direct connection).",
+    local_single_admin_note: "Downloaders-Only mode supports a single local administrator account. For multi-user access, upgrade to full Navidrome SSO mode (install.sh --update --activate-navidrome).",
+    cancel_delete_prompt: "Cancel this running download?\nOK = Cancel and DELETE files downloaded by this task.\nCancel dialog = keep window open.",
+    cancel_keep_prompt: "Stop this download and keep already downloaded files?",
+    btn_cancel_del: "Stop & delete files",
+    btn_delete_job_files: "Delete files",
+    btn_delete_archive: "Delete archive",
+    zip_part_lbl: "Part",
+    tip_playlists: "Rebuild rotates the oldest idle slot (1..3). --init refreshes all 3. --dry-run simulates without writing. Local-only skips downloads.",
+    tip_nc_scan: "Runs Nextcloud occ files:scan for the selected directory so newly downloaded files appear in Nextcloud.",
+    tip_warmup: "Imports track history into ListenBrainz in an isolated background thread without blocking downloads or playlists.",
+    tip_yadal_auth: "Official TIDAL PKCE OAuth flow processed locally. Tokens are encrypted per user and decrypted only in RAM (/dev/shm).",
+    tip_yamdl_auth: "Official Yandex OAuth Device Flow. Note: yamdl CLI receives --token via argv (/proc) unless optional yamdl_native plugin is enabled.",
+    tip_yamdl_proxy: "Optional proxy used for Yandex Music API search, downloads, and favorites import. Accepted formats: http://host:port, https://host:port, socks5://user:pass@host:port, socks5h://host:port. Stored encrypted per user.",
+    tip_gamdl_auth: "Direct API auth processes password/2FA in server RAM only. For maximum isolation, prefer local apple-auth.json import below.",
+    lossy_prompt_title: "No lossless available. Download lossy in max available quality?",
+    btn_dl_lossy: "Download lossy (max)",
+    btn_cancel_remove: "Cancel (remove job)",
+    lossy_requeued: "Job re-queued with max available lossy quality.",
+    lossy_cancel_confirm: "Cancel and remove this job from the list?"
   },
   ru: {
     title: "Daily Discovery – Веб-портал",
@@ -447,7 +480,40 @@ const I18N = {
     btn_start_gamdl_pty: "Запустить legacy PTY",
     gamdl_cmd_copied: "Команда скопирована (действует 10 мин, одноразовая).",
     gamdl_pick_file: "Сначала выберите файл apple-auth.json.",
-    gamdl_verifying: "Проверка сохранённой сессии в Apple..."
+    gamdl_verifying: "Проверка сохранённой сессии в Apple...",
+    nav_docs: "Инструкция",
+    docs_title: "📖 Инструкция пользователя",
+    btn_close: "Закрыть",
+    btn_back: "← Назад",
+    docs_loading: "Загрузка инструкции...",
+    docs_error: "Не удалось загрузить инструкцию.",
+    yamdl_proxy_title: "Опционально: HTTP / SOCKS5 прокси для Яндекс.Музыки",
+    yamdl_proxy_lbl: "Адрес прокси:",
+    yamdl_proxy_ph: "http://host:port или socks5://user:pass@host:port",
+    btn_save_proxy: "Сохранить прокси",
+    btn_clear_proxy: "Очистить прокси",
+    yamdl_proxy_saved: "Прокси сохранён (зашифрован):",
+    yamdl_proxy_cleared: "Персональный прокси очищен.",
+    yamdl_proxy_none: "Персональный прокси не задан (прямое соединение).",
+    local_single_admin_note: "Режим «только загрузчики» рассчитан на одну локальную учётную запись администратора. Для многопользовательской работы перейдите на полный режим с Navidrome SSO (install.sh --update --activate-navidrome).",
+    cancel_delete_prompt: "Остановить загрузку?\nОК = Остановить и УДАЛИТЬ файлы, скачанные этой задачей.\nОтмена окна = не останавливать.",
+    cancel_keep_prompt: "Остановить загрузку и сохранить уже скачанные файлы?",
+    btn_cancel_del: "Стоп + удалить",
+    btn_delete_job_files: "Удалить файлы",
+    btn_delete_archive: "Удалить архив",
+    zip_part_lbl: "Часть",
+    tip_playlists: "Пересборка обновляет самый старый свободный слот (1..3). --init обновляет все 3. --dry-run — только проверка без записи. Локальный режим — без скачиваний.",
+    tip_nc_scan: "Запускает Nextcloud occ files:scan для выбранной папки, чтобы новые треки сразу появились в Nextcloud.",
+    tip_warmup: "Отправляет историю прослушиваний в ListenBrainz в отдельном фоновом потоке, не блокируя загрузки и плейлисты.",
+    tip_yadal_auth: "Официальная PKCE OAuth авторизация TIDAL. Токены шифруются для каждого пользователя и расшифровываются только в RAM (/dev/shm).",
+    tip_yamdl_auth: "Официальный Yandex OAuth Device Flow. Внимание: yamdl CLI принимает --token через аргумент CLI (/proc), если не включён плагин yamdl_native.",
+    tip_yamdl_proxy: "Опциональный прокси для поиска, скачивания и импорта избранного Яндекс.Музыки. Форматы: http://host:port, https://host:port, socks5://user:pass@host:port, socks5h://host:port. Хранится зашифрованным.",
+    tip_gamdl_auth: "Прямая авторизация обрабатывает пароль и 2FA только в RAM. Для максимальной изоляции используйте локальный импорт apple-auth.json ниже.",
+    lossy_prompt_title: "Lossless не найден. Скачать lossy в максимальном доступном качестве?",
+    btn_dl_lossy: "Скачать lossy (макс.)",
+    btn_cancel_remove: "Отмена (удалить задачу)",
+    lossy_requeued: "Задача возвращена в очередь (макс. доступное качество lossy).",
+    lossy_cancel_confirm: "Отменить и удалить задачу из списка?"
   }
 };
 
@@ -586,19 +652,36 @@ function syncMobileDrawerLinks() {
   const nav = document.getElementById("mobile-drawer-links");
   if (!nav) return;
   nav.replaceChildren();
-  document.querySelectorAll(".desktop-icons a.desktop-icon").forEach((srcA) => {
-    if (window.getComputedStyle(srcA).display === "none") return;
-    const href = srcA.getAttribute("href") || "";
+  document.querySelectorAll(".desktop-icons .desktop-icon").forEach((srcEl) => {
+    if (window.getComputedStyle(srcEl).display === "none") return;
+    if (srcEl.tagName === "BUTTON") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mobile-drawer-link";
+      btn.style.cssText = "background:transparent;border:none;width:100%;text-align:left;cursor:pointer;font:inherit;";
+      const svg = srcEl.querySelector("svg");
+      if (svg) btn.appendChild(svg.cloneNode(true));
+      const sp = document.createElement("span");
+      sp.textContent = srcEl.querySelector("span")?.textContent || "";
+      btn.appendChild(sp);
+      btn.addEventListener("click", () => {
+        toggleMobileDrawer(false);
+        if (srcEl.getAttribute("data-action") === "open-docs") openDocsModal();
+      });
+      nav.appendChild(btn);
+      return;
+    }
+    const href = srcEl.getAttribute("href") || "";
     if (!href || href === "#" || !isSafeHttpUrl(href)) return;
     const a = document.createElement("a");
     a.className = "mobile-drawer-link";
     a.href = href;
     a.target = "_blank";
     a.rel = "noopener noreferrer";
-    const svg = srcA.querySelector("svg");
+    const svg = srcEl.querySelector("svg");
     if (svg) a.appendChild(svg.cloneNode(true));
     const sp = document.createElement("span");
-    sp.textContent = srcA.querySelector("span")?.textContent || href;
+    sp.textContent = srcEl.querySelector("span")?.textContent || href;
     a.appendChild(sp);
     a.addEventListener("click", () => toggleMobileDrawer(false));
     nav.appendChild(a);
@@ -606,7 +689,11 @@ function syncMobileDrawerLinks() {
 }
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") toggleMobileDrawer(false);
+  if (e.key === "Escape") {
+    hideHelpPopover();
+    closeDocsModal();
+    toggleMobileDrawer(false);
+  }
 });
 
 async function setTheme(theme, persist = true) {
@@ -1052,6 +1139,9 @@ async function loadConfig(opts = {}) {
           optAuto.textContent = `${t("opt_storefront_auto")} (${p.storefront.toUpperCase()})`;
         }
       }
+      if (p.name === "yamdl") {
+        renderYamdlProxyStatus(p);
+      }
 
       const lineEl = document.getElementById(p.name + "-status-line");
       if (lineEl) {
@@ -1148,14 +1238,60 @@ async function triggerScan(scope) {
   refreshLogs(true);
 }
 
-async function cancelJob(jobId) {
-  const res = await apiFetch("./api/jobs/" + encodeURIComponent(jobId) + "/cancel", { method: "POST" });
+async function cancelJob(jobId, deleteFiles = false) {
+  const q = deleteFiles ? "?delete_files=1" : "";
+  const res = await apiFetch("./api/jobs/" + encodeURIComponent(jobId) + "/cancel" + q, { method: "POST" });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok) {
     alert(d.detail || "Cancel failed");
   }
   await pollUnifiedJobs();
+}
+
+async function deleteJobFiles(jobId) {
+  if (!confirm(t("btn_delete_job_files") + "?")) return;
+  const res = await apiFetch("./api/jobs/" + encodeURIComponent(jobId) + "/files/delete", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(d.detail || "Delete failed");
+  }
+  await pollUnifiedJobs();
+}
+
+async function downloadZipPart(jobId, partNum) {
+  const res = await apiFetch(
+    `./api/tidal/zip/${encodeURIComponent(jobId)}/prepare-cookie?part=${encodeURIComponent(partNum)}`,
+    { method: "POST" },
+  );
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok || !d.url) {
+    alert(d.detail || t("zip_expired"));
+    await pollUnifiedJobs();
+    return;
+  }
+  window.location.assign(d.url);
+  setTimeout(pollUnifiedJobs, 2500);
+}
+
+async function deleteZipArchive(jobId, partNum = 0) {
+  const q = partNum > 0 ? `?part=${encodeURIComponent(partNum)}` : "";
+  const res = await apiFetch(`./api/tidal/zip/${encodeURIComponent(jobId)}${q}`, { method: "DELETE" });
+  if (handleUnauthorized(res)) return;
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    alert(d.detail || "Delete failed");
+  }
+  await pollUnifiedJobs();
+}
+
+function fmtBytesMB(bytes) {
+  const b = Number(bytes || 0);
+  if (b <= 0) return "";
+  if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+  return (b / (1024 * 1024)).toFixed(1) + " MB";
 }
 
 function buildJobCard(job) {
@@ -1202,12 +1338,75 @@ function buildJobCard(job) {
   const actions = document.createElement("div");
   actions.className = "job-actions";
 
-  if ((st === "ready" || st === "downloading") && job.download_ticket) {
-    const link = document.createElement("a");
-    link.className = "btn-retro btn-primary";
-    link.href = `./api/tidal/zip/${encodeURIComponent(job.job_id)}?ticket=${encodeURIComponent(job.download_ticket)}`;
-    link.textContent = t("zip_download") + (job.zip_filename || "download.zip");
-    actions.appendChild(link);
+  if (job.partial_summary) {
+    const pMeta = document.createElement("div");
+    pMeta.className = "job-card-meta";
+    pMeta.textContent = `Downloaded: ${job.partial_summary}`;
+    card.appendChild(pMeta);
+  }
+
+  if ((st === "ready" || st === "downloading") && Array.isArray(job.zip_parts) && job.zip_parts.length > 0) {
+    const partsWrap = document.createElement("div");
+    partsWrap.className = "zip-parts-wrap";
+    job.zip_parts.forEach((pt) => {
+      const row = document.createElement("div");
+      row.className = "zip-part-row";
+      if (!pt.expired) {
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "btn-retro btn-primary";
+        const szTxt = fmtBytesMB(pt.size_bytes);
+        dlBtn.textContent = `${t("zip_download")}${pt.zip_filename || `${t("zip_part_lbl")} ${pt.part}`}${szTxt ? ` (${szTxt})` : ""}`;
+        dlBtn.addEventListener("click", () => downloadZipPart(job.job_id, pt.part));
+        row.appendChild(dlBtn);
+        const delArchBtn = document.createElement("button");
+        delArchBtn.type = "button";
+        delArchBtn.className = "btn-retro btn-tonal";
+        delArchBtn.textContent = t("btn_delete_archive");
+        delArchBtn.addEventListener("click", () => deleteZipArchive(job.job_id, pt.part));
+        row.appendChild(delArchBtn);
+      }
+      if (pt.downloaded || pt.expired) {
+        const meta = document.createElement("span");
+        meta.className = "zip-part-meta";
+        meta.textContent = pt.expired ? t("zip_expired") : "✔ downloaded";
+        row.appendChild(meta);
+      }
+      partsWrap.appendChild(row);
+    });
+    card.appendChild(partsWrap);
+  } else if ((st === "ready" || st === "downloading") && job.download_ticket) {
+    const dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "btn-retro btn-primary";
+    dlBtn.textContent = t("zip_download") + (job.zip_filename || "download.zip");
+    dlBtn.addEventListener("click", () => downloadZipPart(job.job_id, 1));
+    actions.appendChild(dlBtn);
+  }
+
+  if (st === "awaiting_lossy_confirm") {
+    const lBox = document.createElement("div");
+    lBox.className = "job-card-meta";
+    lBox.style.fontWeight = "bold";
+    lBox.textContent = "⚠ " + t("lossy_prompt_title") + (job.lossless_reason ? " — " + job.lossless_reason : "");
+    card.appendChild(lBox);
+
+    const dlLossyBtn = document.createElement("button");
+    dlLossyBtn.type = "button";
+    dlLossyBtn.className = "btn-retro btn-primary";
+    dlLossyBtn.textContent = t("btn_dl_lossy");
+    dlLossyBtn.addEventListener("click", () => confirmLossyJob(job.job_id));
+    actions.appendChild(dlLossyBtn);
+
+    const cancelRemBtn = document.createElement("button");
+    cancelRemBtn.type = "button";
+    cancelRemBtn.className = "btn-retro btn-danger";
+    cancelRemBtn.textContent = t("btn_cancel_remove");
+    cancelRemBtn.addEventListener("click", () => {
+      if (!confirm(t("lossy_cancel_confirm"))) return;
+      cancelAndRemoveJob(job.job_id);
+    });
+    actions.appendChild(cancelRemBtn);
   }
   if (st === "done_scan_failed") {
     const retryBtn = document.createElement("button");
@@ -1222,8 +1421,34 @@ function buildJobCard(job) {
     cancelBtn.type = "button";
     cancelBtn.className = "btn-retro btn-danger";
     cancelBtn.textContent = t("btn_cancel");
-    cancelBtn.addEventListener("click", () => cancelJob(job.job_id));
+    cancelBtn.addEventListener("click", () => {
+      if (st === "running" && job.job_type === "provider_download") {
+        if (!confirm(t("cancel_keep_prompt"))) return;
+        cancelJob(job.job_id, false);
+      } else {
+        cancelJob(job.job_id, false);
+      }
+    });
     actions.appendChild(cancelBtn);
+    if (st === "running" && job.job_type === "provider_download") {
+      const cancelDelBtn = document.createElement("button");
+      cancelDelBtn.type = "button";
+      cancelDelBtn.className = "btn-retro btn-danger";
+      cancelDelBtn.textContent = t("btn_cancel_del");
+      cancelDelBtn.addEventListener("click", () => {
+        if (!confirm(t("cancel_delete_prompt"))) return;
+        cancelJob(job.job_id, true);
+      });
+      actions.appendChild(cancelDelBtn);
+    }
+  }
+  if (!["queued", "running"].includes(st) && job.job_type === "provider_download" && Number(job.created_files_count || 0) > 0) {
+    const delFilesBtn = document.createElement("button");
+    delFilesBtn.type = "button";
+    delFilesBtn.className = "btn-retro btn-tonal";
+    delFilesBtn.textContent = `${t("btn_delete_job_files")} (${job.created_files_count})`;
+    delFilesBtn.addEventListener("click", () => deleteJobFiles(job.job_id));
+    actions.appendChild(delFilesBtn);
   }
   if (!["queued", "running"].includes(st)) {
     const closeBtn = document.createElement("button");
@@ -1777,30 +2002,20 @@ async function loadLocalUsersAdmin() {
   const d = await res.json();
   const wrap = document.getElementById("local-users-wrap");
   if (!wrap) return;
-  const tbl = buildAdminTable(["Username", "Admin", "Action"]);
-  (d.users || []).forEach((u) => {
+  const users = d.users || [];
+  if (users.length > 0) {
+    const luName = document.getElementById("lu-name");
+    if (luName) luName.value = users[0].username;
+  }
+  const tbl = buildAdminTable(["Username", "Role"]);
+  users.forEach((u) => {
     const tr = document.createElement("tr");
     const tdU = document.createElement("td");
     tdU.textContent = u.username;
     const tdA = document.createElement("td");
-    tdA.textContent = u.is_admin ? "YES" : "NO";
-    const tdAct = document.createElement("td");
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "btn-retro btn-danger";
-    delBtn.textContent = "Delete";
-    delBtn.addEventListener("click", async () => {
-      if (!confirm(`Delete local user '${u.username}'?`)) return;
-      const r = await apiFetch("./api/admin/local-users/" + encodeURIComponent(u.username), { method: "DELETE" });
-      if (handleUnauthorized(r)) return;
-      const dj = await r.json().catch(() => ({}));
-      if (!r.ok) alert(dj.detail || "Error");
-      loadLocalUsersAdmin();
-    });
-    tdAct.appendChild(delBtn);
+    tdA.textContent = u.is_admin ? "Admin" : "User";
     tr.appendChild(tdU);
     tr.appendChild(tdA);
-    tr.appendChild(tdAct);
     tbl.appendChild(tr);
   });
   wrap.replaceChildren(tbl);
@@ -2151,12 +2366,12 @@ document.getElementById("localPwdForm")?.addEventListener("submit", async (e) =>
 document.getElementById("localUserForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
-  if (!document.getElementById("lu-admin").checked) fd.set("is_admin", "0");
+  fd.set("is_admin", "1");
   document.getElementById("lu-pass").value = "";
   const res = await apiFetch("./api/admin/local-users", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
-  alert(d.ok ? "Local user saved" : (d.detail || "Error"));
+  alert(d.ok ? "Local admin updated" : (d.detail || "Error"));
   loadLocalUsersAdmin();
 });
 
@@ -2470,3 +2685,612 @@ setInterval(updateClock, 1000);
 updateClock();
 checkAuthAndBoot();
 setInterval(() => refreshLogs(false), 2000);
+
+// ==========================================================================
+// LOSSLESS -> LOSSY CONFIRMATION HELPERS
+// ==========================================================================
+async function confirmLossyJob(jobId) {
+  const res = await apiFetch("./api/jobs/" + encodeURIComponent(jobId) + "/confirm-lossy", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    alert(d.detail || "Failed to confirm lossy download");
+    return;
+  }
+  dismissedJobIds.delete(jobId);
+  await pollUnifiedJobs();
+  refreshLogs(true);
+}
+
+async function cancelAndRemoveJob(jobId) {
+  const res = await apiFetch("./api/jobs/" + encodeURIComponent(jobId) + "/cancel?remove=1", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(d.detail || "Cancel failed");
+    return;
+  }
+  dismissedJobIds.add(jobId);
+  await pollUnifiedJobs();
+}
+
+// ==========================================================================
+// YANDEX MUSIC PERSONAL PROXY
+// ==========================================================================
+function renderYamdlProxyStatus(info) {
+  const el = document.getElementById("yamdl-proxy-status");
+  if (!el) return;
+  if (info && info.has_proxy && info.proxy_masked) {
+    el.textContent = `${t("yamdl_proxy_saved")} ${info.proxy_masked}`;
+  } else {
+    el.textContent = t("yamdl_proxy_none");
+  }
+}
+
+document.getElementById("yamdlProxyForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("yamdl-proxy-input");
+  const fd = new FormData();
+  fd.append("proxy_url", (inp?.value || "").trim());
+  const res = await apiFetch("./api/providers/yamdl/proxy", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    alert(d.detail || "Error");
+    return;
+  }
+  if (inp) inp.value = "";
+  renderYamdlProxyStatus(d);
+  alert(d.has_proxy ? `${t("yamdl_proxy_saved")} ${d.proxy_masked}` : t("yamdl_proxy_cleared"));
+});
+
+async function clearYamdlProxy() {
+  const fd = new FormData();
+  fd.append("proxy_url", "");
+  const res = await apiFetch("./api/providers/yamdl/proxy", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    alert(d.detail || "Error");
+    return;
+  }
+  const inp = document.getElementById("yamdl-proxy-input");
+  if (inp) inp.value = "";
+  renderYamdlProxyStatus(d);
+  alert(t("yamdl_proxy_cleared"));
+}
+
+// ==========================================================================
+// (?) HELP TOOLTIP POPOVER (Desktop hover/focus + Mobile tap)
+// ==========================================================================
+let activeHelpTipBtn = null;
+
+function positionHelpPopover(btn, pop) {
+  const r = btn.getBoundingClientRect();
+  pop.style.left = "8px";
+  pop.style.top = "8px";
+  const pw = pop.offsetWidth || 260;
+  const ph = pop.offsetHeight || 60;
+  let left = r.left + r.width / 2 - pw / 2;
+  left = Math.max(8, Math.min(left, window.innerWidth - pw - 8));
+  let top = r.bottom + 6;
+  if (top + ph > window.innerHeight - 8) {
+    top = Math.max(8, r.top - ph - 6);
+  }
+  pop.style.left = Math.round(left) + "px";
+  pop.style.top = Math.round(top) + "px";
+}
+
+function showHelpPopover(btn) {
+  const pop = document.getElementById("dd-help-popover");
+  if (!pop || !btn) return;
+  const key = btn.getAttribute("data-tip") || "";
+  const txt = t(key);
+  if (!txt || txt === key) return;
+  pop.textContent = txt;
+  pop.classList.add("open");
+  pop.setAttribute("aria-hidden", "false");
+  activeHelpTipBtn = btn;
+  positionHelpPopover(btn, pop);
+}
+
+function hideHelpPopover() {
+  const pop = document.getElementById("dd-help-popover");
+  if (!pop) return;
+  pop.classList.remove("open");
+  pop.setAttribute("aria-hidden", "true");
+  activeHelpTipBtn = null;
+}
+
+document.addEventListener("mouseover", (e) => {
+  const btn = e.target.closest?.(".help-tip");
+  if (btn && !window.matchMedia("(hover: none)").matches) {
+    showHelpPopover(btn);
+  }
+});
+document.addEventListener("mouseout", (e) => {
+  const btn = e.target.closest?.(".help-tip");
+  if (btn && !window.matchMedia("(hover: none)").matches) {
+    hideHelpPopover();
+  }
+});
+document.addEventListener("focusin", (e) => {
+  const btn = e.target.closest?.(".help-tip");
+  if (btn) showHelpPopover(btn);
+});
+document.addEventListener("focusout", (e) => {
+  const btn = e.target.closest?.(".help-tip");
+  if (btn && activeHelpTipBtn === btn) hideHelpPopover();
+});
+window.addEventListener("scroll", () => { if (activeHelpTipBtn) hideHelpPopover(); }, true);
+
+// ==========================================================================
+// GUIDE / README POPUP MODAL (Safe DOM Markdown + Local Doc Navigation & Back Stack)
+// ==========================================================================
+const ALLOWED_LOCAL_DOCS = new Set([
+  "README.md",
+  "SECURITY.md",
+  "docs/DOCUMENTATION_EN.md",
+  "docs/DOCUMENTATION_RU.md",
+  "LICENSE",
+  "licenses/yadal.txt",
+  "LICENSE-yadal-GPL3.txt",
+]);
+
+let docsHistory = [];
+let currentDocPath = "README.md";
+let currentDocLang = "";
+
+function normalizeLocalDocHref(baseDocPath, rawHref) {
+  const clean = String(rawHref || "").trim().split("?")[0];
+  const hashIdx = clean.indexOf("#");
+  const pathPart = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
+  const anchorPart = hashIdx >= 0 ? clean.slice(hashIdx + 1) : "";
+  if (!pathPart) {
+    return { kind: "anchor", anchor: anchorPart };
+  }
+  const baseParts = String(baseDocPath || "README.md").split("/");
+  baseParts.pop();
+  const segments = baseParts.concat(pathPart.split("/"));
+  const resolved = [];
+  for (const seg of segments) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (resolved.length > 0) resolved.pop();
+    } else {
+      resolved.push(seg);
+    }
+  }
+  const rel = resolved.join("/");
+  if (ALLOWED_LOCAL_DOCS.has(rel)) {
+    return { kind: "local", path: rel, anchor: anchorPart };
+  }
+  return { kind: "unknown", raw: rawHref };
+}
+
+function slugifyHeading(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s\-]/gu, "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
+function updateDocsBackButton() {
+  const backBtn = document.getElementById("docs-back-btn");
+  if (!backBtn) return;
+  backBtn.style.display = docsHistory.length > 0 ? "inline-flex" : "none";
+}
+
+function scrollDocsToAnchor(anchorId) {
+  const body = document.querySelector("#docs-modal .docs-modal-body");
+  const content = document.getElementById("docs-content");
+  if (!body || !content || !anchorId) return;
+  const targetSlug = slugifyHeading(decodeURIComponent(anchorId));
+  if (!targetSlug) return;
+  const headings = content.querySelectorAll("h1, h2, h3, h4");
+  for (const h of headings) {
+    const hid = h.getAttribute("data-doc-id") || "";
+    if (hid === targetSlug || hid.includes(targetSlug) || targetSlug.includes(hid)) {
+      const det = h.closest("details");
+      if (det) det.open = true;
+      h.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+  }
+}
+
+function appendInlineMarkdown(parent, text) {
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      parent.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith("`") && tok.endsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (tok.startsWith("[")) {
+      const lm = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      if (lm) {
+        const href = lm[2].trim();
+        const label = lm[1];
+        if (/^https?:\/\//i.test(href) && isSafeHttpUrl(href)) {
+          const a = document.createElement("a");
+          a.href = href;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = label;
+          parent.appendChild(a);
+        } else {
+          const nav = normalizeLocalDocHref(currentDocPath, href);
+          if (nav.kind === "anchor") {
+            const a = document.createElement("a");
+            a.className = "docs-local-link";
+            a.href = "#";
+            a.textContent = label;
+            a.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              const lowA = String(nav.anchor || "").toLowerCase();
+              if (lowA.includes("русская") || lowA === "ru") {
+                loadDocIntoModal(currentDocPath, { pushHistory: true, langOverride: "ru" });
+              } else if (lowA.includes("english") || lowA === "what-it-does-in-plain-words") {
+                if (currentDocLang !== "en") {
+                  loadDocIntoModal(currentDocPath, { pushHistory: true, langOverride: "en" });
+                } else {
+                  scrollDocsToAnchor(nav.anchor);
+                }
+              } else {
+                scrollDocsToAnchor(nav.anchor);
+              }
+            });
+            parent.appendChild(a);
+          } else if (nav.kind === "local") {
+            const a = document.createElement("a");
+            a.className = "docs-local-link";
+            a.href = "#";
+            a.textContent = label;
+            a.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              loadDocIntoModal(nav.path, { pushHistory: true, anchor: nav.anchor });
+            });
+            parent.appendChild(a);
+          } else {
+            parent.appendChild(document.createTextNode(label));
+          }
+        }
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function renderSafeMarkdown(container, markdown) {
+  container.replaceChildren();
+  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+  const stack = [container];
+  let inCode = false;
+  let codeBuf = [];
+  let listEl = null;
+  let tableBuf = [];
+
+  const cur = () => stack[stack.length - 1];
+  const flushList = () => { listEl = null; };
+  const flushTable = () => {
+    if (!tableBuf.length) return;
+    const wrap = document.createElement("div");
+    wrap.className = "table-scroll";
+    const tbl = document.createElement("table");
+    const rows = tableBuf.filter((ln) => !/^\s*\|?[\s:\-|]+\|?\s*$/.test(ln));
+    rows.forEach((rowLn, rIdx) => {
+      const tr = document.createElement("tr");
+      const cells = rowLn.trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
+      cells.forEach((cTxt) => {
+        const cell = document.createElement(rIdx === 0 ? "th" : "td");
+        appendInlineMarkdown(cell, cTxt.trim());
+        tr.appendChild(cell);
+      });
+      tbl.appendChild(tr);
+    });
+    wrap.appendChild(tbl);
+    cur().appendChild(wrap);
+    tableBuf = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith("```")) {
+      flushList();
+      flushTable();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeBuf.join("\n");
+        pre.appendChild(code);
+        cur().appendChild(pre);
+        inCode = false;
+        codeBuf = [];
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(raw);
+      continue;
+    }
+    if (trimmed.startsWith("|") && trimmed.includes("|")) {
+      flushList();
+      tableBuf.push(raw);
+      continue;
+    } else if (tableBuf.length) {
+      flushTable();
+    }
+
+    if (!trimmed) {
+      flushList();
+      continue;
+    }
+    if (/<details\b/i.test(trimmed)) {
+      flushList();
+      const det = document.createElement("details");
+      cur().appendChild(det);
+      stack.push(det);
+      continue;
+    }
+    if (/<\/details>/i.test(trimmed)) {
+      flushList();
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    const sumMatch = trimmed.match(/<summary>(.*?)<\/summary>/i);
+    if (sumMatch) {
+      const sum = document.createElement("summary");
+      const cleanSum = sumMatch[1].replace(/<[^>]+>/g, "").trim();
+      appendInlineMarkdown(sum, cleanSum);
+      cur().appendChild(sum);
+      continue;
+    }
+    if (/^<(?:\/?(?:div|p|img|a|br|center)\b|<!--)/i.test(trimmed)) {
+      continue;
+    }
+    if (/^---+$/.test(trimmed)) {
+      flushList();
+      cur().appendChild(document.createElement("hr"));
+      continue;
+    }
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (hMatch) {
+      flushList();
+      const cleanHeading = hMatch[2].replace(/<[^>]+>/g, "");
+      const h = document.createElement("h" + hMatch[1].length);
+      h.setAttribute("data-doc-id", slugifyHeading(cleanHeading));
+      appendInlineMarkdown(h, cleanHeading);
+      cur().appendChild(h);
+      continue;
+    }
+    if (trimmed.startsWith(">")) {
+      flushList();
+      const bq = document.createElement("blockquote");
+      appendInlineMarkdown(bq, trimmed.replace(/^>\s?/, "").replace(/^\[!\w+\]\s*/, ""));
+      cur().appendChild(bq);
+      continue;
+    }
+    const ulMatch = trimmed.match(/^[-*]\s+(.*)$/);
+    if (ulMatch) {
+      if (!listEl || listEl.tagName !== "UL") {
+        listEl = document.createElement("ul");
+        cur().appendChild(listEl);
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, ulMatch[1]);
+      listEl.appendChild(li);
+      continue;
+    }
+    const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+    if (olMatch) {
+      if (!listEl || listEl.tagName !== "OL") {
+        listEl = document.createElement("ol");
+        cur().appendChild(listEl);
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, olMatch[1]);
+      listEl.appendChild(li);
+      continue;
+    }
+    flushList();
+    const p = document.createElement("p");
+    appendInlineMarkdown(p, trimmed);
+    cur().appendChild(p);
+  }
+  flushTable();
+}
+
+async function loadDocIntoModal(docPath, opts = {}) {
+  const content = document.getElementById("docs-content");
+  const titleEl = document.getElementById("docs-modal-title");
+  const bodyEl = document.querySelector("#docs-modal .docs-modal-body");
+  if (!content) return;
+
+  const pushHistory = Boolean(opts.pushHistory);
+  const langToUse = opts.langOverride || currentLang;
+  const restoreScroll = Number(opts.restoreScroll || 0);
+
+  if (pushHistory && currentDocPath) {
+    docsHistory.push({
+      path: currentDocPath,
+      lang: currentDocLang || currentLang,
+      scrollTop: bodyEl ? bodyEl.scrollTop : 0,
+    });
+  }
+  currentDocPath = docPath;
+  currentDocLang = langToUse;
+  updateDocsBackButton();
+  content.textContent = t("docs_loading");
+
+  try {
+    const res = await apiFetch(
+      `./api/docs/file?path=${encodeURIComponent(docPath)}&lang=${encodeURIComponent(langToUse)}`,
+    );
+    if (handleUnauthorized(res)) {
+      closeDocsModal();
+      return;
+    }
+    if (!res.ok) {
+      const errD = await res.json().catch(() => ({}));
+      content.textContent = errD.detail || t("docs_error");
+      return;
+    }
+    const d = await res.json();
+    if (titleEl && d.title) titleEl.textContent = "📖 " + d.title;
+    renderSafeMarkdown(content, d.markdown || "");
+    if (opts.anchor) {
+      setTimeout(() => scrollDocsToAnchor(opts.anchor), 30);
+    } else if (bodyEl) {
+      bodyEl.scrollTop = restoreScroll;
+    }
+  } catch (e) {
+    content.textContent = t("docs_error");
+  }
+}
+
+async function goDocsBack() {
+  if (!docsHistory.length) return;
+  const prev = docsHistory.pop();
+  updateDocsBackButton();
+  await loadDocIntoModal(prev.path, {
+    pushHistory: false,
+    langOverride: prev.lang,
+    restoreScroll: prev.scrollTop || 0,
+  });
+}
+
+async function openDocsModal() {
+  const modal = document.getElementById("docs-modal");
+  const back = document.getElementById("docs-modal-backdrop");
+  if (!modal || !back) return;
+  hideHelpPopover();
+  toggleMobileDrawer(false);
+  docsHistory = [];
+  currentDocPath = "README.md";
+  currentDocLang = currentLang;
+  updateDocsBackButton();
+  modal.classList.add("open");
+  back.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  back.setAttribute("aria-hidden", "false");
+  document.body.classList.add("docs-open");
+  await loadDocIntoModal("README.md", { pushHistory: false, langOverride: currentLang });
+}
+
+function closeDocsModal() {
+  const modal = document.getElementById("docs-modal");
+  const back = document.getElementById("docs-modal-backdrop");
+  if (!modal || !back) return;
+  modal.classList.remove("open");
+  back.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+  back.setAttribute("aria-hidden", "true");
+  document.body.classList.remove("docs-open");
+}
+
+// ==========================================================================
+// DELEGATED EVENT LISTENERS (Strict CSP — zero inline handlers in index.html)
+// ==========================================================================
+document.addEventListener("mousedown", (e) => {
+  const win = e.target.closest?.("[data-win-focus]");
+  if (win) focusWindow(win.getAttribute("data-win-focus"));
+});
+
+document.addEventListener("click", (e) => {
+  const tipBtn = e.target.closest?.(".help-tip");
+  if (tipBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (activeHelpTipBtn === tipBtn) hideHelpPopover();
+    else showHelpPopover(tipBtn);
+    return;
+  }
+  if (!e.target.closest?.("#dd-help-popover")) {
+    hideHelpPopover();
+  }
+
+  const tabBtn = e.target.closest?.("[data-tab]");
+  if (tabBtn) {
+    const tabId = tabBtn.getAttribute("data-tab");
+    switchTab(tabId, tabBtn);
+    if (tabId === "tab-warmup") loadWarmupJobs();
+    if (tabId === "tab-admin") loadAdminOverview();
+    return;
+  }
+
+  const el = e.target.closest?.("[data-action]");
+  if (!el) return;
+  const act = el.getAttribute("data-action");
+  const arg = el.getAttribute("data-arg") || "";
+
+  switch (act) {
+    case "drawer-open": toggleMobileDrawer(true); break;
+    case "drawer-close": toggleMobileDrawer(false); break;
+    case "logout": logoutUser(); break;
+    case "open-docs": openDocsModal(); break;
+    case "close-docs": closeDocsModal(); break;
+    case "docs-back": goDocsBack(); break;
+    case "minimize": minimizeWindow(arg); break;
+    case "toggle-win": toggleWindow(arg); break;
+    case "rebuild":
+      if (arg === "init") triggerRebuild(true, false);
+      else if (arg === "dry") triggerRebuild(false, true, false);
+      else if (arg === "local") triggerRebuild(false, false, true);
+      else triggerRebuild(false, false);
+      break;
+    case "scan": triggerScan(arg || "all"); break;
+    case "activate-svc": activateUserService(); break;
+    case "deactivate-svc": deactivateUserService(); break;
+    case "warmup-upload": uploadWarmupFile(); break;
+    case "warmup-fav": startWarmupFavorites(arg); break;
+    case "yadal-auth": startYadalAuth(); break;
+    case "yadal-send": sendYadalInput(); break;
+    case "yamdl-auth": startYamdlAuth(); break;
+    case "yamdl-proxy-clear": clearYamdlProxy(); break;
+    case "gamdl-cancel": cancelGamdlApiAuth(); break;
+    case "gamdl-verify": verifyGamdlSession(); break;
+    case "gamdl-2fa": submitGamdl2fa(); break;
+    case "gamdl-upload": uploadGamdlAuthFile(); break;
+    case "gamdl-pair": startGamdlPairing(); break;
+    case "gamdl-copy-cmd": copyGamdlPairCmd(); break;
+    case "gamdl-pty-start": startGamdlAuth(); break;
+    case "gamdl-pty-send": sendGamdlInput(); break;
+    case "debug-toggle": toggleDebugMode(); break;
+    case "run-diag": runDiagnostics(); break;
+    case "prefetch-run": triggerAdminPrefetchRun(); break;
+    case "copy-logs": copyLogs(); break;
+    case "dl-logs": downloadLogs(); break;
+    case "refresh-logs": refreshLogs(true); break;
+    default: break;
+  }
+});
+
+document.addEventListener("change", (e) => {
+  const el = e.target.closest?.("[data-change]");
+  if (!el) return;
+  const kind = el.getAttribute("data-change");
+  if (kind === "theme") setTheme(el.value);
+  else if (kind === "lang") setLanguage(el.value);
+  else if (kind === "logs-filter") refreshLogs(true);
+});

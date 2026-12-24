@@ -9,14 +9,19 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from discovery_modules.config import env_int, env_str
+import importlib.util
+import inspect
+import random
+from discovery_modules.config import SCRIPT_DIR, env_float, env_int, env_str
 from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import (
     AUDIO_EXTS,
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    build_sanitized_subprocess_env,
     ensure_media_permissions,
     format_artists,
     is_valid_audio_file,
@@ -25,10 +30,14 @@ from discovery_modules.providers.base import (
     resolve_album_artist,
     run_streaming_command,
     sanitize_path_component,
+    sleep_interruptible,
 )
 from discovery_modules.security import decrypt_secret, get_user_state_dir, write_encrypted_bytes
 
 _YM_AUTH_FLOWS: dict[str, dict] = {}
+_YM_FLOW_GEN = 0
+_YM_MAX_ACTIVE_FLOWS = 32
+_YM_AUTH_TIMEOUT_SEC = 600.0
 _YM_LOCK = threading.Lock()
 
 
@@ -48,45 +57,192 @@ def save_user_token(username: str, token: str) -> None:
     write_encrypted_bytes(tf, token.strip().encode("utf-8"), username=username)
 
 
+def _proxy_file(username: str) -> Path:
+    return get_user_state_dir(username) / "yamdl_proxy.enc"
+
+
+def validate_proxy_url(raw_proxy: str) -> tuple[bool, str]:
+    val = (raw_proxy or "").strip()
+    if not val:
+        return True, ""
+    if len(val) > 512 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val):
+        return False, "Proxy URL must not contain spaces or control characters."
+    sp = urlsplit(val)
+    scheme = (sp.scheme or "").lower()
+    if scheme not in ("http", "https", "socks5", "socks5h"):
+        return False, "Proxy scheme must be http://, https://, socks5://, or socks5h://."
+    if not sp.hostname:
+        return False, "Proxy URL must include a valid host."
+    try:
+        port = sp.port
+    except ValueError:
+        return False, "Proxy URL port is invalid."
+    if port is not None and not (1 <= port <= 65535):
+        return False, "Proxy URL port must be 1..65535."
+    return True, ""
+
+
+def mask_proxy_url(raw_proxy: str) -> str:
+    val = (raw_proxy or "").strip()
+    if not val:
+        return ""
+    sp = urlsplit(val)
+    if not sp.scheme or not sp.hostname:
+        return "<configured>"
+    host = f"[{sp.hostname}]" if ":" in sp.hostname else sp.hostname
+    try:
+        port_part = f":{sp.port}" if sp.port else ""
+    except ValueError:
+        port_part = ""
+    auth_part = "***:***@" if (sp.username is not None or sp.password is not None) else ""
+    return f"{sp.scheme}://{auth_part}{host}{port_part}"
+
+
+def get_user_proxy(username: str) -> str:
+    pf = _proxy_file(username)
+    if pf.is_file():
+        val = decrypt_secret(pf.read_text(encoding="utf-8", errors="replace").strip(), username=username).strip()
+        if val:
+            return val
+    return env_str("YAMDL_PROXY", "").strip()
+
+
+def has_personal_proxy(username: str) -> bool:
+    pf = _proxy_file(username)
+    return pf.is_file() and pf.stat().st_size > 10
+
+
+def save_user_proxy(username: str, raw_proxy: str) -> tuple[bool, str]:
+    val = (raw_proxy or "").strip()
+    ok, err = validate_proxy_url(val)
+    if not ok:
+        return False, err
+    pf = _proxy_file(username)
+    if not val:
+        with contextlib.suppress(OSError):
+            pf.unlink(missing_ok=True)
+        return True, ""
+    write_encrypted_bytes(pf, val.encode("utf-8"), username=username)
+    return True, mask_proxy_url(val)
+
+
+def create_ym_client(token: str, username: str = ""):
+    from yandex_music import Client
+    proxy = get_user_proxy(username) if username else env_str("YAMDL_PROXY", "").strip()
+    if proxy:
+        try:
+            from yandex_music.utils.request import Request as YMRequest
+            req = YMRequest(proxy_url=proxy)
+            return Client(token, request=req).init()
+        except Exception as exc:
+            log_msg(f"[yamdl] Failed to initialize yandex-music proxy ({mask_proxy_url(proxy)}): {redact_secrets(str(exc), [token, proxy])}", level="WARN", user=username)
+            raise RuntimeError("Failed to initialize Yandex Music client with configured proxy")
+    return Client(token).init()
+
+
+def _public_ym_flow_state(st: dict | None) -> dict:
+    if not st:
+        return {"active": False, "done": True, "ok": False, "verification_url": "", "user_code": "", "error": ""}
+    return {
+        "active": bool(st.get("active")),
+        "done": bool(st.get("done")),
+        "ok": bool(st.get("ok")),
+        "verification_url": str(st.get("verification_url") or ""),
+        "user_code": str(st.get("user_code") or ""),
+        "error": str(st.get("error") or ""),
+    }
+
+
 def start_device_auth(username: str) -> dict:
+    global _YM_FLOW_GEN
     from yandex_music import Client
 
-    state = {"active": True, "done": False, "ok": False, "verification_url": "", "user_code": "", "error": ""}
+    now = time.monotonic()
     with _YM_LOCK:
+        existing = _YM_AUTH_FLOWS.get(username)
+        if existing and existing.get("active") and not existing.get("done"):
+            if (now - float(existing.get("_started_at", now))) < _YM_AUTH_TIMEOUT_SEC:
+                return _public_ym_flow_state(existing)
+            existing["_cancelled"] = True
+            existing["active"] = False
+            existing["done"] = True
+            existing["error"] = "Auth flow timed out"
+        active_count = sum(1 for v in _YM_AUTH_FLOWS.values() if v.get("active") and not v.get("done"))
+        if active_count >= _YM_MAX_ACTIVE_FLOWS:
+            return {
+                "active": False,
+                "done": True,
+                "ok": False,
+                "verification_url": "",
+                "user_code": "",
+                "error": "Too many active Yandex OAuth flows. Please retry shortly.",
+            }
+        _YM_FLOW_GEN += 1
+        gen = _YM_FLOW_GEN
+        state = {
+            "active": True,
+            "done": False,
+            "ok": False,
+            "verification_url": "",
+            "user_code": "",
+            "error": "",
+            "_gen": gen,
+            "_started_at": now,
+            "_cancelled": False,
+        }
         _YM_AUTH_FLOWS[username] = state
 
     def on_code(code) -> None:
-        state["verification_url"] = getattr(code, "verification_url", "") or ""
-        state["user_code"] = getattr(code, "user_code", "") or ""
+        with _YM_LOCK:
+            cur = _YM_AUTH_FLOWS.get(username)
+            if cur is not state or state.get("_cancelled"):
+                return
+            state["verification_url"] = getattr(code, "verification_url", "") or ""
+            state["user_code"] = getattr(code, "user_code", "") or ""
 
     def worker() -> None:
         try:
             client = Client()
             token_obj = client.device_auth(on_code=on_code)
             access_token = getattr(token_obj, "access_token", "") or ""
+            with _YM_LOCK:
+                cur = _YM_AUTH_FLOWS.get(username)
+                stale = (cur is not state) or (cur.get("_gen") != gen) or bool(state.get("_cancelled"))
+                timed_out = (time.monotonic() - float(state.get("_started_at", now))) >= _YM_AUTH_TIMEOUT_SEC
+            if stale or timed_out:
+                if timed_out and not stale:
+                    with _YM_LOCK:
+                        state["error"] = "Auth flow timed out"
+                return
             if access_token:
                 save_user_token(username, access_token)
-                state["ok"] = True
+                with _YM_LOCK:
+                    state["ok"] = True
             else:
-                state["error"] = "Empty access_token"
+                with _YM_LOCK:
+                    state["error"] = "Empty access_token"
         except Exception as exc:
-            state["error"] = str(exc)
+            with _YM_LOCK:
+                if _YM_AUTH_FLOWS.get(username) is state and not state.get("_cancelled"):
+                    state["error"] = redact_secrets(str(exc))
         finally:
-            state["active"] = False
-            state["done"] = True
+            with _YM_LOCK:
+                state["active"] = False
+                state["done"] = True
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=worker, daemon=True, name=f"yamdl-auth-{gen}").start()
     for _ in range(20):
-        if state["user_code"] or state["done"]:
-            break
+        with _YM_LOCK:
+            if state["user_code"] or state["done"]:
+                break
         time.sleep(0.25)
-    return dict(state)
+    with _YM_LOCK:
+        return _public_ym_flow_state(state)
 
 
 def get_device_auth_status(username: str) -> dict:
     with _YM_LOCK:
-        st = _YM_AUTH_FLOWS.get(username)
-    return dict(st) if st else {"active": False, "done": True, "ok": False, "verification_url": "", "user_code": "", "error": ""}
+        return _public_ym_flow_state(_YM_AUTH_FLOWS.get(username))
 
 
 def _clean_part(val: str, fallback: str = "Unknown") -> str:
@@ -220,12 +376,13 @@ class YamdlProvider(BaseProvider):
             raise PermissionError("Yandex Music authentication required")
         stype = "album" if search_type == "album" else "track"
         lim = max(1, min(int(limit), 50))
+        proxy = get_user_proxy(username)
         try:
-            from yandex_music import Client
-            client = Client(token).init()
+            client = create_ym_client(token, username)
             res = client.search(q, type_=stype)
         except Exception as exc:
-            raise RuntimeError(f"Yandex Music search error: {redact_secrets(str(exc), [token])}")
+            secrets_to_mask = [token, proxy] if proxy else [token]
+            raise RuntimeError(f"Yandex Music search error: {redact_secrets(str(exc), secrets_to_mask)}")
         if not res:
             return []
         results: list[dict] = []
@@ -270,11 +427,10 @@ class YamdlProvider(BaseProvider):
                 })
         return results
 
-    def _find_track_url(self, artist: str, title: str, token: str) -> str | None:
-        from yandex_music import Client
+    def _find_track_url(self, artist: str, title: str, token: str, username: str = "") -> str | None:
         from discovery_modules.providers.yadal import normalize
 
-        client = Client(token).init()
+        client = create_ym_client(token, username)
         res = client.search(f"{artist} {title}", type_="track")
         if not res or not res.tracks or not res.tracks.results:
             return None
@@ -296,10 +452,12 @@ class YamdlProvider(BaseProvider):
         token = get_user_token(username)
         if not token:
             return DownloadResult(ok=False, failed=True, provider=self.name, error="No Yandex token")
+        proxy = get_user_proxy(username)
         try:
-            url = self._find_track_url(query.artist, query.title, token)
+            url = self._find_track_url(query.artist, query.title, token, username=username)
         except Exception as exc:
-            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"YM search error: {exc}")
+            secrets_to_mask = [token, proxy] if proxy else [token]
+            return DownloadResult(ok=False, failed=True, provider=self.name, error=f"YM search error: {redact_secrets(str(exc), secrets_to_mask)}")
         if not url:
             return DownloadResult(ok=False, not_found=True, provider=self.name)
 
@@ -313,14 +471,13 @@ class YamdlProvider(BaseProvider):
         stage = Path(tempfile.mkdtemp(prefix=".yamdl_stage_", dir=str(outdir)))
         try:
             cmd = [bin_path, "download", "--token", token, "--link", url, "--format", fmt, "--output", str(stage)]
-            proxy = env_str("YAMDL_PROXY", "")
-            if proxy:
-                cmd.extend(["--proxy", proxy])
+            dl_env = build_sanitized_subprocess_env({"YAMDL_PROXY": proxy} if proxy else None)
             log_msg(f"yamdl: {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
             try:
                 rc, _, timed_out = run_streaming_command(
                     cmd,
                     cwd=stage,
+                    env=dl_env,
                     timeout=env_int("YADAL_TIMEOUT_SEC", 120),
                     username=username,
                     redact_secrets_list=[token, proxy] if proxy else [token],
@@ -341,38 +498,246 @@ class YamdlProvider(BaseProvider):
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
-    def download_url(self, url: str, outdir: Path, username: str, *, target_mode: str = "various", folder_name: str = "") -> tuple[bool, str]:
+    def _load_native_plugin(self):
+        plugin_path = Path(env_str("YAMDL_NATIVE_PLUGIN", str(SCRIPT_DIR / "plugins" / "yamdl-native" / "yamdl_native.py")))
+        if not plugin_path.is_file():
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location("dd_yamdl_native_plugin", str(plugin_path))
+            if not spec or not spec.loader:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if int(getattr(mod, "PLUGIN_API_VERSION", 0)) != 1:
+                log_msg(f"[yamdl_native] Incompatible PLUGIN_API_VERSION={getattr(mod, 'PLUGIN_API_VERSION', None)}; falling back to CLI", level="WARN")
+                return None
+            caps = mod.get_capabilities() if hasattr(mod, "get_capabilities") else {}
+            if not isinstance(caps, dict) or not caps.get("ready", False):
+                log_msg(f"[yamdl_native] Plugin not ready ({caps.get('reason', 'unknown')}); falling back to CLI", level="WARN")
+                return None
+            return mod
+        except Exception as exc:
+            log_msg(f"[yamdl_native] Failed to load plugin: {exc}; falling back to CLI", level="WARN")
+            return None
+
+    def _resolve_collection_track_urls(self, url: str, token: str, username: str) -> list[str]:
+        """Resolves Yandex playlist or album URL into individual track URLs for paced downloading."""
+        sp = urlsplit(url)
+        parts = [p for p in sp.path.split("/") if p]
+        if "track" in parts:
+            return []
+        try:
+            client = create_ym_client(token, username)
+            if len(parts) >= 4 and parts[0] == "users" and parts[2] == "playlists" and parts[3].isdigit():
+                pl_owner, pl_kind = parts[1], int(parts[3])
+                pl = client.users_playlists(pl_kind, pl_owner)
+                tracks = getattr(pl, "tracks", None) or []
+                urls: list[str] = []
+                for tshort in tracks:
+                    tid = getattr(tshort, "id", None) or getattr(tshort, "track_id", None)
+                    tr_obj = getattr(tshort, "track", None)
+                    albs = getattr(tr_obj, "albums", None) or []
+                    aid = getattr(albs[0], "id", None) if albs else None
+                    if tid and ":" in str(tid):
+                        tid_s, aid_s = str(tid).split(":", 1)
+                        urls.append(f"https://music.yandex.ru/album/{aid_s}/track/{tid_s}")
+                    elif tid and aid:
+                        urls.append(f"https://music.yandex.ru/album/{aid}/track/{tid}")
+                    elif tid:
+                        urls.append(f"https://music.yandex.ru/track/{tid}")
+                return urls
+            if len(parts) >= 2 and parts[0] == "album" and parts[1].isdigit():
+                alb_id = int(parts[1])
+                alb = client.albums_with_tracks(alb_id)
+                urls = []
+                for vol in (getattr(alb, "volumes", None) or []):
+                    for trk in (vol or []):
+                        tid = getattr(trk, "id", None)
+                        if tid:
+                            urls.append(f"https://music.yandex.ru/album/{alb_id}/track/{tid}")
+                return urls
+        except Exception as exc:
+            proxy = get_user_proxy(username)
+            log_msg(f"[yamdl] Could not pre-resolve track list ({redact_secrets(str(exc), [token, proxy] if proxy else [token])}); using direct CLI mode", level="WARN", user=username)
+        return []
+
+    def _download_single_url_cli(
+        self,
+        bin_path: str,
+        token: str,
+        link: str,
+        fmt: str,
+        outdir: Path,
+        username: str,
+        target_mode: str,
+        folder_name: str,
+        proxy: str,
+        track_timeout: int,
+        job_id: str,
+        cancel_event: threading.Event | None,
+    ) -> tuple[bool, list[Path], str]:
+        stage = Path(tempfile.mkdtemp(prefix=".yamdl_stage_", dir=str(outdir)))
+        try:
+            cmd = [
+                bin_path, "download",
+                "--token", token,
+                "--link", link,
+                "--format", fmt,
+                "--timeout", str(max(15, track_timeout)),
+                "--output", str(stage),
+            ]
+            dl_env = build_sanitized_subprocess_env({"YAMDL_PROXY": proxy} if proxy else None)
+            rc, _, timed_out = run_streaming_command(
+                cmd,
+                cwd=stage,
+                env=dl_env,
+                timeout=max(30, track_timeout + 30),
+                username=username,
+                redact_secrets_list=[token, proxy] if proxy else [token],
+                job_id=job_id,
+                cancel_event=cancel_event,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                return False, [], "cancelled"
+            if timed_out:
+                return False, [], "timeout"
+            if rc != 0:
+                return False, [], f"rc={rc}"
+            moved = _organize_yamdl_stage(stage, outdir, target_mode, folder_name=folder_name)
+            if not moved:
+                return False, [], "no_files"
+            return True, moved, "ok"
+        except OSError as exc:
+            return False, [], str(exc)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+    def download_url(
+        self,
+        url: str,
+        outdir: Path,
+        username: str,
+        *,
+        target_mode: str = "various",
+        folder_name: str = "",
+        job_id: str = "",
+        cancel_event: threading.Event | None = None,
+        progress_cb=None,
+        created_files_out: list[Path] | None = None,
+        allow_lossy: bool = False,
+    ) -> tuple[bool, str]:
         token = get_user_token(username)
         if not token:
             return False, "Yandex Music token not configured for this user"
-        bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
-        fmt = env_str("YAMDL_FORMAT", "flac")
         outdir.mkdir(parents=True, exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix=".yamdl_stage_", dir=str(outdir)))
-        try:
-            cmd = [bin_path, "download", "--token", token, "--link", url, "--format", fmt, "--output", str(stage)]
-            proxy = env_str("YAMDL_PROXY", "")
-            if proxy:
-                cmd.extend(["--proxy", proxy])
-            try:
-                rc, output, timed_out = run_streaming_command(
-                    cmd,
-                    cwd=stage,
-                    timeout=900,
-                    username=username,
-                    redact_secrets_list=[token, proxy] if proxy else [token],
+        proxy = get_user_proxy(username)
+        fmt = "mp3" if allow_lossy else env_str("YAMDL_FORMAT", "flac")
+        track_timeout = env_int("YAMDL_TRACK_TIMEOUT_SEC", 120)
+        d_min = env_float("YAMDL_DELAY_MIN_SEC", 2.5)
+        d_max = env_float("YAMDL_DELAY_MAX_SEC", 7.0)
+        batch_sz = env_int("YAMDL_BATCH_SIZE", 15)
+        bp_min = env_float("YAMDL_BATCH_PAUSE_MIN_SEC", 25.0)
+        bp_max = env_float("YAMDL_BATCH_PAUSE_MAX_SEC", 55.0)
+
+        backend = env_str("YAMDL_BACKEND", "auto").strip().lower()
+        if backend in ("auto", "native"):
+            plugin = self._load_native_plugin()
+            if plugin is not None:
+                try:
+                    plugin_kwargs = {
+                        "url": url,
+                        "outdir": outdir,
+                        "token": token,
+                        "fmt": fmt,
+                        "proxy": proxy,
+                        "target_mode": target_mode,
+                        "folder_name": folder_name,
+                        "track_timeout": track_timeout,
+                        "delay_min": d_min,
+                        "delay_max": d_max,
+                        "batch_size": batch_sz,
+                        "batch_pause_min": bp_min,
+                        "batch_pause_max": bp_max,
+                        "cancel_event": cancel_event,
+                        "progress_cb": progress_cb,
+                        "log_fn": lambda m, lvl="INFO": log_msg(redact_secrets(str(m), [token, proxy] if proxy else [token]), level=lvl, user=username),
+                    }
+                    if "allow_lossy" in inspect.signature(plugin.download_url).parameters:
+                        plugin_kwargs["allow_lossy"] = bool(allow_lossy)
+                    ok_n, detail_n, files_n = plugin.download_url(**plugin_kwargs)
+                    if created_files_out is not None and files_n:
+                        created_files_out.extend(Path(p) for p in files_n)
+                    if ok_n or detail_n == "cancelled" or str(detail_n).startswith("lossless_unavailable_confirm:"):
+                        return ok_n, detail_n
+                    if backend == "native":
+                        return False, detail_n
+                    log_msg(f"[yamdl_native] Returned error ({detail_n}); falling back to yamdl CLI", level="WARN", user=username)
+                except Exception as exc:
+                    safe_exc = redact_secrets(str(exc), [token, proxy] if proxy else [token])
+                    if backend == "native":
+                        return False, f"yamdl_native error: {safe_exc}"
+                    log_msg(f"[yamdl_native] Exception ({safe_exc}); falling back to yamdl CLI", level="WARN", user=username)
+            elif backend == "native":
+                return False, "yamdl_native plugin is not installed or incompatible"
+
+        bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
+        track_urls = self._resolve_collection_track_urls(url, token, username)
+        if not track_urls:
+            ok_s, moved_s, det_s = self._download_single_url_cli(
+                bin_path, token, url, fmt, outdir, username, target_mode, folder_name,
+                proxy, env_int("YAMDL_URL_TIMEOUT_SEC", 900), job_id, cancel_event,
+            )
+            if created_files_out is not None and moved_s:
+                created_files_out.extend(moved_s)
+            return ok_s, det_s
+
+        total = len(track_urls)
+        ok_count = 0
+        fail_count = 0
+        log_msg(f"[yamdl] Paced track-by-track download started: {total} tracks (delay {d_min:.1f}-{d_max:.1f}s, batch {batch_sz})", user=username)
+        for idx, turl in enumerate(track_urls, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                log_msg(f"[yamdl] Cancelled at {idx - 1}/{total} (downloaded={ok_count}, failed={fail_count})", level="WARN", user=username)
+                return False, "cancelled"
+            if progress_cb is not None:
+                pct = 15.0 + ((idx - 1) / max(1, total)) * 65.0
+                progress_cb(pct, "downloading", f"yamdl {idx}/{total} (ok={ok_count}, err={fail_count})")
+            ok_t = False
+            moved_t: list[Path] = []
+            det_t = ""
+            for attempt in range(2):
+                ok_t, moved_t, det_t = self._download_single_url_cli(
+                    bin_path, token, turl, fmt, outdir, username, target_mode, folder_name,
+                    proxy, track_timeout, job_id, cancel_event,
                 )
-            except OSError as exc:
-                return False, str(exc)
+                if ok_t or det_t == "cancelled":
+                    break
+                if attempt == 0:
+                    if sleep_interruptible(random.uniform(3.0, 8.0), cancel_event):
+                        return False, "cancelled"
+            if det_t == "cancelled":
+                return False, "cancelled"
+            if ok_t:
+                ok_count += 1
+                if created_files_out is not None:
+                    created_files_out.extend(moved_t)
+            else:
+                fail_count += 1
+                log_msg(f"[yamdl] Track {idx}/{total} failed ({det_t}): {turl}", level="WARN", user=username)
 
-            if timed_out:
-                return False, "timeout (900s)"
-            if rc != 0:
-                return False, f"rc={rc}"
+            if idx < total:
+                if batch_sz > 0 and idx % batch_sz == 0:
+                    pause = random.uniform(bp_min, max(bp_min, bp_max))
+                    log_msg(f"[yamdl] Batch pause {pause:.1f}s after {idx}/{total} tracks", user=username)
+                    if sleep_interruptible(pause, cancel_event):
+                        return False, "cancelled"
+                elif max(d_min, d_max) > 0:
+                    if sleep_interruptible(random.uniform(d_min, max(d_min, d_max)), cancel_event):
+                        return False, "cancelled"
 
-            moved = _organize_yamdl_stage(stage, outdir, target_mode, folder_name=folder_name)
-            if not moved:
-                return False, "No audio files were downloaded"
-            return True, "ok"
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
+        log_msg(f"[yamdl] Finished: {ok_count} downloaded, {fail_count} failed (total={total})", user=username)
+        if ok_count == 0:
+            return False, f"No audio files were downloaded (0/{total})"
+        if fail_count > 0:
+            return True, f"partial:{ok_count}/{total}"
+        return True, "ok"

@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import re
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -20,6 +21,7 @@ from discovery_modules.providers.base import normalize_text, redact_secrets
 
 MAX_WARMUP_ITEMS = 5000
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_WARMUP_QUEUE_TOTAL = 20
 BATCH_SIZE = 50
 
 _WARMUP_EVENT = threading.Event()
@@ -257,14 +259,14 @@ def fetch_yadal_favorites(username: str) -> list[dict]:
 
 
 def fetch_yamdl_favorites(username: str) -> list[dict]:
-    from discovery_modules.providers.yamdl import get_user_token
+    from discovery_modules.providers.yamdl import create_ym_client, get_user_proxy, get_user_token
 
     token = get_user_token(username)
     if not token:
         raise PermissionError("Yandex Music token not configured.")
+    proxy = get_user_proxy(username)
     try:
-        from yandex_music import Client
-        client = Client(token).init()
+        client = create_ym_client(token, username)
         likes = client.users_likes_tracks()
         if not likes:
             return []
@@ -283,7 +285,7 @@ def fetch_yamdl_favorites(username: str) -> list[dict]:
                     items.append({"artist": artists, "album": alb_title, "title": title})
         return deduplicate_items(items)
     except Exception as exc:
-        raise RuntimeError(f"Yandex Music favorites error: {redact_secrets(str(exc), [token])}")
+        raise RuntimeError(f"Yandex Music favorites error: {redact_secrets(str(exc), [token, proxy] if proxy else [token])}")
 
 
 def fetch_favorites(source: str, username: str) -> list[dict]:
@@ -304,7 +306,13 @@ def fetch_favorites(source: str, username: str) -> list[dict]:
 
 # --- Queue & Worker ---
 
+_ALLOWED_WARMUP_SOURCES = {"text", "file", "fav:navidrome", "fav:yadal", "fav:yamdl", "fav:gamdl"}
+
+
 def enqueue_warmup_job(username: str, source: str, items: list[dict]) -> dict:
+    src_clean = (source or "text").strip().lower()
+    if src_clean not in _ALLOWED_WARMUP_SOURCES:
+        src_clean = "text"
     u = get_user(username)
     if not u or not u.get("lb_token"):
         raise PermissionError("ListenBrainz token is required. Save it in your Profile first.")
@@ -312,34 +320,37 @@ def enqueue_warmup_job(username: str, source: str, items: list[dict]) -> dict:
     if not clean:
         raise ValueError("No valid 'Artist - Title' tracks found.")
 
-    conn = get_conn()
-    try:
-        active = conn.execute(
-            "SELECT job_id FROM lb_warmup_jobs WHERE username=? AND status IN ('queued', 'running') LIMIT 1",
-            (username,),
-        ).fetchone()
-        if active:
-            raise RuntimeError(f"A ListenBrainz warm-up job is already active ({active['job_id']}).")
-    finally:
-        conn.close()
-
-    job_id = "lbw_" + uuid.uuid4().hex[:8]
+    job_id = "lbw_" + uuid.uuid4().hex[:12]
     now = time.time()
-    with db_tx() as tx:
-        tx.execute(
-            """
-            INSERT INTO lb_warmup_jobs(job_id, username, source, status, total_items, created_at)
-            VALUES (?, ?, ?, 'queued', ?, ?)
-            """,
-            (job_id, username, source[:32], len(clean), now),
-        )
-        tx.executemany(
-            """
-            INSERT OR IGNORE INTO lb_warmup_items(job_id, artist, title, album, dedup_key, status, created_at)
-            VALUES (?, ?, ?, ?, ?, 'pending', ?)
-            """,
-            [(job_id, it["artist"], it["title"], it["album"], it["dedup_key"], now) for it in clean],
-        )
+    try:
+        with db_tx() as tx:
+            active = tx.execute(
+                "SELECT job_id FROM lb_warmup_jobs WHERE username=? AND status IN ('queued', 'running') LIMIT 1",
+                (username,),
+            ).fetchone()
+            if active:
+                raise RuntimeError(f"A ListenBrainz warm-up job is already active ({active['job_id']}).")
+            total_active_row = tx.execute(
+                "SELECT COUNT(*) AS c FROM lb_warmup_jobs WHERE status IN ('queued', 'running')"
+            ).fetchone()
+            if total_active_row and int(total_active_row["c"]) >= MAX_WARMUP_QUEUE_TOTAL:
+                raise RuntimeError(f"ListenBrainz warm-up queue is full (limit: {MAX_WARMUP_QUEUE_TOTAL}).")
+            tx.execute(
+                """
+                INSERT INTO lb_warmup_jobs(job_id, username, source, status, total_items, created_at)
+                VALUES (?, ?, ?, 'queued', ?, ?)
+                """,
+                (job_id, username, src_clean, len(clean), now),
+            )
+            tx.executemany(
+                """
+                INSERT OR IGNORE INTO lb_warmup_items(job_id, artist, title, album, dedup_key, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                [(job_id, it["artist"], it["title"], it["album"], it["dedup_key"], now) for it in clean],
+            )
+    except sqlite3.IntegrityError:
+        raise RuntimeError("A ListenBrainz warm-up job is already active for your account.")
     wake_warmup_worker()
     return get_warmup_job(job_id) or {"job_id": job_id, "status": "queued", "total_items": len(clean)}
 
@@ -499,6 +510,8 @@ def _is_cancelled(job_id: str) -> bool:
 
 def _warmup_loop() -> None:
     while True:
+        job_id = ""
+        username = ""
         try:
             job = _claim_next_warmup_job()
             if not job:
@@ -508,76 +521,101 @@ def _warmup_loop() -> None:
 
             job_id = str(job["job_id"])
             username = str(job["username"])
-            u = get_user(username)
-            lb_token = (u.get("lb_token") or "") if u else ""
-            if not lb_token:
-                with db_tx() as tx:
-                    tx.execute(
-                        "UPDATE lb_warmup_jobs SET status='error', error=?, finished_at=? WHERE job_id=?",
-                        ("ListenBrainz token missing", time.time(), job_id),
-                    )
-                continue
-
-            log_msg(f"[LB-WARMUP {job_id}] Starting import ({job['total_items']} tracks, source={job['source']})", user=username)
-            base_ts = int(time.time()) - 3600
-            ts_cursor = 0
-            fatal_err = ""
-
-            while True:
-                if _is_cancelled(job_id):
-                    log_msg(f"[LB-WARMUP {job_id}] Cancelled", user=username)
-                    break
-                conn = get_conn()
-                try:
-                    rows = conn.execute(
-                        "SELECT id, artist, title, album FROM lb_warmup_items WHERE job_id=? AND status='pending' ORDER BY id ASC LIMIT ?",
-                        (job_id, BATCH_SIZE),
-                    ).fetchall()
-                finally:
-                    conn.close()
-                if not rows:
-                    break
-
-                payload_items: list[dict] = []
-                ids: list[int] = []
-                for r in rows:
-                    ts_cursor += 1
-                    meta = {"artist_name": str(r["artist"]), "track_name": str(r["title"])}
-                    if r["album"]:
-                        meta["release_name"] = str(r["album"])
-                    payload_items.append({"listened_at": max(1, base_ts - ts_cursor * 240), "track_metadata": meta})
-                    ids.append(int(r["id"]))
-
-                ok, wait_sec, err_msg = _submit_lb_batch(lb_token, payload_items)
-                last_label = f"{rows[-1]['artist']} - {rows[-1]['title']}"[:120]
-                placeholders = ",".join("?" for _ in ids)
-                with db_tx() as tx:
-                    if ok:
-                        tx.execute(f"UPDATE lb_warmup_items SET status='submitted' WHERE id IN ({placeholders})", ids)
+            try:
+                u = get_user(username)
+                lb_token = (u.get("lb_token") or "") if u else ""
+                if not lb_token:
+                    with db_tx() as tx:
                         tx.execute(
-                            "UPDATE lb_warmup_jobs SET processed_items=processed_items+?, submitted_items=submitted_items+?, current_item=? WHERE job_id=?",
-                            (len(ids), len(ids), last_label, job_id),
+                            "UPDATE lb_warmup_jobs SET status='error', error=?, finished_at=? WHERE job_id=?",
+                            ("ListenBrainz token missing", time.time(), job_id),
                         )
+                    continue
+
+                log_msg(f"[LB-WARMUP {job_id}] Starting import ({job['total_items']} tracks, source={job['source']})", user=username)
+                base_ts = int(time.time()) - 3600
+                ts_cursor = 0
+                fatal_err = ""
+
+                while True:
+                    if _is_cancelled(job_id):
+                        log_msg(f"[LB-WARMUP {job_id}] Cancelled", user=username)
+                        break
+                    conn = get_conn()
+                    try:
+                        rows = conn.execute(
+                            "SELECT id, artist, title, album FROM lb_warmup_items WHERE job_id=? AND status='pending' ORDER BY id ASC LIMIT ?",
+                            (job_id, BATCH_SIZE),
+                        ).fetchall()
+                    finally:
+                        conn.close()
+                    if not rows:
+                        break
+
+                    payload_items: list[dict] = []
+                    ids: list[int] = []
+                    for r in rows:
+                        ts_cursor += 1
+                        meta = {"artist_name": str(r["artist"]), "track_name": str(r["title"])}
+                        if r["album"]:
+                            meta["release_name"] = str(r["album"])
+                        payload_items.append({"listened_at": max(1, base_ts - ts_cursor * 240), "track_metadata": meta})
+                        ids.append(int(r["id"]))
+
+                    ok, wait_sec, err_msg = _submit_lb_batch(lb_token, payload_items)
+                    last_label = f"{rows[-1]['artist']} - {rows[-1]['title']}"[:120]
+                    placeholders = ",".join("?" for _ in ids)
+                    with db_tx() as tx:
+                        if ok:
+                            tx.execute(f"UPDATE lb_warmup_items SET status='submitted' WHERE id IN ({placeholders})", ids)
+                            tx.execute(
+                                "UPDATE lb_warmup_jobs SET processed_items=processed_items+?, submitted_items=submitted_items+?, current_item=? WHERE job_id=?",
+                                (len(ids), len(ids), last_label, job_id),
+                            )
+                        else:
+                            tx.execute(f"UPDATE lb_warmup_items SET status='failed' WHERE id IN ({placeholders})", ids)
+                            tx.execute(
+                                "UPDATE lb_warmup_jobs SET processed_items=processed_items+?, failed_items=failed_items+?, current_item=?, error=? WHERE job_id=?",
+                                (len(ids), len(ids), last_label, err_msg, job_id),
+                            )
+                    if not ok and "auth rejected" in err_msg.lower():
+                        fatal_err = err_msg
+                        break
+                    if wait_sec > 0:
+                        time.sleep(wait_sec)
+
+                if not _is_cancelled(job_id):
+                    conn_s = get_conn()
+                    try:
+                        srow = conn_s.execute(
+                            "SELECT submitted_items, failed_items, total_items FROM lb_warmup_jobs WHERE job_id=?",
+                            (job_id,),
+                        ).fetchone()
+                    finally:
+                        conn_s.close()
+                    sub_cnt = int(srow["submitted_items"] or 0) if srow else 0
+                    fail_cnt = int(srow["failed_items"] or 0) if srow else 0
+                    if fatal_err or (fail_cnt > 0 and sub_cnt == 0):
+                        final_st = "error"
+                    elif fail_cnt > 0 and sub_cnt > 0:
+                        final_st = "partial_error"
                     else:
-                        tx.execute(f"UPDATE lb_warmup_items SET status='failed' WHERE id IN ({placeholders})", ids)
+                        final_st = "done"
+                    with db_tx() as tx:
                         tx.execute(
-                            "UPDATE lb_warmup_jobs SET processed_items=processed_items+?, failed_items=failed_items+?, current_item=?, error=? WHERE job_id=?",
-                            (len(ids), len(ids), last_label, err_msg, job_id),
+                            "UPDATE lb_warmup_jobs SET status=?, finished_at=?, error=CASE WHEN ?='' THEN error ELSE ? END WHERE job_id=?",
+                            (final_st, time.time(), fatal_err, fatal_err, job_id),
                         )
-                if not ok and "auth rejected" in err_msg.lower():
-                    fatal_err = err_msg
-                    break
-                if wait_sec > 0:
-                    time.sleep(wait_sec)
-
-            if not _is_cancelled(job_id):
-                final_st = "error" if fatal_err else "done"
-                with db_tx() as tx:
-                    tx.execute(
-                        "UPDATE lb_warmup_jobs SET status=?, finished_at=?, error=CASE WHEN ?='' THEN error ELSE ? END WHERE job_id=?",
-                        (final_st, time.time(), fatal_err, fatal_err, job_id),
-                    )
-                log_msg(f"[LB-WARMUP {job_id}] Finished ({final_st})", user=username)
+                    log_msg(f"[LB-WARMUP {job_id}] Finished ({final_st}, ok={sub_cnt}, failed={fail_cnt})", user=username)
+            except Exception as job_exc:
+                safe_msg = redact_secrets(str(job_exc))[:180]
+                log_msg(f"[LB-WARMUP {job_id}] Job error: {safe_msg}", level="ERROR", user=username)
+                with contextlib.suppress(Exception):
+                    with db_tx() as tx:
+                        tx.execute(
+                            "UPDATE lb_warmup_jobs SET status='error', error=?, finished_at=? WHERE job_id=? AND status='running'",
+                            (safe_msg, time.time(), job_id),
+                        )
         except Exception as exc:
             log_msg(f"[LB-WARMUP] Loop error: {exc}", level="ERROR")
             time.sleep(3.0)

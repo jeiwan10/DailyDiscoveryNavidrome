@@ -18,6 +18,7 @@ from discovery_modules.db import (
     get_blacklist,
     get_mb_cache_bulk,
     get_playlist_state,
+    get_system_nd_creds,
     get_user,
     get_user_storage,
     list_managed_files_fifo,
@@ -34,6 +35,7 @@ from discovery_modules.i18n import lang_context, tr
 from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_debug, log_msg
 from discovery_modules.providers import TrackQuery, download_with_fallback
+from discovery_modules.providers.base import normalize_dedup_text
 from discovery_modules.storage import (
     enforce_user_quota,
     find_and_link_from_global_index,
@@ -56,6 +58,8 @@ _PAREN_VERSION_RE = re.compile(rf"[\(\[][^\)\]]*\b{_VERSION_KEYWORD_RE}\b[^\)\]]
 _TRAILING_DASH_VERSION_RE = re.compile(rf"\s+-\s+.*\b{_VERSION_KEYWORD_RE}\b.*$", re.IGNORECASE)
 _TRAILING_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\b.*$", re.IGNORECASE)
 _ARTIST_SPLIT_RE = re.compile(r"\s*(?:,|&|/|\bx\b|\band\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*", re.IGNORECASE)
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_ISRC_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
 
 
 @contextlib.contextmanager
@@ -190,13 +194,14 @@ def _song_record(s: dict) -> dict:
         "norm": norm,
         "artist_norm": normalize_artist(artist),
         "title_norm": normalize_title(title),
+        "dedup_norm": f"{normalize_artist(artist)} {normalize_dedup_text(title)}".strip(),
     }
 
 
 def _is_playlist_owned_by(pl: dict, username: str) -> bool:
     owner = str(pl.get("owner") or "").strip()
     if not owner:
-        return True
+        return env_bool("SUBSONIC_ALLOW_EMPTY_OWNER", False)
     return owner.casefold() == (username or "").strip().casefold()
 
 
@@ -500,9 +505,7 @@ def trigger_admin_scan_if_allowed(is_admin: bool, creds: dict) -> None:
     if is_admin:
         subsonic_req("startScan", **creds)
     elif env_bool("ALLOW_SYSTEM_STARTSCAN", True):
-        sys_u = env_str("ND_USER", "")
-        sys_t = env_str("ND_TOKEN", "")
-        sys_s = env_str("ND_SALT", "")
+        sys_u, sys_t, sys_s = get_system_nd_creds()
         if not (sys_u and sys_t and sys_s):
             log_debug("Skipping startScan for non-admin user (system ND_TOKEN not configured)", user=creds["nd_user"])
             return
@@ -730,10 +733,10 @@ def sync_listenbrainz_weekly(
         tracks = pl.get("track") or []
         if not tracks:
             ident = (pl.get("identifier") or "").rstrip("/")
-            pl_mbid = ident.split("/")[-1] if ident else ""
-            if pl_mbid:
+            pl_mbid = ident.split("/")[-1].strip() if ident else ""
+            if pl_mbid and _UUID_RE.fullmatch(pl_mbid):
                 try:
-                    pl_url = f"https://api.listenbrainz.org/1/playlist/{pl_mbid}"
+                    pl_url = f"https://api.listenbrainz.org/1/playlist/{quote(pl_mbid, safe='')}"
                     with urllib.request.urlopen(urllib.request.Request(pl_url, headers=headers), timeout=20) as r:
                         full_pl = json.loads(r.read().decode("utf-8", errors="replace")).get("playlist") or {}
                         tracks = full_pl.get("track") or []
@@ -873,12 +876,14 @@ def build_playlist_tracks(
                 halt_logged = True
             continue
 
+        dedup_key = f"{a_norm} {normalize_dedup_text(rec['title'])}".strip() or norm
         linked = find_and_link_from_global_index(
             username,
-            norm,
+            dedup_key,
             discovery_dir,
             nextcloud_enabled=nc_enabled,
             dry_run=dry_run,
+            music_root=music_root,
         )
         if linked is not None:
             picked_norms.add(norm)
@@ -886,7 +891,8 @@ def build_playlist_tracks(
             downloaded_recs.append({"norm": norm, "artist_norm": a_norm})
             continue
 
-        q = TrackQuery(artist=rec["artist"], title=rec["title"], isrcs=list(rec.get("isrcs") or []), norm=norm)
+        valid_isrcs = [str(c).strip().upper() for c in (rec.get("isrcs") or []) if _ISRC_RE.fullmatch(str(c).strip().upper())]
+        q = TrackQuery(artist=rec["artist"], title=rec["title"], isrcs=valid_isrcs, norm=norm)
         res = download_with_fallback(q, discovery_dir, username, priority_list, dry_run=dry_run)
         if res.ok:
             if not dry_run:
@@ -1083,7 +1089,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             return "empty_library"
 
         if dirs_ok and not dry_run:
-            index_library_songs(local_pool, music_root)
+            index_library_songs(local_pool, music_root, username=username)
 
         if user_obj.get("weekly_playlists_enabled"):
             _report_progress(job_id, 45.0, "weekly", "Syncing ListenBrainz weekly playlists")

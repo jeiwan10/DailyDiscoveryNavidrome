@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="icon" type="image/svg+xml" href="./static/favicon.svg">
-<link rel="stylesheet" href="./static/styles.css">
+<link rel="stylesheet" href="./static/styles.css?v=j1">
 </head>
 <body class="theme-retro">
   <div id="login-overlay">
@@ -13,7 +13,7 @@
       <div class="window-header" style="cursor:default;"><div id="login-window-title" data-i18n="login_title">🔐 Sign In</div></div>
       <div class="window-body">
         <p id="login-hint-text" style="margin-bottom:8px;opacity:.88;" data-i18n="login_hint">Sign in with your account.</p>
-        <form id="loginForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+        <form id="loginForm" method="post" novalidate>
           <div class="form-row"><label for="nd-user" style="width:90px;" data-i18n="login_user">Username:</label><input type="text" id="nd-user" name="username" class="input-retro" required autocomplete="username"></div>
           <div class="form-row"><label for="nd-pass" style="width:90px;" data-i18n="login_pass">Password:</label><input type="password" id="nd-pass" name="password" class="input-retro" required autocomplete="current-password"></div>
           <div class="btn-row"><button type="submit" id="login-submit-btn" class="btn-retro btn-primary" disabled data-i18n="login_btn">Sign in »</button></div>
@@ -25,22 +25,22 @@
 
   <!-- Mobile Topbar & Slide-Out Navigation Drawer (non-Retro themes <= 720px) -->
   <header id="mobile-topbar" class="mobile-topbar">
-    <button type="button" id="mobile-menu-btn" class="mobile-menu-btn" onclick="toggleMobileDrawer(true)" aria-label="Menu">☰</button>
+    <button type="button" id="mobile-menu-btn" class="mobile-menu-btn" data-action="drawer-open" aria-label="Menu">☰</button>
     <span class="mobile-topbar-title" data-i18n="banner_title">Daily Discovery</span>
     <span id="mobile-clock" class="mobile-topbar-clock">00:00</span>
   </header>
-  <div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" onclick="toggleMobileDrawer(false)"></div>
+  <div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" data-action="drawer-close"></div>
   <aside id="mobile-drawer" class="mobile-drawer" aria-hidden="true">
     <div class="mobile-drawer-head">
       <div>
         <div class="mobile-drawer-title" data-i18n="banner_title">Daily Discovery</div>
         <div id="m-user-badge" class="mobile-drawer-sub">SQLite</div>
       </div>
-      <button type="button" class="mobile-drawer-close" onclick="toggleMobileDrawer(false)" aria-label="Close">✕</button>
+      <button type="button" class="mobile-drawer-close" data-action="drawer-close" aria-label="Close">✕</button>
     </div>
     <div class="mobile-drawer-section">
       <label for="m-theme-select" data-i18n="theme_label">Theme:</label>
-      <select id="m-theme-select" class="select-retro" onchange="setTheme(this.value)">
+      <select id="m-theme-select" class="select-retro" data-change="theme">
         <option value="retro" data-i18n="theme_retro">Retro XP</option>
         <option value="light" data-i18n="theme_light">Material Light</option>
         <option value="dark" data-i18n="theme_dark">Material Dark</option>
@@ -48,14 +48,14 @@
         <option value="y2k" data-i18n="theme_y2k">Y2K / Aero</option>
       </select>
       <label for="m-lang-select" style="margin-top:8px;" data-i18n="lang_label">Lang:</label>
-      <select id="m-lang-select" class="select-retro" onchange="setLanguage(this.value)">
+      <select id="m-lang-select" class="select-retro" data-change="lang">
         <option value="en">English</option><option value="ru">Русский</option>
       </select>
     </div>
     <nav id="mobile-drawer-links" class="mobile-drawer-links"></nav>
     <div class="mobile-drawer-foot">
       <span id="m-app-version" class="version-chip"></span>
-      <button type="button" class="btn-retro btn-danger" onclick="logoutUser()" data-i18n="btn_logout">Logout</button>
+      <button type="button" class="btn-retro btn-danger" data-action="logout" data-i18n="btn_logout">Logout</button>
     </div>
   </aside>
 
@@ -84,6 +84,10 @@
       <svg viewBox="0 0 24 24" fill="#eb743b"><path d="M12 2l9 5v10l-9 5-9-5V7z"/><path d="M12 6v12M8 9v6M16 9v6" stroke="#fff" stroke-width="1.8"/></svg>
       <span>ListenBrainz</span>
     </a>
+    <button type="button" class="desktop-icon desktop-icon-btn" id="docs-desktop-btn" data-action="open-docs">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="16" y2="7"/><line x1="9" y1="11" x2="16" y2="11"/></svg>
+      <span data-i18n="nav_docs">Guide</span>
+    </button>
     <a class="desktop-icon" href="https://github.com/jeiwan10/DailyDiscoveryNavidrome" target="_blank" rel="noopener noreferrer">
       <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2A10 10 0 0 0 8.8 21.5c.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.5 2.3 1.1 2.9.8.1-.6.3-1.1.6-1.3-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.2-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.6 9.6 0 0 1 5 0c2-1.3 2.8-1 2.8-1 .5 1.4.2 2.5.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.7-4.6 5 .4.3.7.9.7 1.9V21c0 .3.2.6.7.5A10 10 0 0 0 12 2z"/></svg>
       <span>GitHub</span>
@@ -92,11 +96,11 @@
 
   <main class="workspace-grid">
     <!-- ==================== MAIN CONTROL WINDOW ==================== -->
-    <div class="window" id="main-window" onmousedown="focusWindow('main-window')">
+    <div class="window" id="main-window" data-win-focus="main-window">
       <div class="window-header" data-target="main-window">
         <div data-i18n="win_main">📁 Daily Discovery – Control Portal</div>
         <div class="window-controls">
-          <span class="win-btn" onclick="minimizeWindow('main-window')" data-i18n-title="minimize" title="Minimize">_</span>
+          <span class="win-btn" data-action="minimize" data-arg="main-window" data-i18n-title="minimize" title="Minimize">_</span>
           <span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span>
         </div>
       </div>
@@ -111,11 +115,11 @@
         </div>
 
         <div class="tabs">
-          <button type="button" class="tab-btn active" onclick="switchTab('tab-control', this)" data-i18n="tab_control">Control</button>
-          <button type="button" class="tab-btn" onclick="switchTab('tab-profile', this)" data-i18n="tab_profile">Profile &amp; Storage</button>
-          <button type="button" class="tab-btn full-only" onclick="switchTab('tab-warmup', this); loadWarmupJobs();" data-i18n="tab_warmup">LB Warm-Up</button>
-          <button type="button" class="tab-btn" onclick="switchTab('tab-providers', this)" data-i18n="tab_providers">Downloaders Auth</button>
-          <button type="button" class="tab-btn admin-only" id="btn-tab-admin" style="display:none;" onclick="switchTab('tab-admin', this); loadAdminOverview();" data-i18n="tab_admin">Admin</button>
+          <button type="button" class="tab-btn active" data-tab="tab-control" data-i18n="tab_control">Control</button>
+          <button type="button" class="tab-btn" data-tab="tab-profile" data-i18n="tab_profile">Profile &amp; Storage</button>
+          <button type="button" class="tab-btn full-only" data-tab="tab-warmup" data-i18n="tab_warmup">LB Warm-Up</button>
+          <button type="button" class="tab-btn" data-tab="tab-providers" data-i18n="tab_providers">Downloaders Auth</button>
+          <button type="button" class="tab-btn admin-only" id="btn-tab-admin" style="display:none;" data-tab="tab-admin" data-i18n="tab_admin">Admin</button>
         </div>
 
         <div id="token-alerts"></div>
@@ -123,7 +127,7 @@
         <fieldset id="reauth-banner" class="notice-fieldset full-only" style="display:none;">
           <legend data-i18n="reauth_title">⚠ Navidrome Subsonic API</legend>
           <p style="margin-bottom:6px;" data-i18n="reauth_hint">Your Navidrome Subsonic token is missing or invalid. Enter your password to generate a new encrypted token+salt.</p>
-          <form id="reauthForm" class="btn-row" method="post" action="javascript:void(0);" onsubmit="return false;" autocomplete="off">
+          <form id="reauthForm" class="btn-row" method="post" autocomplete="off">
             <input type="text" id="reauth-user" name="username" class="input-retro" readonly style="max-width:130px;">
             <input type="password" id="reauth-pass" name="password" class="input-retro" data-i18n-placeholder="reauth_pass_ph" placeholder="Password" required autocomplete="new-password" style="max-width:150px;">
             <button type="submit" id="reauth-submit-btn" class="btn-retro" disabled data-i18n="reauth_btn">Update token</button>
@@ -144,7 +148,7 @@
             <legend data-i18n="sec_playlists">Playlists</legend>
             <details class="dl-advanced-details" id="pl-params-details">
               <summary data-i18n="pl_params_title">Playlist parameters</summary>
-              <form id="plParamsForm" method="post" action="javascript:void(0);" onsubmit="return false;" style="margin-top:8px;">
+              <form id="plParamsForm" method="post" style="margin-top:8px;">
                 <div class="form-row">
                   <label for="pl-total-tracks" data-i18n="lbl_pl_total">Tracks per playlist:</label>
                   <input type="number" min="1" step="1" id="pl-total-tracks" name="total_tracks" class="input-retro" value="150" required>
@@ -169,21 +173,23 @@
               </form>
             </details>
             <div class="btn-row">
-              <button type="button" class="btn-retro btn-primary" onclick="triggerRebuild(false, false)" data-i18n="btn_rebuild">Rebuild playlist</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="triggerRebuild(true, false)" data-i18n="btn_init">Initialize all 3 (--init)</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="triggerRebuild(false, true, false)" data-i18n="btn_dryrun">Preview (--dry-run)</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="triggerRebuild(false, false, true)" data-i18n="btn_local_only">Rebuild (local only)</button>
+              <button type="button" class="btn-retro btn-primary" data-action="rebuild" data-arg="normal" data-i18n="btn_rebuild">Rebuild playlist</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="init" data-i18n="btn_init">Initialize all 3 (--init)</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="dry" data-i18n="btn_dryrun">Preview (--dry-run)</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="local" data-i18n="btn_local_only">Rebuild (local only)</button>
+              <button type="button" class="help-tip" data-tip="tip_playlists" aria-label="?">?</button>
             </div>
           </fieldset>
 
           <fieldset class="tile-card tile-nc nc-only" id="nc-fieldset" style="display:none;">
             <legend data-i18n="sec_nc">Nextcloud Scan (occ files:scan)</legend>
             <div class="btn-row">
-              <button type="button" class="btn-retro btn-primary" onclick="triggerScan('all')" data-i18n="btn_scan_all">Scan Nextcloud (all)</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('music')">music</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('various')">Various</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('various_albums')">Various Albums</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="triggerScan('discovery')">DailyDiscovery</button>
+              <button type="button" class="btn-retro btn-primary" data-action="scan" data-arg="all" data-i18n="btn_scan_all">Scan Nextcloud (all)</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="music">music</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="various">Various</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="various_albums">Various Albums</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="discovery">DailyDiscovery</button>
+              <button type="button" class="help-tip" data-tip="tip_nc_scan" aria-label="?">?</button>
             </div>
           </fieldset>
 
@@ -197,7 +203,7 @@
         <div class="tab-pane" id="tab-profile">
           <fieldset class="full-only">
             <legend data-i18n="sec_profile">ListenBrainz &amp; Service Settings</legend>
-            <form id="profileForm" method="post" action="javascript:void(0);" onsubmit="return false;" autocomplete="off">
+            <form id="profileForm" method="post" autocomplete="off">
               <div class="form-row"><label data-i18n="lbl_service_active">Service active:</label><input type="checkbox" id="prof-active" name="service_active" value="1" class="switch-input" checked></div>
               <div class="form-row"><label for="prof-lb-user" data-i18n="lbl_lb_user">ListenBrainz user:</label><input type="text" id="prof-lb-user" name="lb_user" class="input-retro" autocomplete="off"></div>
               <div class="form-row"><label for="prof-lb-token" data-i18n="lbl_lb_token">ListenBrainz token:</label><input type="password" id="prof-lb-token" name="lb_token" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
@@ -212,14 +218,14 @@
             <div class="notice-box" data-i18n="activate_explain">Activation prepares DailyDiscovery, Various, and Various Albums inside your music library (1775) with two-level protection: existing folders and files are NEVER deleted.</div>
             <p id="user-activate-hint" style="margin-bottom:8px; font-weight:bold;"></p>
             <div class="btn-row">
-              <button type="button" id="btn-activate-svc" class="btn-retro btn-primary" onclick="activateUserService()" disabled data-i18n="btn_activate_svc">Activate Recommendation Service</button>
-              <button type="button" id="btn-deactivate-svc" class="btn-retro btn-danger" onclick="deactivateUserService()" style="display:none;" data-i18n="btn_deactivate_svc">Stop Recommendations</button>
+              <button type="button" id="btn-activate-svc" class="btn-retro btn-primary" data-action="activate-svc" disabled data-i18n="btn_activate_svc">Activate Recommendation Service</button>
+              <button type="button" id="btn-deactivate-svc" class="btn-retro btn-danger" data-action="deactivate-svc" style="display:none;" data-i18n="btn_deactivate_svc">Stop Recommendations</button>
             </div>
           </fieldset>
 
           <fieldset class="standalone-only" id="local-pwd-fieldset">
             <legend data-i18n="sec_local_pwd">Change Local Password</legend>
-            <form id="localPwdForm" method="post" action="javascript:void(0);" onsubmit="return false;" autocomplete="off">
+            <form id="localPwdForm" method="post" autocomplete="off">
               <div class="form-row"><label for="lp-old" data-i18n="lbl_old_pass">Current password:</label><input type="password" id="lp-old" name="old_password" class="input-retro" required autocomplete="current-password"></div>
               <div class="form-row"><label for="lp-new" data-i18n="lbl_new_pass">New password (min 8):</label><input type="password" id="lp-new" name="new_password" class="input-retro" required minlength="8" autocomplete="new-password"></div>
               <div class="form-row"><label for="lp-conf" data-i18n="lbl_conf_pass">Confirm password:</label><input type="password" id="lp-conf" class="input-retro" required minlength="8" autocomplete="new-password"></div>
@@ -231,7 +237,7 @@
             <legend data-i18n="sec_storage">Storage Folders &amp; Confirmation (Admin)</legend>
             <div class="notice-box" data-i18n="storage_notice">Folders DailyDiscovery, Various, and Various Albums are created ONLY after confirmation (1775). On error, permissions roll back; pre-existing folders are NEVER deleted.</div>
             <div id="suggested-libs" class="status-meta" style="margin-bottom:6px;"></div>
-            <form id="storageForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+            <form id="storageForm" method="post">
               <div class="form-row"><label>music_root:</label><input type="text" id="st-music" name="music_root" class="input-retro" required></div>
               <div class="form-row"><label>discovery_dir:</label><input type="text" id="st-disc" name="discovery_dir" class="input-retro" required></div>
               <div class="form-row"><label>various_dir:</label><input type="text" id="st-var" name="various_dir" class="input-retro" required></div>
@@ -259,7 +265,7 @@
           <div class="notice-box" data-i18n="warmup_notice">Runs in its own isolated background thread and never blocks downloads, Nextcloud scans, or playlist rotation. Requires your ListenBrainz token saved in Profile.</div>
           <fieldset>
             <legend data-i18n="sec_warmup_text">Import Track List</legend>
-            <form id="warmupTextForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+            <form id="warmupTextForm" method="post">
               <textarea id="warmup-text" class="input-retro" rows="5" data-i18n-placeholder="ph_warmup_text" placeholder="Artist - Title&#10;Artist - Album - Title"></textarea>
               <div class="btn-row">
                 <button type="submit" class="btn-retro btn-primary" data-i18n="btn_warmup_start">Start Warm-Up »</button>
@@ -270,16 +276,17 @@
             <legend data-i18n="sec_warmup_file">Upload Playlist File (.m3u, .m3u8, .txt, .csv, .json)</legend>
             <div class="form-row">
               <input type="file" id="warmup-file" accept=".m3u,.m3u8,.txt,.csv,.json,text/plain,application/json" class="input-retro">
-              <button type="button" class="btn-retro btn-tonal" id="btn-warmup-upload" onclick="uploadWarmupFile()" data-i18n="btn_warmup_upload">Upload &amp; Warm Up</button>
+              <button type="button" class="btn-retro btn-tonal" id="btn-warmup-upload" data-action="warmup-upload" data-i18n="btn_warmup_upload">Upload &amp; Warm Up</button>
             </div>
           </fieldset>
           <fieldset>
             <legend data-i18n="sec_warmup_fav">Import Favorites (Liked Tracks)</legend>
             <div class="btn-row">
-              <button type="button" class="btn-retro btn-primary" onclick="startWarmupFavorites('navidrome')" data-i18n="btn_fav_nd">From Navidrome</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="startWarmupFavorites('yadal')" data-i18n="btn_fav_tidal">From TIDAL</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="startWarmupFavorites('yamdl')" data-i18n="btn_fav_yandex">From Yandex Music</button>
-              <button type="button" class="btn-retro btn-tonal" onclick="startWarmupFavorites('gamdl')" data-i18n="btn_fav_apple">From Apple Music</button>
+              <button type="button" class="btn-retro btn-primary" data-action="warmup-fav" data-arg="navidrome" data-i18n="btn_fav_nd">From Navidrome</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="yadal" data-i18n="btn_fav_tidal">From TIDAL</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="yamdl" data-i18n="btn_fav_yandex">From Yandex Music</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="gamdl" data-i18n="btn_fav_apple">From Apple Music</button>
+              <button type="button" class="help-tip" data-tip="tip_warmup" aria-label="?">?</button>
             </div>
             <div id="warmup-status-msg" class="status-meta" style="margin-top:6px;"></div>
           </fieldset>
@@ -297,10 +304,10 @@
             <legend>TIDAL (yadal) — <a href="https://codeberg.org/tomkoid/yadal" target="_blank" rel="noopener noreferrer">tomkoid/yadal</a></legend>
             <p id="yadal-status-line" style="margin-bottom:6px;"></p>
             <p class="status-meta" style="margin-bottom:6px;" data-i18n="yadal_auth_desc">Processed locally by yadal via official TIDAL PKCE OAuth.</p>
-            <div class="btn-row"><button type="button" class="btn-retro btn-primary" onclick="startYadalAuth()" data-i18n="btn_start_yadal">Start TIDAL PKCE Auth</button></div>
+            <div class="btn-row"><button type="button" class="btn-retro btn-primary" data-action="yadal-auth" data-i18n="btn_start_yadal">Start TIDAL PKCE Auth</button><button type="button" class="help-tip" data-tip="tip_yadal_auth" aria-label="?">?</button></div>
             <div id="yadal-auth-box" style="display:none; margin-top:6px;">
               <div id="yadal-auth-link" style="margin-bottom:4px; word-break:break-all;"></div>
-              <div class="form-row"><input type="text" id="yadal-redirect-input" class="input-retro" autocomplete="off" placeholder="Paste redirect URL (https://tidal.com/android/login/auth?code=...)"><button type="button" class="btn-retro btn-tonal" onclick="sendYadalInput()">Submit</button></div>
+              <div class="form-row"><input type="text" id="yadal-redirect-input" class="input-retro" autocomplete="off" placeholder="Paste redirect URL (https://tidal.com/android/login/auth?code=...)"><button type="button" class="btn-retro btn-tonal" data-action="yadal-send">Submit</button></div>
               <pre id="yadal-pty-out" class="log-box" style="height:80px;"></pre>
             </div>
           </fieldset>
@@ -308,8 +315,22 @@
             <legend>Yandex Music (yamdl) — <a href="https://github.com/Stmol/yandex-music-downloader" target="_blank" rel="noopener noreferrer">Stmol/yamdl</a> &amp; <a href="https://github.com/MarshalX/yandex-music-api" target="_blank" rel="noopener noreferrer">MarshalX/yandex-music-api</a></legend>
             <p id="yamdl-status-line" style="margin-bottom:6px;"></p>
             <p class="status-meta" style="margin-bottom:6px;" data-i18n="yamdl_auth_desc">Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api.</p>
-            <div class="btn-row"><button type="button" class="btn-retro btn-primary" onclick="startYamdlAuth()" data-i18n="btn_start_yamdl">Start Yandex Device Auth</button></div>
+            <div class="btn-row"><button type="button" class="btn-retro btn-primary" data-action="yamdl-auth" data-i18n="btn_start_yamdl">Start Yandex Device Auth</button><button type="button" class="help-tip" data-tip="tip_yamdl_auth" aria-label="?">?</button></div>
             <div id="yamdl-auth-box" style="margin-top:6px; font-weight:bold;"></div>
+            <details class="gamdl-alt-details" id="yamdl-proxy-details">
+              <summary><span data-i18n="yamdl_proxy_title">Optional: HTTP / SOCKS5 proxy for Yandex Music</span> <button type="button" class="help-tip" data-tip="tip_yamdl_proxy" aria-label="?">?</button></summary>
+              <form id="yamdlProxyForm" method="post" autocomplete="off" style="margin-top:6px;">
+                <div class="form-row">
+                  <label for="yamdl-proxy-input" data-i18n="yamdl_proxy_lbl">Proxy URL:</label>
+                  <input type="text" id="yamdl-proxy-input" name="proxy_url" class="input-retro" autocomplete="off" data-i18n-placeholder="yamdl_proxy_ph" placeholder="http://host:port or socks5://user:pass@host:port">
+                </div>
+                <div id="yamdl-proxy-status" class="status-meta"></div>
+                <div class="btn-row">
+                  <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_proxy">Save proxy</button>
+                  <button type="button" class="btn-retro btn-tonal" data-action="yamdl-proxy-clear" data-i18n="btn_clear_proxy">Clear proxy</button>
+                </div>
+              </form>
+            </details>
           </fieldset>
           <fieldset>
             <legend>Apple Music (gamdl) — <a href="https://github.com/glomatico/gamdl" target="_blank" rel="noopener noreferrer">glomatico/gamdl</a></legend>
@@ -317,7 +338,7 @@
             <p class="status-meta" style="margin-bottom:6px;" data-i18n="gamdl_auth_desc">Processed via gamdl Python API. Apple password and 2FA code are NEVER stored or logged.</p>
             <div class="notice-box gamdl-warn-box" data-i18n="gamdl_security_warn">Transparency warning: Using third-party Apple Music clients may violate Apple Terms and carry higher risks for your Apple Account (device limits up to 90 days). Where possible, use a separate account and prefer local apple-auth.json import below.</div>
 
-            <form id="gamdlApiForm" method="post" action="javascript:void(0);" onsubmit="return false;" autocomplete="off">
+            <form id="gamdlApiForm" method="post" autocomplete="off">
               <div class="form-row">
                 <label for="gamdl-email" data-i18n="gamdl_lbl_email">Apple Account email:</label>
                 <input type="text" id="gamdl-email" name="email" class="input-retro" autocomplete="off" placeholder="name@icloud.com">
@@ -332,8 +353,9 @@
               </div>
               <div class="btn-row">
                 <button type="submit" id="gamdl-api-submit" class="btn-retro btn-primary" disabled data-i18n="btn_start_gamdl">Sign in to Apple Music</button>
-                <button type="button" id="gamdl-api-cancel" class="btn-retro btn-danger" style="display:none;" onclick="cancelGamdlApiAuth()" data-i18n="btn_gamdl_cancel">Cancel</button>
-                <button type="button" id="gamdl-verify-btn" class="btn-retro btn-tonal" onclick="verifyGamdlSession()" data-i18n="btn_gamdl_verify">Verify session</button>
+                <button type="button" id="gamdl-api-cancel" class="btn-retro btn-danger" style="display:none;" data-action="gamdl-cancel" data-i18n="btn_gamdl_cancel">Cancel</button>
+                <button type="button" id="gamdl-verify-btn" class="btn-retro btn-tonal" data-action="gamdl-verify" data-i18n="btn_gamdl_verify">Verify session</button>
+                <button type="button" class="help-tip" data-tip="tip_gamdl_auth" aria-label="?">?</button>
               </div>
             </form>
 
@@ -341,7 +363,7 @@
               <div class="form-row">
                 <label for="gamdl-2fa-code" data-i18n="gamdl_lbl_2fa">2FA verification code:</label>
                 <input type="text" id="gamdl-2fa-code" inputmode="numeric" class="input-retro" autocomplete="one-time-code" placeholder="123456">
-                <button type="button" class="btn-retro btn-primary" onclick="submitGamdl2fa()" data-i18n="btn_gamdl_send_2fa">Verify</button>
+                <button type="button" class="btn-retro btn-primary" data-action="gamdl-2fa" data-i18n="btn_gamdl_send_2fa">Verify</button>
               </div>
             </div>
             <div id="gamdl-api-status" class="status-meta" style="margin-top:6px;"></div>
@@ -351,11 +373,11 @@
               <p class="status-meta" style="margin:6px 0;" data-i18n="gamdl_alt_import_desc">Run gamdl auth on your own computer so your Apple password and 2FA never reach this server, then upload or pair apple-auth.json. Delete the local copy after importing.</p>
               <div class="form-row">
                 <input type="file" id="gamdl-import-file" accept=".json,application/json" class="input-retro">
-                <button type="button" class="btn-retro btn-tonal" onclick="uploadGamdlAuthFile()" data-i18n="btn_gamdl_upload">Upload file</button>
+                <button type="button" class="btn-retro btn-tonal" data-action="gamdl-upload" data-i18n="btn_gamdl_upload">Upload file</button>
               </div>
               <div class="btn-row">
-                <button type="button" class="btn-retro btn-tonal" onclick="startGamdlPairing()" data-i18n="btn_gamdl_pair">Generate one-time upload command</button>
-                <button type="button" class="btn-retro btn-tonal" id="gamdl-pair-copy" style="display:none;" onclick="copyGamdlPairCmd()" data-i18n="btn_gamdl_copy_cmd">Copy command</button>
+                <button type="button" class="btn-retro btn-tonal" data-action="gamdl-pair" data-i18n="btn_gamdl_pair">Generate one-time upload command</button>
+                <button type="button" class="btn-retro btn-tonal" id="gamdl-pair-copy" style="display:none;" data-action="gamdl-copy-cmd" data-i18n="btn_gamdl_copy_cmd">Copy command</button>
               </div>
               <pre id="gamdl-pair-cmd" class="log-box gamdl-cmd-box" style="display:none; margin-top:6px; height:auto; max-height:95px;"></pre>
               <div id="gamdl-import-status" class="status-meta" style="margin-top:4px;"></div>
@@ -363,10 +385,10 @@
 
             <details class="gamdl-alt-details">
               <summary data-i18n="gamdl_legacy_pty_title">Legacy terminal / PTY auth (deprecated)</summary>
-              <div class="btn-row" style="margin-top:6px;"><button type="button" class="btn-retro btn-tonal" onclick="startGamdlAuth()" data-i18n="btn_start_gamdl_pty">Start legacy PTY auth</button></div>
+              <div class="btn-row" style="margin-top:6px;"><button type="button" class="btn-retro btn-tonal" data-action="gamdl-pty-start" data-i18n="btn_start_gamdl_pty">Start legacy PTY auth</button></div>
               <div id="gamdl-pty-box-wrap">
                 <div id="gamdl-auth-box" style="display:none; margin-top:6px;">
-                  <div class="form-row"><input type="password" id="gamdl-pty-input" class="input-retro" autocomplete="off" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro btn-tonal" onclick="sendGamdlInput()">Send</button></div>
+                  <div class="form-row"><input type="password" id="gamdl-pty-input" class="input-retro" autocomplete="off" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro btn-tonal" data-action="gamdl-pty-send">Send</button></div>
                   <pre id="gamdl-pty-out" class="log-box" style="height:90px;"></pre>
                 </div>
               </div>
@@ -378,22 +400,22 @@
         <div class="tab-pane" id="tab-admin">
           <fieldset>
             <legend data-i18n="sec_debug">Diagnostics &amp; Debug Mode</legend>
-            <div class="btn-row"><button type="button" class="btn-retro btn-tonal" id="btn-debug-toggle" onclick="toggleDebugMode()">Debug: OFF</button><button type="button" class="btn-retro btn-primary" onclick="runDiagnostics()" data-i18n="btn_diag">Run System Diagnostics</button></div>
+            <div class="btn-row"><button type="button" class="btn-retro btn-tonal" id="btn-debug-toggle" data-action="debug-toggle">Debug: OFF</button><button type="button" class="btn-retro btn-primary" data-action="run-diag" data-i18n="btn_diag">Run System Diagnostics</button></div>
             <pre id="diag-out" class="log-box" style="height:100px; display:none; margin-top:6px;"></pre>
           </fieldset>
           <fieldset class="standalone-only" id="admin-local-users-fieldset">
-            <legend data-i18n="sec_admin_local_users">Local Accounts (Downloaders-Only Mode)</legend>
+            <legend data-i18n="sec_admin_local_users">Local Administrator (Downloaders-Only Mode)</legend>
+            <div class="notice-box" data-i18n="local_single_admin_note">Downloaders-Only mode is designed for a single local administrator account. For multi-user support, upgrade to full Navidrome SSO mode (install.sh --update --activate-navidrome).</div>
             <div id="local-users-wrap" class="table-scroll"></div>
-            <form id="localUserForm" method="post" action="javascript:void(0);" onsubmit="return false;" style="margin-top:8px;">
-              <div class="form-row"><label>Username:</label><input type="text" id="lu-name" name="username" class="input-retro" required></div>
-              <div class="form-row"><label>Password (min 8):</label><input type="password" id="lu-pass" name="password" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
-              <div class="form-row"><label>Admin:</label><input type="checkbox" id="lu-admin" name="is_admin" value="1" class="switch-input"></div>
-              <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_local_user">Save Local User</button></div>
+            <form id="localUserForm" method="post" style="margin-top:8px;">
+              <div class="form-row"><label>Username:</label><input type="text" id="lu-name" name="username" class="input-retro" required readonly></div>
+              <div class="form-row"><label>New password (min 8):</label><input type="password" id="lu-pass" name="password" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
+              <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_local_user">Update Admin Password</button></div>
             </form>
           </fieldset>
           <fieldset class="full-only" id="admin-pl-limits-fieldset">
             <legend data-i18n="sec_admin_pl_limits">Global Playlist Limits</legend>
-            <form id="adminPlLimitsForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+            <form id="adminPlLimitsForm" method="post">
               <div class="form-row">
                 <label for="gl-max-total" data-i18n="lbl_gl_max_total">Max tracks per playlist:</label>
                 <input type="number" min="1" step="1" id="gl-max-total" name="max_total" class="input-retro" value="200" required>
@@ -415,20 +437,20 @@
           <fieldset class="full-only" id="admin-prefetch-fieldset">
             <legend data-i18n="sec_admin_prefetch">MusicBrainz / ListenBrainz Cache Prefetcher</legend>
             <div id="admin-prefetch-status" class="status-meta" style="margin-bottom:6px;"></div>
-            <form id="prefetchForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+            <form id="prefetchForm" method="post">
               <div class="form-row">
                 <label for="pf-interval-hours" data-i18n="lbl_prefetch_interval">Full run interval (hours, 1–168):</label>
                 <input type="number" step="0.5" min="1" max="168" id="pf-interval-hours" name="interval_hours" class="input-retro" value="12" required>
               </div>
               <div class="btn-row">
                 <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_prefetch">Save Interval</button>
-                <button type="button" id="btn-prefetch-run" class="btn-retro btn-tonal" onclick="triggerAdminPrefetchRun()" data-i18n="btn_run_prefetch">Run Now (--force)</button>
+                <button type="button" id="btn-prefetch-run" class="btn-retro btn-tonal" data-action="prefetch-run" data-i18n="btn_run_prefetch">Run Now (--force)</button>
               </div>
             </form>
           </fieldset>
           <fieldset>
             <legend data-i18n="sec_admin_nc_global">Global Server Nextcloud OCC</legend>
-            <form id="globalNcForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+            <form id="globalNcForm" method="post">
               <div class="form-row"><label data-i18n="lbl_global_nc_en">Server Nextcloud OCC enabled:</label><input type="checkbox" id="glob-nc-en" name="enabled" value="1" class="switch-input"></div>
               <div class="form-row"><label for="glob-nc-cmd" data-i18n="lbl_global_nc_cmd">Default occ command:</label><input type="text" id="glob-nc-cmd" name="occ_cmd" class="input-retro" placeholder="php /var/www/nextcloud/occ"></div>
               <div class="form-row"><label for="glob-nc-profiles" data-i18n="lbl_global_nc_profiles">Named OCC presets (name=command):</label><textarea id="glob-nc-profiles" class="input-retro" rows="2" placeholder="nc2=docker exec -u www-data nc2 php /var/www/html/occ"></textarea></div>
@@ -439,7 +461,7 @@
             <legend data-i18n="sec_admin_users">Users, SSO, Quotas &amp; Storage</legend>
             <div id="admin-disk-info" class="status-meta" style="margin-bottom:6px;"></div>
             <div id="admin-users-wrap" class="table-scroll"></div>
-            <form id="adminUserForm" method="post" action="javascript:void(0);" onsubmit="return false;" style="margin-top:8px; border-top:1px solid rgba(128,128,128,0.25); padding-top:8px;">
+            <form id="adminUserForm" method="post" style="margin-top:8px; border-top:1px solid rgba(128,128,128,0.25); padding-top:8px;">
               <div class="form-row"><label>Username:</label><input type="text" id="adm-u" name="username" class="input-retro" required></div>
               <div class="form-row full-only"><label>SSO Enabled:</label><input type="checkbox" id="adm-sso" name="sso_enabled" value="1" class="switch-input"></div>
               <div class="form-row full-only"><label>Service Active:</label><input type="checkbox" id="adm-active" name="service_active" value="1" class="switch-input" checked></div>
@@ -468,24 +490,24 @@
         <span class="statusbar-right">
           <span id="user-badge">SQLite</span>
           <span id="app-version-label" class="version-chip"></span>
-          <button type="button" id="btn-logout" class="btn-logout-mini" onclick="logoutUser()" data-i18n="btn_logout">Logout</button>
+          <button type="button" id="btn-logout" class="btn-logout-mini" data-action="logout" data-i18n="btn_logout">Logout</button>
         </span>
       </div>
     </div>
 
     <!-- ==================== SEPARATE DOWNLOADER WINDOW / BLOCK ==================== -->
-    <div class="window" id="downloader-window" onmousedown="focusWindow('downloader-window')">
+    <div class="window" id="downloader-window" data-win-focus="downloader-window">
       <div class="window-header" data-target="downloader-window">
         <div data-i18n="win_downloader">⬇ Media Downloader &amp; Search</div>
         <div class="window-controls">
-          <span class="win-btn" onclick="minimizeWindow('downloader-window')" data-i18n-title="minimize" title="Minimize">_</span>
+          <span class="win-btn" data-action="minimize" data-arg="downloader-window" data-i18n-title="minimize" title="Minimize">_</span>
           <span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span>
         </div>
       </div>
       <div class="window-body">
         <details class="dl-advanced-details" id="dl-advanced-details">
           <summary data-i18n="dl_advanced_title">Advanced: Search in service</summary>
-          <form id="searchForm" method="post" action="javascript:void(0);" onsubmit="return false;" style="margin-top:8px;">
+          <form id="searchForm" method="post" style="margin-top:8px;">
             <div class="form-row">
               <label for="search-provider" data-i18n="lbl_search_provider">Search service:</label>
               <select id="search-provider" class="select-retro">
@@ -542,7 +564,7 @@
 
         <fieldset class="tile-card tile-dl">
           <legend data-i18n="sec_dl">Media Download (TIDAL / Yandex / Apple Music)</legend>
-          <form id="dlForm" method="post" action="javascript:void(0);" onsubmit="return false;">
+          <form id="dlForm" method="post">
             <div class="form-row">
               <label for="dl-provider" data-i18n="lbl_provider">Provider:</label>
               <select id="dl-provider" name="provider" class="select-retro">
@@ -580,18 +602,18 @@
     </div>
 
     <!-- ==================== EXECUTION LOG WINDOW ==================== -->
-    <div class="window" id="logs-window" onmousedown="focusWindow('logs-window')">
+    <div class="window" id="logs-window" data-win-focus="logs-window">
       <div class="window-header" data-target="logs-window">
         <div data-i18n="win_logs">📄 Execution Log (daily_discovery.log)</div>
-        <div class="window-controls"><span class="win-btn" onclick="minimizeWindow('logs-window')" data-i18n-title="minimize" title="Minimize">_</span><span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span></div>
+        <div class="window-controls"><span class="win-btn" data-action="minimize" data-arg="logs-window" data-i18n-title="minimize" title="Minimize">_</span><span class="win-btn disabled">□</span><span class="win-btn disabled">✕</span></div>
       </div>
       <div class="window-body">
         <div class="btn-row log-toolbar" style="margin-top:0; margin-bottom:6px;">
-          <button type="button" class="btn-retro btn-tonal" onclick="copyLogs()" data-i18n="btn_copy">Copy log</button>
-          <button type="button" class="btn-retro btn-tonal" onclick="downloadLogs()" data-i18n="btn_dl_log">Download .txt</button>
-          <button type="button" class="btn-retro btn-primary" onclick="refreshLogs(true)" data-i18n="btn_refresh">Refresh</button>
-          <select id="log-level-filter" class="lang-select" onchange="refreshLogs(true)"><option value="ALL">ALL</option><option value="DEBUG">DEBUG</option><option value="ERROR">ERROR/WARN</option></select>
-          <label class="inline-check"><input type="checkbox" id="log-mine-only" onchange="refreshLogs(true)"> <span data-i18n="lbl_mine_only">My logs</span></label>
+          <button type="button" class="btn-retro btn-tonal" data-action="copy-logs" data-i18n="btn_copy">Copy log</button>
+          <button type="button" class="btn-retro btn-tonal" data-action="dl-logs" data-i18n="btn_dl_log">Download .txt</button>
+          <button type="button" class="btn-retro btn-primary" data-action="refresh-logs" data-i18n="btn_refresh">Refresh</button>
+          <select id="log-level-filter" class="lang-select" data-change="logs-filter"><option value="ALL">ALL</option><option value="DEBUG">DEBUG</option><option value="ERROR">ERROR/WARN</option></select>
+          <label class="inline-check"><input type="checkbox" id="log-mine-only" data-change="logs-filter"> <span data-i18n="lbl_mine_only">My logs</span></label>
           <label class="inline-check" style="margin-left:auto;"><input type="checkbox" id="autoRefresh" checked> <span data-i18n="lbl_autorefresh">Auto</span></label>
         </div>
         <pre class="log-box" id="logs">Loading...</pre>
@@ -601,12 +623,12 @@
   </main>
 
   <div class="taskbar">
-    <div class="taskbar-item active" id="tb-main-window" onclick="toggleWindow('main-window')" data-i18n="tb_main">📁 Daily Discovery</div>
-    <div class="taskbar-item active" id="tb-downloader-window" onclick="toggleWindow('downloader-window')" data-i18n="tb_downloader">⬇ Downloader</div>
-    <div class="taskbar-item active" id="tb-logs-window" onclick="toggleWindow('logs-window')" data-i18n="tb_logs">📄 Log Viewer</div>
+    <div class="taskbar-item active" id="tb-main-window" data-action="toggle-win" data-arg="main-window" data-i18n="tb_main">📁 Daily Discovery</div>
+    <div class="taskbar-item active" id="tb-downloader-window" data-action="toggle-win" data-arg="downloader-window" data-i18n="tb_downloader">⬇ Downloader</div>
+    <div class="taskbar-item active" id="tb-logs-window" data-action="toggle-win" data-arg="logs-window" data-i18n="tb_logs">📄 Log Viewer</div>
     <div class="lang-box">
       <label for="theme-select" class="tb-lbl" data-i18n="theme_label">Theme:</label>
-      <select id="theme-select" class="lang-select" onchange="setTheme(this.value)">
+      <select id="theme-select" class="lang-select" data-change="theme">
         <option value="retro" data-i18n="theme_retro">Retro XP</option>
         <option value="light" data-i18n="theme_light">Material Light</option>
         <option value="dark" data-i18n="theme_dark">Material Dark</option>
@@ -614,13 +636,33 @@
         <option value="y2k" data-i18n="theme_y2k">Y2K / Aero</option>
       </select>
       <label for="lang-select" class="tb-lbl" data-i18n="lang_label">Lang:</label>
-      <select id="lang-select" class="lang-select" onchange="setLanguage(this.value)">
+      <select id="lang-select" class="lang-select" data-change="lang">
         <option value="en">English</option><option value="ru">Русский</option>
       </select>
     </div>
     <div class="taskbar-tray" id="tray-clock">00:00</div>
   </div>
+    <!-- Guide / README Popup Modal (all 5 themes + mobile) -->
+  <div id="docs-modal-backdrop" class="docs-modal-backdrop" data-action="close-docs" aria-hidden="true"></div>
+  <div id="docs-modal" class="window docs-modal" role="dialog" aria-modal="true" aria-labelledby="docs-modal-title" aria-hidden="true">
+    <div class="window-header docs-modal-header">
+      <div class="docs-header-left">
+        <button type="button" id="docs-back-btn" class="docs-back-btn" data-action="docs-back" style="display:none;" data-i18n="btn_back">← Back</button>
+        <div id="docs-modal-title" data-i18n="docs_title">📖 User Guide</div>
+      </div>
+      <div class="window-controls docs-modal-controls">
+        <button type="button" class="win-btn docs-close-btn" data-action="close-docs" data-i18n-title="btn_close" title="Close">✕</button>
+      </div>
+    </div>
+    <div class="window-body docs-modal-body">
+      <div id="docs-content" class="docs-content"></div>
+    </div>
+  </div>
+
+  <!-- Single floating tooltip popover for (?) buttons -->
+  <div id="dd-help-popover" class="dd-help-popover" role="tooltip" aria-hidden="true"></div>
+
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js"></script>
+  <script src="./static/app.js?v=j1"></script>
 </body>
 </html>

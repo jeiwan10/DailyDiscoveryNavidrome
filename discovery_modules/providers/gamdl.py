@@ -20,9 +20,10 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Iterator
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
-from discovery_modules.config import SCRIPT_DIR, env_int, env_str
+import random
+from discovery_modules.config import SCRIPT_DIR, env_float, env_int, env_str
 from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import (
     BaseProvider,
@@ -31,6 +32,7 @@ from discovery_modules.providers.base import (
     ensure_media_permissions,
     is_valid_audio_file,
     normalize_text as normalize,
+    sleep_interruptible,
     run_streaming_command,
     sanitize_path_component,
 )
@@ -69,17 +71,32 @@ def _gamdl_bin() -> str:
 
 
 @contextlib.contextmanager
-def _gamdl_auth_lock(username: str) -> Iterator[None]:
+def _gamdl_auth_lock(username: str, timeout_sec: float = 0.0) -> Iterator[None]:
     """Serialize read/modify/write-back of gamdl_auth.enc across cron and web worker."""
     lock_path = get_user_state_dir(username) / ".gamdl_auth.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        if timeout_sec and timeout_sec > 0:
+            deadline = time.monotonic() + float(timeout_sec)
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Apple Music session lock is busy")
+                    time.sleep(0.1)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            acquired = True
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             fh.close()
 
@@ -268,8 +285,15 @@ def import_auth_snapshot(username: str, raw_bytes: bytes) -> dict:
     if not ok:
         return {"ok": False, "error": msg}
     enc_p = _enc_auth_path(username)
-    with _gamdl_auth_lock(username):
-        write_encrypted_bytes(enc_p, raw_bytes, username=username)
+    try:
+        with _gamdl_auth_lock(username, timeout_sec=5.0):
+            write_encrypted_bytes(enc_p, raw_bytes, username=username)
+    except TimeoutError:
+        return {
+            "ok": False,
+            "busy": True,
+            "error": "Apple Music session is currently busy (download in progress). Try again shortly.",
+        }
     sf_extracted = _extract_storefront_from_raw(raw_bytes)
     if sf_extracted:
         from discovery_modules.db import set_setting
@@ -359,7 +383,8 @@ def create_pairing_token(username: str, import_url: str) -> dict:
     cmd = (
         f'(d="$(mktemp -d)" && trap \'rm -rf "$d"\' EXIT && '
         f'gamdl --config "$d/config.yml" auth --apple-auth-path "$d/apple-auth.json" && '
-        f'curl -fsS -X POST -H "X-Pairing-Token: {raw_token}" '
+        f'printf "X-Pairing-Token: {raw_token}\n" | '
+        f'curl -fsS -X POST -H @- '
         f'-F "file=@$d/apple-auth.json" "{import_url}")'
     )
     return {
@@ -564,57 +589,7 @@ def start_api_auth(
     return get_api_auth_status(username)
 
 
-def submit_api_auth(username: str, *, email: str = "", password: str = "", code: str = "") -> dict:
-    with _GAMDL_API_LOCK:
-        st = _GAMDL_API.get(username)
-        if not st or st.get("done"):
-            return get_api_auth_status(username)
-        step = st.get("step")
-        if step == "credentials":
-            if not email.strip() or not password:
-                st["error"] = "Apple Account email and password are required."
-                return get_api_auth_status(username)
-            st["error"] = ""
-            _drain_queue(st["_cred_q"])
-            try:
-                st["_cred_q"].put_nowait((email.strip(), password))
-            except queue.Full:
-                return get_api_auth_status(username)
-            st["step"] = "authenticating"
-            st["message"] = "Contacting Apple Store..."
-        elif step == "two_factor":
-            if not code.strip():
-                st["error"] = "Verification code is required."
-                return get_api_auth_status(username)
-            st["error"] = ""
-            _drain_queue(st["_2fa_q"])
-            try:
-                st["_2fa_q"].put_nowait(code.strip())
-            except queue.Full:
-                return get_api_auth_status(username)
-            st["step"] = "authenticating"
-            st["message"] = "Verifying code with Apple..."
-    time.sleep(0.2)
-    return get_api_auth_status(username)
-
-
-
-def cancel_api_auth(username: str) -> dict:
-    with _GAMDL_API_LOCK:
-        st = _GAMDL_API.get(username)
-        if st and not st.get("done"):
-            st["_cancelled"].set()
-            _drain_queue(st["_cred_q"])
-            _drain_queue(st["_2fa_q"])
-            st["step"] = "cancelled"
-            st["message"] = "Cancelling..."
-    return get_api_auth_status(username)
-
-
-
-def get_api_auth_status(username: str) -> dict:
-    with _GAMDL_API_LOCK:
-        st = _GAMDL_API.get(username)
+def _snapshot_api_auth_unlocked(st: dict | None) -> dict:
     if not st:
         return {
             "active": False,
@@ -636,6 +611,65 @@ def get_api_auth_status(username: str) -> dict:
         "storefront": str(st.get("storefront") or ""),
         "active_subscription": st.get("active_subscription"),
     }
+
+
+def submit_api_auth(username: str, *, email: str = "", password: str = "", code: str = "") -> dict:
+    should_sleep = False
+    with _GAMDL_API_LOCK:
+        st = _GAMDL_API.get(username)
+        if not st or st.get("done"):
+            return _snapshot_api_auth_unlocked(st)
+        step = st.get("step")
+        if step == "credentials":
+            if not email.strip() or not password:
+                st["error"] = "Apple Account email and password are required."
+                return _snapshot_api_auth_unlocked(st)
+            st["error"] = ""
+            _drain_queue(st["_cred_q"])
+            try:
+                st["_cred_q"].put_nowait((email.strip(), password))
+            except queue.Full:
+                return _snapshot_api_auth_unlocked(st)
+            st["step"] = "authenticating"
+            st["message"] = "Contacting Apple Store..."
+            should_sleep = True
+        elif step == "two_factor":
+            if not code.strip():
+                st["error"] = "Verification code is required."
+                return _snapshot_api_auth_unlocked(st)
+            st["error"] = ""
+            _drain_queue(st["_2fa_q"])
+            try:
+                st["_2fa_q"].put_nowait(code.strip())
+            except queue.Full:
+                return _snapshot_api_auth_unlocked(st)
+            st["step"] = "authenticating"
+            st["message"] = "Verifying code with Apple..."
+            should_sleep = True
+        snap = _snapshot_api_auth_unlocked(st)
+    if not should_sleep:
+        return snap
+    time.sleep(0.2)
+    return get_api_auth_status(username)
+
+
+
+def cancel_api_auth(username: str) -> dict:
+    with _GAMDL_API_LOCK:
+        st = _GAMDL_API.get(username)
+        if st and not st.get("done"):
+            st["_cancelled"].set()
+            _drain_queue(st["_cred_q"])
+            _drain_queue(st["_2fa_q"])
+            st["step"] = "cancelled"
+            st["message"] = "Cancelling..."
+    return get_api_auth_status(username)
+
+
+
+def get_api_auth_status(username: str) -> dict:
+    with _GAMDL_API_LOCK:
+        return _snapshot_api_auth_unlocked(_GAMDL_API.get(username))
 
 
 # --- Provider implementation ---
@@ -684,6 +718,7 @@ class GamdlProvider(BaseProvider):
             "--apple-auth-path", str(auth_file),
             "--song-codec-priority", env_str("GAMDL_CODEC_PRIORITY", "alac,aac"),
             "--drm-fallback", env_str("GAMDL_DRM_FALLBACK", "auto"),
+            "--concurrent-downloads", str(max(1, env_int("GAMDL_CONCURRENT_DOWNLOADS", 1))),
             "--no-progress",
         ]
         if use_flat_staging:
@@ -798,6 +833,14 @@ class GamdlProvider(BaseProvider):
             })
         return results
 
+    @staticmethod
+    def _is_safe_apple_url(raw_url: str) -> bool:
+        val = str(raw_url or "").strip()
+        if not val or any(ch.isspace() or ord(ch) < 32 for ch in val):
+            return False
+        sp = urlsplit(val)
+        return sp.scheme == "https" and (sp.hostname or "").lower() in ("music.apple.com", "classical.music.apple.com")
+
     def _itunes_fallback_url(self, artist: str, title: str, username: str = "") -> str | None:
         country = get_user_gamdl_storefront(username)
         ta, tt = normalize(artist), normalize(title)
@@ -811,8 +854,9 @@ class GamdlProvider(BaseProvider):
                 for it in items:
                     it_title = normalize(it.get("trackName") or "")
                     it_artist = normalize(it.get("artistName") or "")
-                    if (tt in it_title or it_title in tt) and (ta in it_artist or it_artist in ta):
-                        return it.get("trackViewUrl")
+                    v_url = str(it.get("trackViewUrl") or "").strip()
+                    if (tt in it_title or it_title in tt) and (ta in it_artist or it_artist in ta) and self._is_safe_apple_url(v_url):
+                        return v_url
             except Exception:
                 pass
 
@@ -822,8 +866,8 @@ class GamdlProvider(BaseProvider):
                 with urllib.request.urlopen(url, timeout=10) as resp:
                     items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
                 for it in items:
-                    v_url = it.get("trackViewUrl")
-                    if v_url:
+                    v_url = str(it.get("trackViewUrl") or "").strip()
+                    if v_url and self._is_safe_apple_url(v_url):
                         return v_url
             except Exception:
                 pass
@@ -841,8 +885,7 @@ class GamdlProvider(BaseProvider):
             log_msg(f"[DRY-RUN] gamdl: {query.artist} - {query.title} ({target_arg}) -> {outdir}", user=username)
             return DownloadResult(ok=False, provider=self.name)
 
-        stage = outdir / f".gamdl_stage_{int(time.time())}_{os.getpid()}"
-        stage.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".gamdl_stage_", dir=str(outdir)))
         log_msg(f"gamdl: {query.artist} - {query.title} ({target_arg}) -> {outdir}", user=username)
         try:
             with _gamdl_auth_lock(username):
@@ -864,6 +907,10 @@ class GamdlProvider(BaseProvider):
             if not new_files:
                 log_msg(f"[gamdl] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
                 return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
+            d_min = env_float("GAMDL_DELAY_MIN_SEC", 2.0)
+            d_max = env_float("GAMDL_DELAY_MAX_SEC", 6.0)
+            if max(d_min, d_max) > 0:
+                time.sleep(random.uniform(d_min, max(d_min, d_max)))
             return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
         except OSError as exc:
             return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
@@ -878,6 +925,11 @@ class GamdlProvider(BaseProvider):
         *,
         target_mode: str = "various",
         folder_name: str = "",
+        job_id: str = "",
+        cancel_event: threading.Event | None = None,
+        progress_cb=None,
+        created_files_out: list[Path] | None = None,
+        allow_lossy: bool = False,
     ) -> tuple[bool, str]:
         enc_p = _enc_auth_path(username)
         if not enc_p.is_file():
@@ -892,8 +944,7 @@ class GamdlProvider(BaseProvider):
                         auth_tmp, outdir, target_mode=target_mode, folder_name=folder_name
                     )
                     if use_flat_staging:
-                        stage = dest / f".gamdl_stage_{int(time.time())}_{os.getpid()}"
-                        stage.mkdir(parents=True, exist_ok=True)
+                        stage = Path(tempfile.mkdtemp(prefix=".gamdl_stage_", dir=str(dest)))
                         run_dir = stage
                     else:
                         run_dir = dest
@@ -903,11 +954,15 @@ class GamdlProvider(BaseProvider):
                     rc, output, timed_out = run_streaming_command(
                         cmd,
                         cwd=run_dir,
-                        timeout=900,
+                        timeout=env_int("GAMDL_URL_TIMEOUT_SEC", 1800),
                         username=username,
+                        job_id=job_id,
+                        cancel_event=cancel_event,
                     )
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "cancelled"
             if timed_out:
-                return False, "timeout (900s)"
+                return False, "timeout"
             if rc != 0:
                 return False, f"rc={rc}"
 
@@ -915,6 +970,8 @@ class GamdlProvider(BaseProvider):
                 moved = _move_staged_audio_flat(stage, dest)
                 if not moved:
                     return False, "No audio files were downloaded"
+                if created_files_out is not None:
+                    created_files_out.extend(moved)
                 return True, "ok"
 
             after = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
@@ -928,16 +985,21 @@ class GamdlProvider(BaseProvider):
                 ensure_media_permissions(fp)
             # Ensure Windows-safe filenames/folders on newly created entries only
             created_dirs: set[Path] = set()
+            final_audio_paths: list[Path] = []
             for fp in sorted(new_items):
                 try:
                     rel = fp.relative_to(dest)
                 except ValueError:
                     continue
+                cur_fp = fp
                 safe_stem = sanitize_path_component(fp.stem, fallback="track")
                 if safe_stem != fp.stem and not fp.is_symlink() and fp.is_file():
                     dst = _reserve_unique_destination(fp.parent, safe_stem, fp.suffix)
                     shutil.move(str(fp), str(dst))
                     ensure_media_permissions(dst)
+                    cur_fp = dst
+                if is_valid_audio_file(cur_fp):
+                    final_audio_paths.append(cur_fp.resolve())
                 for parent in rel.parents:
                     if parent != Path("."):
                         created_dirs.add(dest / parent)
@@ -949,6 +1011,12 @@ class GamdlProvider(BaseProvider):
                         if not target_d.exists():
                             with contextlib.suppress(OSError):
                                 d.rename(target_d)
+                                final_audio_paths = [
+                                    (target_d / p.relative_to(d)).resolve() if p.is_relative_to(d) else p
+                                    for p in final_audio_paths
+                                ]
+            if created_files_out is not None:
+                created_files_out.extend(final_audio_paths)
             return True, "ok"
         except OSError as exc:
             return False, str(exc)
