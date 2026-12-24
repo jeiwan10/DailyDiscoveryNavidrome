@@ -178,10 +178,20 @@ ask_secret() {
 }
 
 ask_yn() {
-  local prompt="$1" default="${2:-y}" ans hint="[Y/n]"
+  local prompt="$1" default="${2:-y}" ans="" hint="[Y/n]"
   [[ "$default" == "n" ]] && hint="[y/N]"
-  ans="$(read_tty "$prompt $hint: " 0)"; ans="${ans:-$default}"
-  [[ "$ans" =~ ^[YyДд]$ ]]
+  while true; do
+    ans="$(read_tty "$prompt $hint: " 0)"
+    ans="${ans//$'
+'/}"
+    ans="$(trim_spaces "$ans")"
+    [[ -z "$ans" ]] && ans="$default"
+    case "${ans,,}" in
+      y|yes|д|да|у) return 0 ;;
+      n|no|н|нет)   return 1 ;;
+      *) warn "$(t "Please enter y (yes) or n (no)." "Пожалуйста, введите y (да) или n (нет).")" ;;
+    esac
+  done
 }
 
 _is_allowed_env_key() {
@@ -358,16 +368,36 @@ except OSError as exc:
     print(f"Cannot open lock file {p}: {exc}", file=sys.stderr)
     sys.exit(1)
 
-deadline = time.monotonic() + timeout
+start_t = time.monotonic()
+deadline = start_t + timeout
+is_tty = sys.stderr.isatty()
+last_print = -1
+name = os.path.basename(p)
 try:
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)
+            if is_tty and last_print >= 0:
+                sys.stderr.write("\r" + (" " * 72) + "\r")
+                sys.stderr.flush()
             sys.exit(0)
         except BlockingIOError:
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
+                if is_tty and last_print >= 0:
+                    sys.stderr.write("\n")
+                    sys.stderr.flush()
                 sys.exit(2)
+            elapsed = int(now - start_t)
+            if is_tty and elapsed != last_print:
+                sys.stderr.write(f"\r[WAIT] Waiting for active lock ({name})... {elapsed}s/{int(timeout)}s")
+                sys.stderr.flush()
+                last_print = elapsed
+            elif not is_tty and elapsed > 0 and elapsed % 5 == 0 and elapsed != last_print:
+                sys.stderr.write(f"[WAIT] Waiting for active lock ({name})... {elapsed}s/{int(timeout)}s\n")
+                sys.stderr.flush()
+                last_print = elapsed
             time.sleep(0.5)
 finally:
     os.close(fd)
@@ -888,7 +918,11 @@ choose_language() {
 }
 
 maybe_wrap_in_screen() {
-  [[ "$MODE" != "install" || "$SCREEN_WRAP_DONE" -eq 1 || -n "${STY:-}" || -n "${TMUX:-}" || ! -r /dev/tty ]] && return 0
+  [[ "$SCREEN_WRAP_DONE" -eq 1 || -n "${STY:-}" || -n "${TMUX:-}" || ! -r /dev/tty ]] && return 0
+  case "$MODE" in
+    install|update|localupdate|reconfigure|restore) ;;
+    *) [[ "$ACTIVATE_NAVIDROME" -eq 1 ]] || return 0 ;;
+  esac
   explain "Screen keeps the installation running if your SSH connection drops." "Screen сохранит процесс установки при обрыве SSH-соединения."
   if ask_yn "Launch in screen to survive SSH disconnects? / Запустить в screen?" "y"; then
     if ! command -v screen >/dev/null 2>&1; then
@@ -2321,9 +2355,34 @@ PY_VER
 }
 
 setup_venv() {
+  log "$(t 'Preparing Python virtualenv and dependencies (may take 1-2 minutes)...' 'Подготовка Python venv и установка зависимостей (может занять 1–2 минуты)...')"
   python3 -m venv "$APP_DIR/venv"
   [[ -d "$APP_DIR/venv/bin" ]] && find "$APP_DIR/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
-  "$APP_DIR/venv/bin/pip" install --no-input -r "$APP_DIR/requirements.txt"
+  local pip_pid hb_pid="" pip_rc=0
+  "$APP_DIR/venv/bin/pip" install --no-input -r "$APP_DIR/requirements.txt" &
+  pip_pid=$!
+  (
+    local sec=0
+    while kill -0 "$pip_pid" 2>/dev/null; do
+      sleep 10
+      sec=$((sec + 10))
+      if kill -0 "$pip_pid" 2>/dev/null; then
+        printf "[..] %s (%ss)\n" "$(t 'Still installing Python dependencies...' 'Идёт установка Python-зависимостей...')" "$sec" >&2
+      else
+        break
+      fi
+    done
+  ) &
+  hb_pid=$!
+  set +e
+  wait "$pip_pid"
+  pip_rc=$?
+  set -e
+  kill "$hb_pid" 2>/dev/null || true
+  wait "$hb_pid" 2>/dev/null || true
+  if [[ "$pip_rc" -ne 0 ]]; then
+    return "$pip_rc"
+  fi
   chown -R root:"$SVC_GROUP" "$APP_DIR/venv"
   chmod -R u+rwX,g+rX,g-w,o-rwx "$APP_DIR/venv"
   [[ -d "$APP_DIR/venv/bin" ]] && find "$APP_DIR/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
@@ -2715,12 +2774,14 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
       EXTRA_FWD=()
       [[ "$ACTIVATE_NAVIDROME" -eq 1 ]] && EXTRA_FWD+=(--activate-navidrome)
       [[ "$DOWNLOADERS_ONLY" -eq 1 ]] && EXTRA_FWD+=(--downloaders-only)
+      [[ "$SCREEN_WRAP_DONE" -eq 1 ]] && EXTRA_FWD+=(--screen-wrapped)
       exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git "${EXTRA_FWD[@]}"
     fi
   fi
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
   create_snapshot_backup
+  log "$(t 'Stopping services and checking active background locks...' 'Остановка служб и проверка активных фоновых блокировок...')"
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
   if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 ||      ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 ||      ! wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30; then
     systemctl start discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
