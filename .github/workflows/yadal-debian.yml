@@ -39,13 +39,15 @@ jobs:
           mkdir out
           docker build -t dd-builder - <<'IMAGE'
           FROM rust:1-bookworm
-          RUN apt-get update -qq && apt-get install -y --no-install-recommends cmake pkg-config libssl-dev git
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends cmake pkg-config libssl-dev git ca-certificates
           IMAGE
           docker run --rm -i -e REV -e ARCH -e HOME=/tmp/home \
             -v "$PWD:/project:ro" -v "$PWD/out:/out" -w /tmp \
             --user "$(id -u):$(id -g)" dd-builder bash -euo pipefail <<'BUILD'
           mkdir -p "$HOME"
           export CARGO_HOME="$HOME/cargo" CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          git config --global http.version HTTP/1.1
           test "$(dpkg --print-architecture)" = "$ARCH"
           git clone --no-checkout https://codeberg.org/tomkoid/yadal.git /tmp/src
           cd /tmp/src
