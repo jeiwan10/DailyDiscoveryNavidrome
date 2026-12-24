@@ -2,6 +2,7 @@
 import base64
 import collections
 import contextlib
+import errno
 import hashlib
 import ipaddress
 import json
@@ -374,10 +375,17 @@ def _update_env_keys(updates: dict[str, str], drop_keys: set[str] | None = None)
 
 
 def _try_update_env_keys(updates: dict[str, str], drop_keys: set[str] | None = None) -> None:
+    env_parent = (SCRIPT_DIR / ".env").resolve().parent
+    if not os.access(env_parent, os.W_OK):
+        log_debug("Skipping .env write (directory read-only under systemd sandbox; SQLite remains authoritative)")
+        return
     try:
         _update_env_keys(updates, drop_keys=drop_keys)
     except OSError as exc:
-        log_msg(f"Could not persist settings to .env (SQLite remains authoritative): {exc}", level="WARN")
+        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            log_debug(f"Skipping .env write under read-only/restricted filesystem (SQLite remains authoritative): {exc}")
+        else:
+            log_msg(f"Could not persist settings to .env (SQLite remains authoritative): {exc}", level="WARN")
 
 
 def _update_env_navidrome_auth(user: str, token: str, salt: str, *, only_if_unset_or_same: bool = False) -> None:
@@ -1147,9 +1155,11 @@ def save_user_profile(
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     uname = user["username"]
-    prio = [p.strip().lower() for p in provider_priority.split(",") if p.strip() in ("yadal", "yamdl", "gamdl")]
-    if not prio:
-        prio = ["yadal", "yamdl", "gamdl"]
+    clean_raw = provider_priority.strip().lower()
+    if clean_raw in ("", "none"):
+        prio = []
+    else:
+        prio = [p.strip().lower() for p in clean_raw.split(",") if p.strip() in ("yadal", "yamdl", "gamdl")]
     kwargs: dict = {
         "lb_user": lb_user,
         "provider_priority": prio,
@@ -1347,13 +1357,24 @@ def provider_search(
     type: str = "track",
     limit: int = 20,
     storefront: str = "",
+    artist: str = "",
+    album: str = "",
+    title: str = "",
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     pname = (provider or "").strip().lower()
     if pname not in ("yadal", "yamdl", "gamdl"):
         raise HTTPException(status_code=400, detail="Unknown provider")
+    a_clean = (artist or "").strip()[:120]
+    al_clean = (album or "").strip()[:120]
+    t_clean = (title or "").strip()[:120]
     q_clean = (q or "").strip()
-    if len(q_clean) < 2 or len(q_clean) > 200:
+    if pname == "gamdl" and (a_clean or al_clean or t_clean):
+        combined = " ".join(p for p in (a_clean, al_clean, t_clean) if p).strip()
+        if len(combined) < 2 or len(combined) > 300:
+            raise HTTPException(status_code=400, detail="Enter at least 2 characters in Artist, Album, or Song title")
+        q_clean = combined
+    elif len(q_clean) < 2 or len(q_clean) > 200:
         raise HTTPException(status_code=400, detail="Search query must be 2..200 characters")
     stype = (type or "track").strip().lower()
     if stype not in ("track", "album"):
@@ -1366,7 +1387,16 @@ def provider_search(
         raise HTTPException(status_code=404, detail="Provider not found")
     try:
         if pname == "gamdl":
-            raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim, storefront=storefront.strip())
+            raw_results = prov.search(
+                q_clean,
+                user["username"],
+                search_type=stype,
+                limit=lim,
+                storefront=storefront.strip(),
+                artist=a_clean,
+                album=al_clean,
+                title=t_clean,
+            )
         else:
             raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim)
     except PermissionError as exc:

@@ -1230,3 +1230,12 @@ body #lossless-policy-modal .policy-modal-actions .btn-retro {
   width: 100%;
   text-align: center;
 }
+.prio-header-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 6px !important;
+  margin-top: 8px;
+  margin-bottom: 4px;
+  font-weight: bold;
+}

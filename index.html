@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="icon" type="image/svg+xml" href="./static/favicon.svg">
-<link rel="stylesheet" href="./static/styles.css?v=u1">
+<link rel="stylesheet" href="./static/styles.css?v=w1">
 </head>
 <body class="theme-retro">
   <div id="login-overlay">
@@ -209,7 +209,38 @@
               <div class="form-row"><label data-i18n="lbl_service_active">Service active:</label><input type="checkbox" id="prof-active" name="service_active" value="1" class="switch-input" checked></div>
               <div class="form-row"><label for="prof-lb-user" data-i18n="lbl_lb_user">ListenBrainz user:</label><input type="text" id="prof-lb-user" name="lb_user" class="input-retro" autocomplete="off"></div>
               <div class="form-row"><label for="prof-lb-token" data-i18n="lbl_lb_token">ListenBrainz token:</label><input type="password" id="prof-lb-token" name="lb_token" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
-              <div class="form-row"><label for="prof-prio" data-i18n="lbl_prio">Downloader priority:</label><input type="text" id="prof-prio" name="provider_priority" class="input-retro" value="yadal,yamdl,gamdl"></div>
+                            <input type="hidden" id="prof-prio" name="provider_priority" value="yadal,yamdl,gamdl">
+              <div class="prio-header-row">
+                <span data-i18n="lbl_prio">Downloader priority:</span>
+                <button type="button" class="help-tip" data-tip="tip_prio" aria-label="?">?</button>
+              </div>
+              <div class="form-row">
+                <label for="prio-slot-1" data-i18n="lbl_prio_1">1st priority:</label>
+                <select id="prio-slot-1" class="select-retro" data-change="prio-slot" data-slot="1">
+                  <option value="yadal">TIDAL (yadal)</option>
+                  <option value="yamdl">Yandex Music (yamdl)</option>
+                  <option value="gamdl">Apple Music (gamdl)</option>
+                  <option value="none" data-i18n="opt_prio_none">— Disabled —</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="prio-slot-2" data-i18n="lbl_prio_2">2nd priority:</label>
+                <select id="prio-slot-2" class="select-retro" data-change="prio-slot" data-slot="2">
+                  <option value="yadal">TIDAL (yadal)</option>
+                  <option value="yamdl">Yandex Music (yamdl)</option>
+                  <option value="gamdl">Apple Music (gamdl)</option>
+                  <option value="none" data-i18n="opt_prio_none">— Disabled —</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="prio-slot-3" data-i18n="lbl_prio_3">3rd priority:</label>
+                <select id="prio-slot-3" class="select-retro" data-change="prio-slot" data-slot="3">
+                  <option value="yadal">TIDAL (yadal)</option>
+                  <option value="yamdl">Yandex Music (yamdl)</option>
+                  <option value="gamdl">Apple Music (gamdl)</option>
+                  <option value="none" data-i18n="opt_prio_none">— Disabled —</option>
+                </select>
+              </div>
               <div class="form-row"><label data-i18n="lbl_weekly">Sync Weekly Exploration/Jams:</label><input type="checkbox" id="prof-weekly" name="weekly_playlists_enabled" value="1" class="switch-input" checked></div>
               <div class="form-row"><label data-i18n="lbl_weekly_dl">Download missing Weekly tracks:</label><input type="checkbox" id="prof-weekly-dl" name="weekly_download_missing" value="1" class="switch-input" checked></div>
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_profile">Save profile</button></div>
@@ -564,9 +595,29 @@
                 <option value="jp">Japan (JP)</option>
               </select>
             </div>
-            <div class="form-row">
+            <div class="form-row" id="search-query-row">
               <label for="search-query" data-i18n="lbl_search_query">Query:</label>
               <input type="text" id="search-query" class="input-retro" data-i18n-placeholder="ph_search_query" placeholder="Artist, album or track title">
+            </div>
+            <div id="search-apple-fields" style="display:none;">
+              <div class="prio-header-row" style="margin-top:2px;">
+                <span data-i18n="lbl_apple_search_hint">Apple Music search (exact names recommended):</span>
+                <button type="button" class="help-tip" data-tip="tip_apple_search" aria-label="?">?</button>
+              </div>
+              <div class="form-row">
+                <label for="search-artist" data-i18n="lbl_search_artist">Artist:</label>
+                <input type="text" id="search-artist" class="input-retro" data-i18n-placeholder="ph_search_artist" placeholder="Exact artist name (optional)">
+              </div>
+              <div class="form-row">
+                <label for="search-album" data-i18n="lbl_search_album">Album:</label>
+                <input type="text" id="search-album" class="input-retro" data-i18n-placeholder="ph_search_album" placeholder="Exact album title (optional)">
+              </div>
+              <div class="form-row">
+                <label for="search-title" data-i18n="lbl_search_title">Song title:</label>
+                <input type="text" id="search-title" class="input-retro" data-i18n-placeholder="ph_search_title" placeholder="Exact song title (optional)">
+              </div>
+            </div>
+            <div class="btn-row">
               <button type="submit" id="search-submit-btn" class="btn-retro btn-primary" data-i18n="btn_search">Search</button>
             </div>
           </form>
@@ -707,6 +758,6 @@
   <div id="dd-help-popover" class="dd-help-popover" role="tooltip" aria-hidden="true"></div>
 
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=s2"></script>
+  <script src="./static/app.js?v=y2"></script>
 </body>
 </html>

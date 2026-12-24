@@ -512,7 +512,7 @@ stateDiagram-v2
 | `GAMDL_CODEC_PRIORITY` | `alac,aac` | Приоритет кодеков аудиопотока Apple Music. |
 | `GAMDL_DRM_FALLBACK` | `auto` | Режим работы DRM (`auto`, `widevine`, `playready`). |
 | `GAMDL_STOREFRONT` | `""` | Регион каталога Apple Music (по умолчанию совпадает с `TIDAL_COUNTRY`). |
-| `PROVIDER_PRIORITY` | `yadal,yamdl,gamdl` | Приоритет выбора сервисов при скачивании рекомендаций. |
+| `PROVIDER_PRIORITY` | `yadal,yamdl,gamdl` | Приоритет выбора сервисов (настраивается 3 выпадающими списками в веб-панели; при отключении всех слотов загрузка отключается). |
 | `MAX_DOWNLOADS_PER_RUN` | `20` | Лимит скачиваемых новых треков за одну ротацию. |
 | `YADAL_MAX_FAILURES` | `3` | Порог ошибок подряд для отключения загрузок до конца ротации. |
 | `MUSIC_ROOT` | `/srv/music` | Корневой каталог основной музыкальной библиотеки. |

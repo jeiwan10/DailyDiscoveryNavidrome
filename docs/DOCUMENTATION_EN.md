@@ -512,7 +512,7 @@ When users select `Destination: Download ZIP`:
 | `GAMDL_CODEC_PRIORITY` | `alac,aac` | Preferred audio stream codec priority for Apple Music downloads. |
 | `GAMDL_DRM_FALLBACK` | `auto` | DRM decryption engine preference (`auto`, `widevine`, `playready`). |
 | `GAMDL_STOREFRONT` | `""` | Storefront country code for Apple Music searches (falls back to `TIDAL_COUNTRY`). |
-| `PROVIDER_PRIORITY` | `yadal,yamdl,gamdl` | Default fallback order for music providers. |
+| `PROVIDER_PRIORITY` | `yadal,yamdl,gamdl` | Default fallback order for music providers (configured via 3 ranked dropdowns in UI; empty list disables all downloads). |
 | `MAX_DOWNLOADS_PER_RUN` | `20` | Cap on new tracks downloaded during a single rotation run. |
 | `YADAL_MAX_FAILURES` | `3` | Circuit-breaker failure threshold before halting external downloads. |
 | `MUSIC_ROOT` | `/srv/music` | Root folder of the primary music library. |

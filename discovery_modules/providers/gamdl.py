@@ -746,6 +746,104 @@ class GamdlProvider(BaseProvider):
             cmd.extend(["--playready-device-path", prd])
         return cmd, dest, use_flat_staging
 
+    @staticmethod
+    def _build_canonical_apple_url(it: dict, stype: str, country: str) -> str:
+        raw_url = str(it.get("collectionViewUrl" if stype == "album" else "trackViewUrl") or "").strip()
+        if raw_url.startswith(("https://music.apple.com/", "https://classical.music.apple.com/")):
+            return raw_url
+        cc = (country or "us").strip().lower()
+        if not re.fullmatch(r"[a-z]{2}", cc):
+            cc = "us"
+        col_id = it.get("collectionId")
+        trk_id = it.get("trackId")
+        if col_id and str(col_id).isdigit():
+            if stype == "track" and trk_id and str(trk_id).isdigit():
+                return f"https://music.apple.com/{cc}/album/{col_id}?i={trk_id}"
+            return f"https://music.apple.com/{cc}/album/{col_id}"
+        return ""
+
+    @staticmethod
+    def _clean_search_term(raw: str) -> str:
+        return re.sub(r"[\s\-—–_/]+", " ", str(raw or "")).strip()
+
+    def _search_via_amp_api(
+        self,
+        username: str,
+        terms: list[str],
+        *,
+        stype: str,
+        limit: int,
+    ) -> list[dict] | None:
+        enc_p = _enc_auth_path(username)
+        if not enc_p.is_file() or enc_p.stat().st_size <= 10:
+            return None
+        try:
+            from gamdl.api import AppleMusicApi
+        except ImportError:
+            return None
+        if not hasattr(AppleMusicApi, "get_search_results"):
+            return None
+
+        amp_type = "albums" if stype == "album" else "songs"
+
+        async def _run(path: Path) -> list[dict]:
+            collected: list[dict] = []
+            seen_ids: set[str] = set()
+            async with await AppleMusicApi.from_apple_auth(path) as api:
+                for term in terms:
+                    try:
+                        raw = await api.get_search_results(term, types=amp_type, limit=min(25, limit))
+                    except Exception:
+                        continue
+                    bucket = ((raw or {}).get("results") or {}).get(amp_type) or {}
+                    data_list = bucket.get("data") or []
+                    for row in data_list:
+                        if not isinstance(row, dict):
+                            continue
+                        rid = str(row.get("id") or "").strip()
+                        if rid and rid in seen_ids:
+                            continue
+                        attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                        view_url = str(attrs.get("url") or "").strip()
+                        if not self._is_safe_apple_url(view_url):
+                            continue
+                        if rid:
+                            seen_ids.add(rid)
+                        rel_date = str(attrs.get("releaseDate") or "")
+                        yr = rel_date[:4] if len(rel_date) >= 4 and rel_date[:4].isdigit() else ""
+                        if stype == "album":
+                            collected.append({
+                                "provider": self.name,
+                                "kind": "album",
+                                "artist": str(attrs.get("artistName") or "").strip(),
+                                "album": str(attrs.get("name") or "").strip(),
+                                "title": "",
+                                "year": yr,
+                                "url": view_url,
+                            })
+                        else:
+                            collected.append({
+                                "provider": self.name,
+                                "kind": "track",
+                                "artist": str(attrs.get("artistName") or "").strip(),
+                                "album": str(attrs.get("albumName") or "").strip(),
+                                "title": str(attrs.get("name") or "").strip(),
+                                "year": yr,
+                                "url": view_url,
+                            })
+            return collected
+
+        try:
+            with _gamdl_auth_lock(username, timeout_sec=3.0):
+                with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=False) as auth_tmp:
+                    return asyncio.run(_run(auth_tmp))
+        except TimeoutError:
+            log_msg("[gamdl] AMP search skipped (session lock busy); falling back to iTunes Search API", level="DEBUG", user=username)
+            return None
+        except Exception as exc:
+            log_msg(f"[gamdl] AMP search failed ({_safe_gamdl_error(exc)}); falling back to iTunes Search API", level="DEBUG", user=username)
+            return None
+
     def search(
         self,
         query: str,
@@ -754,71 +852,141 @@ class GamdlProvider(BaseProvider):
         search_type: str = "track",
         limit: int = 20,
         storefront: str = "",
+        artist: str = "",
+        album: str = "",
+        title: str = "",
     ) -> list[dict]:
-        q = (query or "").strip()
+        a_in = self._clean_search_term(artist)
+        al_in = self._clean_search_term(album)
+        t_in = self._clean_search_term(title)
+        q_in = self._clean_search_term(query)
+
+        parts = [p for p in (a_in, al_in, t_in) if p]
+        q = " ".join(parts) if parts else q_in
         if not q:
             return []
+
         stype = "album" if search_type == "album" else "track"
         lim = max(1, min(int(limit), 50))
         country = get_user_gamdl_storefront(username, storefront)
 
-        def _do_fetch(term_str: str) -> list[dict]:
-            params = {
+        # Build prioritized search terms (exact + numeral variants like 2 <-> ii)
+        raw_terms: list[str] = [q]
+        if t_in and a_in and al_in:
+            raw_terms.append(f"{a_in} {t_in}")
+        if al_in and a_in and not t_in:
+            raw_terms.append(f"{a_in} {al_in}")
+        expanded_terms: list[str] = []
+        seen_t: set[str] = set()
+        for rt in raw_terms:
+            for cand in _expand_numeral_variants(rt):
+                low = cand.lower()
+                if low and low not in seen_t:
+                    seen_t.add(low)
+                    expanded_terms.append(cand)
+
+        def _score_result(res: dict) -> tuple:
+            ra = str(res.get("artist") or "").lower()
+            ral = str(res.get("album") or "").lower()
+            rt = str(res.get("title") or "").lower()
+            full = f"{ra} {ral} {rt}"
+
+            def _field_score(needle: str, hay: str) -> int:
+                if not needle:
+                    return 0
+                n_low = needle.lower()
+                variants = [v.lower() for v in _expand_numeral_variants(n_low)]
+                if any(hay == v for v in variants):
+                    return 4
+                if any(v in hay for v in variants):
+                    return 3
+                toks = set(re.findall(r"\w+", n_low))
+                if toks:
+                    return sum(1 for tok in toks if tok in hay)
+                return 0
+
+            if parts:
+                f_score = (
+                    _field_score(a_in, ra)
+                    + _field_score(al_in, ral)
+                    + _field_score(t_in, rt)
+                )
+                all_present = 1 if (
+                    (not a_in or any(v.lower() in ra for v in _expand_numeral_variants(a_in)))
+                    and (not al_in or any(v.lower() in ral for v in _expand_numeral_variants(al_in)))
+                    and (not t_in or any(v.lower() in rt for v in _expand_numeral_variants(t_in)))
+                ) else 0
+                return (all_present, f_score, -len(rt or ral))
+
+            q_toks = set(re.findall(r"\w+", q.lower()))
+            for arab, rom in [("2", "ii"), ("3", "iii"), ("1", "i"), ("4", "iv"), ("5", "v")]:
+                if arab in q_toks:
+                    q_toks.add(rom)
+                if rom in q_toks:
+                    q_toks.add(arab)
+            matched = sum(1 for tok in q_toks if tok in full)
+            exact = 1 if any(v.lower() in (rt if stype == "track" else ral) for v in _expand_numeral_variants(q)) else 0
+            return (matched, exact, -len(rt or ral))
+
+        # 1. Primary: live Apple Music catalog search via AppleMusicApi (if authenticated)
+        amp_results = self._search_via_amp_api(username, expanded_terms[:4], stype=stype, limit=lim)
+        if amp_results:
+            amp_results.sort(key=_score_result, reverse=True)
+            log_msg(f"[gamdl] AMP search returned {len(amp_results)} result(s) for '{q}' ({stype})", level="DEBUG", user=username)
+            return amp_results[:lim]
+
+        # 2. Fallback: iTunes Search API with browser User-Agent & attribute targeting
+        def _do_fetch(term_str: str, attr: str = "") -> list[dict]:
+            params: dict[str, object] = {
                 "term": term_str,
                 "media": "music",
                 "entity": "album" if stype == "album" else "song",
                 "country": country,
                 "limit": lim,
             }
+            if attr:
+                params["attribute"] = attr
             req_url = f"https://itunes.apple.com/search?{urlencode(params)}"
+            req = urllib.request.Request(req_url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
             try:
-                with urllib.request.urlopen(req_url, timeout=12) as resp:
+                with urllib.request.urlopen(req, timeout=12) as resp:
                     return json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
-            except Exception:
+            except Exception as exc:
+                log_msg(f"[gamdl] iTunes Search error ({country}/{attr or 'any'} '{term_str}'): {exc}", level="DEBUG", user=username)
                 return []
 
-        seen_ids = set()
-        items = []
+        seen_ids: set[str] = set()
+        items: list[dict] = []
 
-        # 1. Collect from all numeral variants (e.g. confessions 2 AND confessions ii)
-        for cand in _expand_numeral_variants(q):
-            for it in _do_fetch(cand):
-                iid = it.get("collectionId" if stype == "album" else "trackId")
+        def _add_items(batch: list[dict]) -> None:
+            for it in batch:
+                if not isinstance(it, dict):
+                    continue
+                iid = str(it.get("collectionId" if stype == "album" else "trackId") or "")
                 if iid and iid not in seen_ids:
                     seen_ids.add(iid)
                     items.append(it)
 
-        # 2. For multi-word queries (>=3 words), also query relaxed bigrams (e.g. "долина умерла")
-        if len(q.split()) >= 3:
+        for cand in expanded_terms[:4]:
+            _add_items(_do_fetch(cand))
+
+        if t_in and stype == "track":
+            for cand in _expand_numeral_variants(t_in)[:2]:
+                _add_items(_do_fetch(cand, "songTerm"))
+        if al_in:
+            for cand in _expand_numeral_variants(al_in)[:2]:
+                _add_items(_do_fetch(cand, "albumTerm"))
+        if a_in and not (t_in or al_in):
+            _add_items(_do_fetch(a_in, "artistTerm"))
+
+        if not parts and len(q.split()) >= 3:
             for rel in _relaxed_query_variants(q):
-                for it in _do_fetch(rel):
-                    iid = it.get("collectionId" if stype == "album" else "trackId")
-                    if iid and iid not in seen_ids:
-                        seen_ids.add(iid)
-                        items.append(it)
-
-        # 3. Score candidates by token overlap so exact/title matches rank highest
-        q_tokens = set(re.findall(r"\w+", q.lower()))
-        for arab, rom in [("2", "ii"), ("3", "iii"), ("1", "i"), ("4", "iv"), ("5", "v")]:
-            if arab in q_tokens: q_tokens.add(rom)
-            if rom in q_tokens: q_tokens.add(arab)
-
-        def _item_score(it: dict) -> tuple:
-            a = str(it.get("artistName") or "").lower()
-            t = str(it.get("trackName") or it.get("collectionName") or "").lower()
-            text = f"{a} {t}"
-            matched = sum(1 for tok in q_tokens if tok in text)
-            exact_title = 1 if q.lower() in t else 0
-            return (matched, exact_title, -len(t))
-
-        items.sort(key=_item_score, reverse=True)
+                _add_items(_do_fetch(rel))
 
         results: list[dict] = []
-        for it in items[:lim]:
-            if not isinstance(it, dict):
-                continue
-            view_url = str(it.get("collectionViewUrl" if stype == "album" else "trackViewUrl") or "").strip()
-            if not view_url.startswith(("https://music.apple.com/", "https://classical.music.apple.com/")):
+        for it in items:
+            view_url = self._build_canonical_apple_url(it, stype, country)
+            if not self._is_safe_apple_url(view_url):
                 continue
             raw_date = str(it.get("releaseDate") or "")
             year_str = raw_date[:4] if len(raw_date) >= 4 and raw_date[:4].isdigit() else ""
@@ -831,7 +999,9 @@ class GamdlProvider(BaseProvider):
                 "year": year_str,
                 "url": view_url,
             })
-        return results
+
+        results.sort(key=_score_result, reverse=True)
+        return results[:lim]
 
     @staticmethod
     def _is_safe_apple_url(raw_url: str) -> bool:
@@ -849,7 +1019,8 @@ class GamdlProvider(BaseProvider):
         for cand in _expand_numeral_variants(clean_q):
             url = f"https://itunes.apple.com/search?{urlencode({'term': cand, 'entity': 'song', 'country': country, 'limit': 5})}"
             try:
-                with urllib.request.urlopen(url, timeout=10) as resp:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
                     items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
                 for it in items:
                     it_title = normalize(it.get("trackName") or "")
@@ -863,7 +1034,8 @@ class GamdlProvider(BaseProvider):
         for rel in _relaxed_query_variants(clean_q):
             url = f"https://itunes.apple.com/search?{urlencode({'term': rel, 'entity': 'song', 'country': country, 'limit': 5})}"
             try:
-                with urllib.request.urlopen(url, timeout=10) as resp:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
                     items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
                 for it in items:
                     v_url = str(it.get("trackViewUrl") or "").strip()

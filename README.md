@@ -116,7 +116,7 @@ The interactive installer guides you through:
 
 ### Tab 2: Profile & Storage
 - **ListenBrainz User & Token:** Connects your personal ListenBrainz profile for recommendations.
-- **Downloader priority:** Comma-separated provider fallback order (e.g. `yadal,yamdl,gamdl`).
+- **Downloader priority:** 3 ranked priority dropdowns (1st, 2nd, 3rd) with an option to set any slot to `Disabled` to completely exclude that provider from automated downloads.
 - **Sync Weekly Exploration/Jams:** Automatically creates and updates ListenBrainz weekly playlists.
 - **Download missing Weekly tracks:** Downloads missing songs from `LB Weekly Exploration` / `Jams` into `DailyDiscovery`.
 - **Recommendation Service Activation:**
@@ -350,7 +350,7 @@ sudo bash install.sh
 
 ### Вкладка 2: Профиль и папки
 - **Пользователь и токен ListenBrainz:** Привязка профиля ListenBrainz для получения персональных рекомендаций.
-- **Приоритет загрузчиков:** Список сервисов через запятую в порядке приоритета (например `yadal,yamdl,gamdl`).
+- **Приоритет загрузчиков:** 3 выпадающих списка приоритета (1-й, 2-й, 3-й) с возможностью выбора «Отключен» для полного исключения сервиса из автоматических загрузок.
 - **Синхронизация Weekly Exploration/Jams:** Включение автоматического создания еженедельных плейлистов ListenBrainz.
 - **Скачивать недостающие для Weekly:** Загружает отсутствующие в библиотеке треки из `LB Weekly Exploration` / `Jams` в папку `DailyDiscovery`.
 - **Активация рекомендательного сервиса:**

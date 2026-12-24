@@ -276,7 +276,21 @@ const I18N = {
     sched_disabled: "Auto-build: paused by admin",
     sched_next: "Next",
     sched_last: "Last",
-    sched_never: "never"
+    sched_never: "never",
+    lbl_prio_1: "1st priority:",
+    lbl_prio_2: "2nd priority:",
+    lbl_prio_3: "3rd priority:",
+    opt_prio_none: "— Disabled —",
+    lbl_apple_search_hint: "Apple Music search (exact names recommended):",
+    tip_apple_search: "Fill in any 1, 2, or all 3 fields. Enter exact artist, album, or song titles for the most accurate Apple Music catalog results.",
+    lbl_search_artist: "Artist:",
+    lbl_search_album: "Album:",
+    lbl_search_title: "Song title:",
+    ph_search_artist: "Exact artist name (optional)",
+    ph_search_album: "Exact album title (optional)",
+    ph_search_title: "Exact song title (optional)",
+    search_apple_short: "Enter at least 2 characters in Artist, Album, or Song title.",
+    tip_prio: "Select the priority order for automated track downloads. Set any slot to Disabled to completely exclude that service from automatic downloads."
   },
   ru: {
     title: "Daily Discovery – Веб-портал",
@@ -551,7 +565,21 @@ const I18N = {
     sched_disabled: "Автосборка: отключена админом",
     sched_next: "Следующая",
     sched_last: "Последняя",
-    sched_never: "никогда"
+    sched_never: "никогда",
+    lbl_prio_1: "1-й приоритет:",
+    lbl_prio_2: "2-й приоритет:",
+    lbl_prio_3: "3-й приоритет:",
+    opt_prio_none: "— Отключен —",
+    lbl_apple_search_hint: "Поиск по Apple Music (лучше точные названия):",
+    tip_apple_search: "Заполните любое 1, 2 или все 3 поля. Для наиболее точного результата в каталоге Apple Music указывайте точные названия.",
+    lbl_search_artist: "Исполнитель:",
+    lbl_search_album: "Альбом:",
+    lbl_search_title: "Название песни:",
+    ph_search_artist: "Точное имя исполнителя (опционально)",
+    ph_search_album: "Точное название альбома (опционально)",
+    ph_search_title: "Точное название песни (опционально)",
+    search_apple_short: "Введите минимум 2 символа в поле «Исполнитель», «Альбом» или «Название песни».",
+    tip_prio: "Порядок использования загрузчиков при автосборке плейлистов. Выберите «Отключен», чтобы полностью исключить сервис из автоматических загрузок."
   }
 };
 
@@ -1131,7 +1159,8 @@ async function loadConfig(opts = {}) {
     if (!preserveForms) {
       document.getElementById("prof-active").checked = Boolean(prof.service_active);
       document.getElementById("prof-lb-user").value = prof.lb_user || "";
-      document.getElementById("prof-prio").value = (prof.provider_priority || ["yadal", "yamdl", "gamdl"]).join(",");
+      const userPrio = Array.isArray(prof.provider_priority) ? prof.provider_priority : ["yadal", "yamdl", "gamdl"];
+      renderProviderPrioritySlots(userPrio, preserveForms);
       document.getElementById("prof-weekly").checked = Boolean(prof.weekly_playlists_enabled);
       const wdlEl = document.getElementById("prof-weekly-dl");
       if (wdlEl) wdlEl.checked = Boolean(prof.weekly_download_missing ?? true);
@@ -1609,25 +1638,45 @@ async function loadWarmupJobs() {
 // --- Search inside Downloader Advanced Block ---
 function syncSearchStorefrontVisibility() {
   const pSel = document.getElementById("search-provider");
+  const isApple = Boolean(pSel && pSel.value === "gamdl");
   const sfRow = document.getElementById("search-storefront-row");
-  if (pSel && sfRow) {
-    sfRow.style.display = (pSel.value === "gamdl") ? "" : "none";
-  }
+  const qRow = document.getElementById("search-query-row");
+  const appleFields = document.getElementById("search-apple-fields");
+  if (sfRow) sfRow.style.display = isApple ? "" : "none";
+  if (qRow) qRow.style.display = isApple ? "none" : "";
+  if (appleFields) appleFields.style.display = isApple ? "" : "none";
 }
 document.getElementById("search-provider")?.addEventListener("change", syncSearchStorefrontVisibility);
+syncSearchStorefrontVisibility();
 
 document.getElementById("searchForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const provider = document.getElementById("search-provider").value;
   const stype = document.getElementById("search-type").value;
-  const q = (document.getElementById("search-query").value || "").trim();
   const statusEl = document.getElementById("search-status");
   const wrapEl = document.getElementById("search-results-wrap");
   const tbody = document.getElementById("search-results-body");
+  let q = "";
+  let extraQuery = "";
 
-  if (q.length < 2) {
-    statusEl.textContent = t("search_short");
-    return;
+  if (provider === "gamdl") {
+    const aVal = (document.getElementById("search-artist")?.value || "").trim();
+    const alVal = (document.getElementById("search-album")?.value || "").trim();
+    const tVal = (document.getElementById("search-title")?.value || "").trim();
+    q = [aVal, alVal, tVal].filter(Boolean).join(" ").trim();
+    if (q.length < 2) {
+      statusEl.textContent = t("search_apple_short");
+      return;
+    }
+    if (aVal) extraQuery += `&artist=${encodeURIComponent(aVal)}`;
+    if (alVal) extraQuery += `&album=${encodeURIComponent(alVal)}`;
+    if (tVal) extraQuery += `&title=${encodeURIComponent(tVal)}`;
+  } else {
+    q = (document.getElementById("search-query").value || "").trim();
+    if (q.length < 2) {
+      statusEl.textContent = t("search_short");
+      return;
+    }
   }
   statusEl.textContent = t("search_loading");
   wrapEl.style.display = "none";
@@ -1636,7 +1685,7 @@ document.getElementById("searchForm").addEventListener("submit", async (e) => {
   try {
     const sfVal = document.getElementById("search-storefront")?.value || "";
     const sfQuery = (provider === "gamdl" && sfVal && sfVal !== "auto") ? `&storefront=${encodeURIComponent(sfVal)}` : "";
-    const url = `./api/providers/${encodeURIComponent(provider)}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(stype)}&limit=20${sfQuery}`;
+    const url = `./api/providers/${encodeURIComponent(provider)}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(stype)}&limit=20${sfQuery}${extraQuery}`;
     const res = await apiFetch(url);
     if (handleUnauthorized(res)) return;
     const d = await res.json().catch(() => ({}));
@@ -2863,6 +2912,50 @@ async function cancelAndRemoveJob(jobId) {
 // ==========================================================================
 // YANDEX MUSIC PERSONAL PROXY
 // ==========================================================================
+
+// ==========================================================================
+// DOWNLOADER PRIORITY SLOTS (Smart Swap & Exclude)
+// ==========================================================================
+function renderProviderPrioritySlots(prioList, preserveInputs = false) {
+  const s1 = document.getElementById("prio-slot-1");
+  const s2 = document.getElementById("prio-slot-2");
+  const s3 = document.getElementById("prio-slot-3");
+  const hidden = document.getElementById("prof-prio");
+  if (!s1 || !s2 || !s3 || !hidden) return;
+
+  const valid = ["yadal", "yamdl", "gamdl"];
+  const clean = (prioList || []).filter((p) => valid.includes(p));
+  hidden.value = clean.join(",");
+
+  if (!preserveInputs) {
+    s1.value = clean[0] || "none";
+    s2.value = clean[1] || "none";
+    s3.value = clean[2] || "none";
+  }
+}
+
+function onPrioritySlotChange(changedEl) {
+  const s1 = document.getElementById("prio-slot-1");
+  const s2 = document.getElementById("prio-slot-2");
+  const s3 = document.getElementById("prio-slot-3");
+  const hidden = document.getElementById("prof-prio");
+  if (!s1 || !s2 || !s3 || !hidden || !changedEl) return;
+
+  const changedVal = changedEl.value;
+  const slots = [s1, s2, s3];
+
+  if (changedVal !== "none") {
+    slots.forEach((s) => {
+      if (s !== changedEl && s.value === changedVal) {
+        s.value = "none";
+      }
+    });
+  }
+
+  const active = slots.map((s) => s.value).filter((v) => v !== "none");
+  hidden.value = active.join(",");
+}
+
 function renderYamdlProxyStatus(info) {
   const el = document.getElementById("yamdl-proxy-status");
   if (!el) return;
@@ -3443,4 +3536,5 @@ document.addEventListener("change", (e) => {
   if (kind === "theme") setTheme(el.value);
   else if (kind === "lang") setLanguage(el.value);
   else if (kind === "logs-filter") refreshLogs(true);
+  else if (kind === "prio-slot") onPrioritySlotChange(el);
 });

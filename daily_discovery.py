@@ -766,7 +766,9 @@ def sync_listenbrainz_weekly(
     music_root = Path(st["music_root"]) if st.get("music_root") else Path()
     nc_enabled = bool(st.get("nextcloud_enabled"))
     allow_dl = bool(u_row.get("weekly_download_missing", 1)) and not no_download and dirs_ok
-    priority_list = u_row.get("provider_priority") or ["yadal", "yamdl", "gamdl"]
+    priority_list = u_row.get("provider_priority") if u_row.get("provider_priority") is not None else ["yadal", "yamdl", "gamdl"]
+    if not priority_list:
+        allow_dl = False
     bl = blacklist if blacklist is not None else get_blacklist(username)
     before_bl = set(bl)
     dlc = dl_counter if dl_counter is not None else {"count": 0, "consecutive_failures": 0}
@@ -965,7 +967,10 @@ def build_playlist_tracks(
     discovery_dir = Path(storage.get("discovery_dir") or "")
     music_root = Path(storage.get("music_root") or "")
     nc_enabled = bool(storage.get("nextcloud_enabled"))
-    priority_list = user_obj.get("provider_priority") or ["yadal", "yamdl", "gamdl"]
+    priority_list = user_obj.get("provider_priority") if user_obj.get("provider_priority") is not None else ["yadal", "yamdl", "gamdl"]
+    if not priority_list and not downloads_halted:
+        downloads_halted = True
+        log_msg("All download providers are disabled in profile; assembling from local library only", user=username)
 
     picked_norms = set(shared_picked_norms)
     artist_counts = dict(shared_artist_counts)
