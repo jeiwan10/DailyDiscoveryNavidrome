@@ -115,7 +115,14 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum yadal-linux-*.tar.gz > SHA256SUMS
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --latest=true --title "yadal Linux · ${REV:0:12} · r1" \
-            --notes "Unofficial Debian 12 builds from https://codeberg.org/tomkoid/yadal/commit/$REV. Copyright 2026 Tomkoid. GNU v3 license and third-party notices inside each archive." \
-            yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Uploading and overwriting assets with --clobber..."
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz SHA256SUMS
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest=true
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --latest=true --title "yadal Linux · ${REV:0:12} · r1" \
+              --notes "Unofficial Debian 12 builds from https://codeberg.org/tomkoid/yadal/commit/$REV. Copyright 2026 Tomkoid. GNU v3 license and third-party notices inside each archive." \
+              yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz SHA256SUMS
+          fi
