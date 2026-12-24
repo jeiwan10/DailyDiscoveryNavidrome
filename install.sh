@@ -337,12 +337,44 @@ apply_app_permissions() {
 # --- Maintenance Lock + Encrypted Full Backup (SQLite Backup API + .master.key) & Restore ---
 wait_for_active_jobs_lock() {
   local lock_file="$1" timeout_sec="${2:-60}"
+  [[ -e "$lock_file" ]] || return 0
+  if [[ -L "$lock_file" ]]; then
+    warn "$(t "Ignoring symlinked lock file: $lock_file" "Пропуск симлинка lock-файла: $lock_file")"
+    return 0
+  fi
   [[ -f "$lock_file" ]] || return 0
-  if command -v flock >/dev/null 2>&1; then
-    if ! flock -w "$timeout_sec" "$lock_file" true; then
-      err "$(t "Active job is holding lock ($lock_file) for >${timeout_sec}s; aborting maintenance to protect data." "Активная задача удерживает lock ($lock_file) >${timeout_sec}с; обслуживание отменено для защиты данных.")"
-      return 1
-    fi
+  if ! python3 - "$lock_file" "$timeout_sec" <<'PY_WAIT_LOCK'
+import errno, fcntl, os, sys, time
+p = sys.argv[1]
+timeout = max(0.0, float(sys.argv[2]))
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(p, flags)
+except FileNotFoundError:
+    sys.exit(0)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.exit(0)
+    print(f"Cannot open lock file {p}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+deadline = time.monotonic() + timeout
+try:
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            sys.exit(0)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                sys.exit(2)
+            time.sleep(0.5)
+finally:
+    os.close(fd)
+PY_WAIT_LOCK
+  then
+    err "$(t "Active job is holding lock ($lock_file) for >${timeout_sec}s; aborting maintenance to protect data." "Активная задача удерживает lock ($lock_file) >${timeout_sec}с; обслуживание отменено для защиты данных.")"
+    return 1
   fi
   return 0
 }
@@ -567,6 +599,7 @@ PY
   # Synchronize maintenance: stop services & wait for active discovery/prefetch locks
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
   wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || return 1
+  wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 || return 1
   wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30 || return 1
 
   local live_key="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
@@ -2437,7 +2470,7 @@ EOF
 }
 
 install_units_and_cron() {
-  local music_root="${MUSIC_ROOT:-/srv/music}" web_port="${WEB_PORT:-8765}" log_file="$APP_LOG_FILE" state_lock="${STATE_LOCK:-/tmp/daily_discovery.lock}"
+  local music_root="${MUSIC_ROOT:-/srv/music}" web_port="${WEB_PORT:-8765}" log_file="$APP_LOG_FILE" state_lock="${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}"
   local py_bin="${APP_DIR}/venv/bin/python"
   [[ -x "$py_bin" ]] || py_bin="/usr/bin/python3"
 
@@ -2688,10 +2721,13 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
   create_snapshot_backup
-  trap rollback_on_update_err ERR
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
-  wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60
-  wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30
+  if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 ||      ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 ||      ! wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30; then
+    systemctl start discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
+    err "$(t 'Update aborted cleanly because an active task holds the lock; services restarted.' 'Обновление безопасно отменено (активная задача удерживает lock); службы запущены обратно.')"
+    exit 1
+  fi
+  trap rollback_on_update_err ERR
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
