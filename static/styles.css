@@ -580,8 +580,11 @@ body.theme-metro .tab-btn {
 body.theme-metro .tab-btn:hover { color: rgba(0,0,0,0.78); }
 body.theme-metro .tab-btn.active { background: transparent; color: #000; font-weight: 400; border-bottom-color: #0078d7; padding-bottom: 8px; }
 body.theme-metro .tab-pane.active { animation: metroPaneIn .22s cubic-bezier(.2,.8,.2,1) both; }
-body.theme-metro #tab-control.active { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-body.theme-metro #tab-control .tile-status, body.theme-metro #tab-control .tile-jobs { grid-column: 1 / -1; }
+body.theme-metro #tab-control.active { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+body.theme-metro #tab-control .tile-status,
+body.theme-metro #tab-control .tile-playlists,
+body.theme-metro #tab-control .tile-nc,
+body.theme-metro #tab-control .tile-jobs { width: 100%; }
 body.theme-metro fieldset { background: #ffffff; border: none; border-left: 5px solid #0078d7; padding: 16px 18px; margin-bottom: 12px; }
 body.theme-metro #tab-control fieldset { margin-bottom: 0; }
 body.theme-metro #tab-control .tile-playlists { border-left-color: #60a917; }
