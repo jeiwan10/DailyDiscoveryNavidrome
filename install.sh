@@ -3025,8 +3025,9 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
   acquire_maint_lock || exit 1
-  local pf_lock_p="${MB_PREFETCH_LOCK:-$STATE_DIR/mb_prefetch.lock}"
-  local was_web_active=0 was_timer_active=0
+  pf_lock_p="${MB_PREFETCH_LOCK:-$STATE_DIR/mb_prefetch.lock}"
+  was_web_active=0
+  was_timer_active=0
   systemctl is-active --quiet discovery-web.service 2>/dev/null && was_web_active=1 || true
   systemctl is-active --quiet discovery-mb-prefetch.timer 2>/dev/null && was_timer_active=1 || true
   log "$(t 'Stopping services and checking active background locks...' 'Остановка служб и проверка активных фоновых блокировок...')"
@@ -3059,13 +3060,15 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   sync_env_from_example
   SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   if [[ -x "$APP_DIR/venv/bin/python" && -f "$APP_DIR/discovery_modules/migrate_v3.py" ]]; then
-    local mig_needs="0"
+    mig_needs="0"
     mig_needs="$(run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --check --json 2>/dev/null | python3 -c 'import json,sys; print("1" if json.load(sys.stdin).get("needs_migration") else "0")' 2>/dev/null || echo "0")"
     if [[ "$mig_needs" == "1" ]]; then
       log "$(t 'Legacy v2 schema detected — v3 UUID migration required' 'Обнаружена старая схема v2 — требуется миграция на v3 (UUID)')"
       if ! ask_yn "$(t 'Migrate all accounts, tokens, proxies & sessions to v3 UUID schema now (shadow copy + round-trip verification + backup)?' 'Перенести все учётные записи, токены, прокси и сессии на схему v3 (UUID) с теневой копией, проверкой и бэкапом?')" "y"; then
         err "$(t 'Migration declined by user. Rolling back safely to keep v2 and all credentials intact.' 'Миграция отклонена. Выполняется безопасный откат с сохранением v2 и всех ключей.')"
-        return 1
+        trap - ERR
+        [[ -n "${LAST_SNAPSHOT_DIR:-}" ]] && restore_from_snapshot "$LAST_SNAPSHOT_DIR" || true
+        exit 1
       fi
       run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --dry-run
       run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --migrate
