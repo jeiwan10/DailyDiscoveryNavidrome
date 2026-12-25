@@ -6,7 +6,7 @@
 
 # Daily Discovery for Navidrome 🎵
 
-**A self-hosted Spotify Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
+**A self-hosted Spotify / Apple Music / Yandex Music / Tidal Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
 
 <p>
   <a href="docs/DOCUMENTATION_EN.md"><img src="https://img.shields.io/badge/Docs-English-a8c7fa?style=flat-square&labelColor=f3f6fc" alt="English Docs"></a>
@@ -74,7 +74,7 @@ cd DailyDiscoveryNavidrome
 sudo bash install.sh
 
 # Or Standalone Mode: Downloader portal, catalog search, ZIP downloads & Nextcloud only
-# sudo bash install.sh --downloaders-only
+sudo bash install.sh --downloaders-only
 ```
 
 The interactive installer guides you through:
@@ -240,8 +240,8 @@ All themes persist **per user** in SQLite (`users.ui_theme`) and display the **v
 ---
 
 ## 📄 License
-Licensed for **free non-commercial use** under the **PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE).  
-Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/yadal.txt](licenses/yadal.txt), upstream `codeberg.org/tomkoid/yadal` commit `683d16b6bd88`), `yandex-music-api` (LGPL-3.0), `yamdl` and `gamdl` (MIT).
+Licensed under the **GPL-3.0** — see [LICENSE](LICENSE).  
+Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/yadal.txt](licenses/yadal.txt), upstream `codeberg.org/tomkoid/yadal` commit `683d16b6bd88`), `yandex-music-api` (LGPL-3.0, [licenses/yandex-music-api.txt](licenses/yandex-music-api.txt)), `yamdl` and `gamdl` (MIT).
 
 ---
 
@@ -253,7 +253,7 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/ya
 
 # Daily Discovery для Navidrome 🎵
 
-**Self-hosted аналог Discover Weekly и Release Radar из Spotify для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и подключаемых загрузчиков (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
+**Self-hosted аналог Discover Weekly и Release Radar из Spotify / Apple Music / Яндекс Музыки / Tidal для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и подключаемых загрузчиков (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
 
 </div>
 
@@ -308,7 +308,7 @@ cd DailyDiscoveryNavidrome
 sudo bash install.sh
 
 # Автономный режим: только веб-панель загрузчика, поиск, ZIP и Nextcloud
-# sudo bash install.sh --downloaders-only
+sudo bash install.sh --downloaders-only
 ```
 
 Интерактивный установщик поэтапно запросит:
@@ -474,5 +474,5 @@ sudo bash install.sh
 ---
 
 ## 📄 Лицензия
-Проект распространяется для **бесплатного некоммерческого использования** на условиях **PolyForm Noncommercial License 1.0.0** — см. [LICENSE](LICENSE).  
-Сторонние компоненты сохраняют свои лицензии: `yadal` (GPL-3.0, [licenses/yadal.txt](licenses/yadal.txt), апстрим `codeberg.org/tomkoid/yadal` коммит `683d16b6bd88`), `yandex-music-api` (LGPL-3.0), `yamdl` и `gamdl` (MIT).
+Проект распространяется на условиях **GPL-3.0** — см. [LICENSE](LICENSE).  
+Сторонние компоненты сохраняют свои лицензии: `yadal` (GPL-3.0, [licenses/yadal.txt](licenses/yadal.txt), апстрим `codeberg.org/tomkoid/yadal` коммит `683d16b6bd88`), `yandex-music-api` (LGPL-3.0, [licenses/yandex-music-api.txt](licenses/yandex-music-api.txt)), `yamdl` и `gamdl` (MIT).
