@@ -1,7 +1,7 @@
 <div align="center">
 
 <p>
-  <img src="docs/banner.png" alt="Daily Discovery for Navidrome" width="600" height="100">
+  <img src="docs/banner.svg" alt="Daily Discovery for Navidrome" width="600" height="100">
 </p>
 
 # Daily Discovery for Navidrome 🎵
@@ -157,7 +157,7 @@ All credentials are encrypted per user with HKDF-SHA256 and stored in `state/use
   - `Folder (optional)`: Custom subfolder name inside your destination.
   - `Destination`: Choose `Various`, `Various Albums`, `music`, or `Download ZIP`.
 - **Multipart ZIP Archives:** Large downloads are automatically split into manageable parts (e.g. 1.8 GB). Each part can be downloaded with a single click via secure temporary cookies and cleaned up afterwards with `Delete archive`.
-- **Yandex Music Lossless Policy:** When submitting a Yandex Music playlist, you are prompted to choose whether non-lossless tracks should be skipped or downloaded in the maximum available quality (lossless or lossy). For single tracks/albums without lossless, the task pauses and lets you confirm lossy download or cancel.
+- **Yandex Music Lossy Policy (`auto` / `yes` / `no`):** In Downloaders Auth -> Yandex Music, choose *Download lossy if no lossless*: `Automatically` (default: scheduled runs download best available without prompting; manual UI downloads ask **once** if lossless is missing, resuming via `resume_from_idx`), `Yes` (never asks, falls back to max lossy), or `No` (never asks, strictly skips tracks without lossless).
 - **Safe Task Cancellation:** Stopping an active download gives you the option to keep or delete partially downloaded files.
 
 ---
@@ -196,7 +196,7 @@ The **Admin** tab is available exclusively to administrators:
 |---|---|
 | `sudo bash install.sh --check` | Verify systemd units, timer, cron, database integrity, binaries, and listening port |
 | `sudo bash install.sh --dry-run` | Run rotation simulation without writing or deleting any files |
-| `sudo bash install.sh --update` | Fetch latest release, prompt for backup passphrase, update, verify dependencies, reload |
+| `sudo bash install.sh --update` | Fetch latest `main` branch snapshot, stop services under maint lock, create encrypted backup (fail-closed without TTY unless `--allow-plaintext-backup`), update, verify dependencies, reload |
 | `sudo bash install.sh --update --activate-navidrome` | Upgrade standalone deployment to full Navidrome SSO (re-encrypts tokens automatically) |
 | `sudo bash install.sh --reset-admin-password` | Reset local administrator password in `--downloaders-only` mode |
 | `sudo bash install.sh --restore` | Interactive restore from saved snapshots (supports `.tar.gz.enc`, `.tar.gz`, and legacy dirs) |
@@ -391,7 +391,7 @@ sudo bash install.sh --downloaders-only
   - `Папка (опционально)`: Имя подпапки в месте назначения.
   - `Назначение`: `Various`, `Various Albums`, `music` или `Скачать ZIP`.
 - **Многочастные ZIP-архивы:** Большие загрузки автоматически делятся на части (например по 1.8 ГБ). Каждая часть скачивается по защищённой временной cookie и может быть удалена кнопкой `Удалить архив`.
-- **Политика качества Яндекс.Музыки:** При отправке плейлиста Яндекс.Музыки система предупредит о возможных треках без FLAC и предложит выбор: пропустить треки без lossless или скачать в максимальном доступном качестве (lossless или lossy). Для отдельных треков и альбомов без lossless задача встанет на паузу с кнопками подтверждения lossy или отмены.
+- **Политика качества Яндекс.Музыки (`auto` / `yes` / `no`):** В настройках Яндекс.Музыки (вкладка «Загрузчики») доступен выбор «Качать в lossy, если нет lossless»: `Автоматически` (по умолчанию: автосборка по таймеру качает как получится без вопросов, а ручная загрузка в UI спрашивает **1 раз** при проблемах с lossless с продолжением по `resume_from_idx`), `Да` (никогда не спрашивает, всегда докачивает макс. доступный lossy) или `Нет` (никогда не спрашивает, строго пропускает треки без lossless).
 - **Безопасная отмена загрузки:** При остановке активного скачивания система предложит сохранить или удалить частично скачанные файлы.
 
 ---
@@ -430,7 +430,7 @@ sudo bash install.sh --downloaders-only
 |---|---|
 | `sudo bash install.sh --check` | Проверка служб systemd, таймера, cron, базы SQLite, бинарников и порта |
 | `sudo bash install.sh --dry-run` | Симуляция ротации без записи и удаления файлов |
-| `sudo bash install.sh --update` | Обновление до свежей версии с запросом пароля шифрования бэкапа и автопроверкой |
+| `sudo bash install.sh --update` | Обновление из ветки `main` с удержанием maint lock, шифрованным бэкапом (без TTY — отказ, если не указан `--allow-plaintext-backup`), проверкой зависимостей и перезапуском |
 | `sudo bash install.sh --update --activate-navidrome` | Переход из режима «только загрузчик» в полный режим Navidrome SSO |
 | `sudo bash install.sh --reset-admin-password` | Сброс пароля локального администратора в режиме `--downloaders-only` |
 | `sudo bash install.sh --restore` | Восстановление из сохранённых бэкапов (`.tar.gz.enc`, `.tar.gz` и старых каталогов) |

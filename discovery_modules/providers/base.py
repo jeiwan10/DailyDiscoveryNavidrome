@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import contextlib
 import errno
+import json
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 
 from discovery_modules.logger import log_msg
 
-AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
+AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wave", ".alac", ".aiff", ".aif", ".ape", ".wv", ".tta", ".wma", ".mka", ".dsf", ".dff"}
 MEDIA_FILE_MODE = 0o644
 
 PROVIDER_ALLOWED_HOSTS: dict[str, set[str]] = {
@@ -47,6 +48,18 @@ _SAFE_SUBPROCESS_ENV_KEYS = (
     "all_proxy",
     "no_proxy",
 )
+
+
+def build_sanitized_media_env() -> dict[str, str]:
+    """Minimal env for local media binaries (ffmpeg/ffprobe) without secrets or proxies."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env.setdefault("LANG", "C.UTF-8")
+    return env
 
 
 def build_sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -255,6 +268,13 @@ def mask_secrets(text: str) -> str:
     return redact_secrets(text)
 
 
+def append_bounded_pty_output(current: str, chunk: str, max_chars: int = 65536) -> str:
+    combined = (current or "") + (chunk or "")
+    if len(combined) > max_chars:
+        return combined[-max_chars:]
+    return combined
+
+
 def move_file_unique_atomic(src: Path, dst_dir: Path, base_stem: str, suffix: str) -> Path:
     """Moves src into dst_dir without ever creating a visible 0-byte placeholder."""
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -328,6 +348,169 @@ def is_valid_audio_file(path: Path) -> bool:
         return path.is_file() and not path.is_symlink() and path.suffix.lower() in AUDIO_EXTS and path.stat().st_size > 0
     except OSError:
         return False
+
+
+def run_cancellable_media_cmd(
+    cmd: list[str],
+    *,
+    timeout: int = 20,
+    cancel_event: threading.Event | None = None,
+    max_output_bytes: int = 32768,
+) -> tuple[int, str, bool]:
+    """Runs ffprobe/ffmpeg with sanitized media env, pgid kill on cancel/timeout, and bounded output."""
+    proc = subprocess.Popen(
+        cmd,
+        env=build_sanitized_media_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(pipe, sink: list[bytes]) -> None:
+        total = 0
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                if total < max_output_bytes:
+                    keep = chunk[: max_output_bytes - total]
+                    sink.append(keep)
+                    total += len(keep)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(1, int(timeout))
+    cancelled = False
+    rc = -1
+    while True:
+        polled = proc.poll()
+        if polled is not None:
+            rc = polled
+            break
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(0.3)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=3)
+            rc = -2
+            break
+        if time.monotonic() >= deadline:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(0.3)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=3)
+            rc = -1
+            break
+        time.sleep(0.1)
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    return rc, b"".join(out_chunks).decode("utf-8", errors="replace"), cancelled
+
+
+def verify_audio_file(
+    path: Path,
+    *,
+    require_probe: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Verifies real audio stream via ffprobe (+ 0.25s ffmpeg decode check when available)."""
+    if not is_valid_audio_file(path):
+        return False, "invalid_file_or_ext"
+    if shutil.which("ffprobe") is None:
+        if require_probe:
+            return False, "ffprobe_missing"
+        return True, "unprobed_ffprobe_missing"
+    try:
+        rc, stdout_txt, cancelled = run_cancellable_media_cmd(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_name,sample_rate,channels,duration:format=duration",
+                "-of", "json",
+                str(path),
+            ],
+            timeout=20,
+            cancel_event=cancel_event,
+        )
+        if cancelled:
+            return False, "cancelled"
+        if rc != 0 or not stdout_txt.strip():
+            return False, "ffprobe_failed"
+        info = json.loads(stdout_txt)
+        streams = info.get("streams") or []
+        if not streams or not isinstance(streams[0], dict):
+            return False, "no_audio_stream"
+        st0 = streams[0]
+        codec = str(st0.get("codec_name") or "").strip().lower()
+        if not codec:
+            return False, "empty_codec"
+        sr = int(st0.get("sample_rate") or 0)
+        ch = int(st0.get("channels") or 0)
+        if sr <= 0 or ch <= 0:
+            return False, "invalid_audio_params"
+
+        if shutil.which("ffmpeg") is not None:
+            rc_dec, _, dec_cancelled = run_cancellable_media_cmd(
+                [
+                    "ffmpeg",
+                    "-v", "error",
+                    "-xerror",
+                    "-i", str(path),
+                    "-t", "0.25",
+                    "-map", "0:a:0",
+                    "-f", "null",
+                    "-",
+                ],
+                timeout=20,
+                cancel_event=cancel_event,
+            )
+            if dec_cancelled:
+                return False, "cancelled"
+            if rc_dec != 0:
+                return False, "decode_error"
+        else:
+            rc_pkt, pkt_out, pkt_cancelled = run_cancellable_media_cmd(
+                [
+                    "ffprobe",
+                    "-v", "error",
+                    "-select_streams", "a:0",
+                    "-read_intervals", "%+1",
+                    "-show_entries", "packet=size",
+                    "-of", "json",
+                    str(path),
+                ],
+                timeout=20,
+                cancel_event=cancel_event,
+            )
+            if pkt_cancelled:
+                return False, "cancelled"
+            if rc_pkt != 0 or not pkt_out.strip():
+                return False, "packet_probe_failed"
+            pkts = json.loads(pkt_out).get("packets") or []
+            if not pkts or sum(int(p.get("size") or 0) for p in pkts if isinstance(p, dict)) <= 0:
+                return False, "no_audio_packets"
+        return True, codec
+    except Exception as exc:
+        return False, f"probe_exc:{type(exc).__name__}"
 
 
 _JOB_CANCEL_LOCK = threading.Lock()
@@ -458,8 +641,18 @@ def run_streaming_command(
     def _reader() -> None:
         if not proc.stdout:
             return
+        max_line = 4096
         try:
-            for raw in proc.stdout:
+            while True:
+                raw = proc.stdout.readline(max_line)
+                if not raw:
+                    break
+                if len(raw) >= max_line and not raw.endswith("\n"):
+                    while True:
+                        rest = proc.stdout.readline(max_line)
+                        if not rest or rest.endswith("\n"):
+                            break
+                    raw = raw.rstrip("\r\n") + " ...[truncated]"
                 line = raw.rstrip("\r\n")
                 if line:
                     safe_line = redact_secrets(line, redact_secrets_list)

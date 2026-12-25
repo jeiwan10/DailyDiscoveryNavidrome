@@ -15,12 +15,14 @@ import importlib.util
 import inspect
 import random
 from discovery_modules.config import SCRIPT_DIR, env_float, env_int, env_str
+from discovery_modules.db import db_tx, get_conn
 from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import (
     AUDIO_EXTS,
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    build_sanitized_media_env,
     build_sanitized_subprocess_env,
     ensure_media_permissions,
     format_artists,
@@ -28,9 +30,11 @@ from discovery_modules.providers.base import (
     move_file_unique_atomic,
     redact_secrets,
     resolve_album_artist,
+    run_cancellable_media_cmd,
     run_streaming_command,
     sanitize_path_component,
     sleep_interruptible,
+    verify_audio_file,
 )
 from discovery_modules.security import decrypt_secret, get_user_state_dir, write_encrypted_bytes
 
@@ -38,6 +42,8 @@ _YM_AUTH_FLOWS: dict[str, dict] = {}
 _YM_FLOW_GEN = 0
 _YM_MAX_ACTIVE_FLOWS = 32
 _YM_AUTH_TIMEOUT_SEC = 600.0
+_YM_COOLDOWN_SEC = 2.0
+_YM_LAST_START: dict[str, float] = {}
 _YM_LOCK = threading.Lock()
 
 
@@ -126,6 +132,39 @@ def save_user_proxy(username: str, raw_proxy: str) -> tuple[bool, str]:
     return True, mask_proxy_url(val)
 
 
+def _ensure_lossy_policy_col(conn) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "yamdl_lossy_policy" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN yamdl_lossy_policy TEXT NOT NULL DEFAULT 'auto';")
+
+
+def get_user_lossy_policy(username: str) -> str:
+    if not username:
+        return "auto"
+    conn = get_conn()
+    try:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "yamdl_lossy_policy" not in cols:
+            return "auto"
+        row = conn.execute("SELECT yamdl_lossy_policy FROM users WHERE username=?", (username,)).fetchone()
+        val = str(row["yamdl_lossy_policy"] or "auto").strip().lower() if row else "auto"
+        return val if val in ("auto", "yes", "no") else "auto"
+    except Exception:
+        return "auto"
+    finally:
+        conn.close()
+
+
+def set_user_lossy_policy(username: str, policy: str) -> str:
+    val = (policy or "auto").strip().lower()
+    if val not in ("auto", "yes", "no"):
+        raise ValueError("yamdl lossy policy must be 'auto', 'yes', or 'no'")
+    with db_tx() as conn:
+        _ensure_lossy_policy_col(conn)
+        conn.execute("UPDATE users SET yamdl_lossy_policy=? WHERE username=?", (val, username))
+    return val
+
+
 def create_ym_client(token: str, username: str = ""):
     from yandex_music import Client
     proxy = get_user_proxy(username) if username else env_str("YAMDL_PROXY", "").strip()
@@ -167,6 +206,15 @@ def start_device_auth(username: str) -> dict:
             existing["active"] = False
             existing["done"] = True
             existing["error"] = "Auth flow timed out"
+        if (now - _YM_LAST_START.get(username, 0.0)) < _YM_COOLDOWN_SEC:
+            return {
+                "active": False,
+                "done": True,
+                "ok": False,
+                "verification_url": "",
+                "user_code": "",
+                "error": "Please wait before starting Yandex OAuth again.",
+            }
         active_count = sum(1 for v in _YM_AUTH_FLOWS.values() if v.get("active") and not v.get("done"))
         if active_count >= _YM_MAX_ACTIVE_FLOWS:
             return {
@@ -179,10 +227,12 @@ def start_device_auth(username: str) -> dict:
             }
         _YM_FLOW_GEN += 1
         gen = _YM_FLOW_GEN
+        _YM_LAST_START[username] = now
         state = {
             "active": True,
             "done": False,
             "ok": False,
+            "status": "active",
             "verification_url": "",
             "user_code": "",
             "error": "",
@@ -209,17 +259,15 @@ def start_device_auth(username: str) -> dict:
                 cur = _YM_AUTH_FLOWS.get(username)
                 stale = (cur is not state) or (cur.get("_gen") != gen) or bool(state.get("_cancelled"))
                 timed_out = (time.monotonic() - float(state.get("_started_at", now))) >= _YM_AUTH_TIMEOUT_SEC
-            if stale or timed_out:
-                if timed_out and not stale:
-                    with _YM_LOCK:
+                if stale or timed_out:
+                    if timed_out and not stale:
                         state["error"] = "Auth flow timed out"
-                return
-            if access_token:
-                save_user_token(username, access_token)
-                with _YM_LOCK:
+                    return
+                state["status"] = "finishing"
+                if access_token:
+                    save_user_token(username, access_token)
                     state["ok"] = True
-            else:
-                with _YM_LOCK:
+                else:
                     state["error"] = "Empty access_token"
         except Exception as exc:
             with _YM_LOCK:
@@ -249,14 +297,16 @@ def _clean_part(val: str, fallback: str = "Unknown") -> str:
     return sanitize_path_component(val, fallback=fallback)
 
 
-def _probe_tags(fp: Path) -> dict:
+def _probe_tags(fp: Path, cancel_event: threading.Event | None = None) -> dict:
     try:
-        r = subprocess.run(
+        rc, out_txt, cancelled = run_cancellable_media_cmd(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(fp)],
-            capture_output=True, text=True, timeout=10,
+            timeout=10,
+            cancel_event=cancel_event,
+            max_output_bytes=65536,
         )
-        if r.returncode == 0 and r.stdout.strip():
-            doc = json.loads(r.stdout)
+        if not cancelled and rc == 0 and out_txt.strip():
+            doc = json.loads(out_txt)
             merged: dict[str, str] = {}
             for s in (doc.get("streams") or []):
                 for k, v in ((s.get("tags") or {}).items()):
@@ -299,16 +349,37 @@ def _reserve_unique_destination(dst_dir: Path, base_stem: str, suffix: str) -> P
             continue
 
 
-def _organize_yamdl_stage(stage_dir: Path, outdir: Path, target_mode: str, folder_name: str = "") -> list[Path]:
+def _organize_yamdl_stage(
+    stage_dir: Path,
+    outdir: Path,
+    target_mode: str,
+    folder_name: str = "",
+    *,
+    cancel_event: threading.Event | None = None,
+    username: str = "",
+    rejected_out: list[str] | None = None,
+) -> list[Path]:
     for junk in stage_dir.rglob("dl_logs.txt"):
         with contextlib.suppress(OSError):
             junk.unlink()
 
-    files = [p for p in sorted(stage_dir.rglob("*")) if p.is_file() and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size > 0]
+    files = [p for p in sorted(stage_dir.rglob("*")) if is_valid_audio_file(p)]
     moved: list[Path] = []
     custom_dir = _clean_part(folder_name, "") if folder_name.strip() else ""
 
-    entries: list[tuple[Path, dict]] = [(src, _probe_tags(src)) for src in files]
+    entries: list[tuple[Path, dict]] = []
+    for src in files:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        ok_v, v_info = verify_audio_file(src, cancel_event=cancel_event)
+        if v_info == "cancelled":
+            break
+        if not ok_v:
+            if rejected_out is not None:
+                rejected_out.append(src.name)
+            log_msg(f"[yamdl] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
+            continue
+        entries.append((src, _probe_tags(src, cancel_event=cancel_event)))
     album_track_artists: dict[str, list[str]] = {}
     for _, tags in entries:
         alb_key = _clean_part(tags.get("album") or "", "Unknown Album").casefold()
@@ -352,9 +423,17 @@ class YamdlProvider(BaseProvider):
     repo_url = "https://github.com/Stmol/yandex-music-downloader"
     auth_help = "OAuth Device Flow via yandex-music-api (MarshalX/yandex-music-api). Token is encrypted per user."
 
-    def is_available(self) -> bool:
+    def _has_cli_binary(self) -> bool:
         bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
         return Path(bin_path).is_file() or shutil.which("yamdl") is not None
+
+    def is_available(self) -> bool:
+        backend = env_str("YAMDL_BACKEND", "auto").strip().lower()
+        if backend in ("auto", "native") and self._load_native_plugin() is not None:
+            return True
+        if backend == "native":
+            return False
+        return self._has_cli_binary()
 
     def get_auth_status(self, username: str) -> dict:
         tok = get_user_token(username)
@@ -461,42 +540,115 @@ class YamdlProvider(BaseProvider):
         if not url:
             return DownloadResult(ok=False, not_found=True, provider=self.name)
 
-        bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
-        fmt = env_str("YAMDL_FORMAT", "flac")
         outdir.mkdir(parents=True, exist_ok=True)
+        backend = env_str("YAMDL_BACKEND", "auto").strip().lower()
+        policy = get_user_lossy_policy(username)
+        # Automated playlist mode never pauses to prompt: 'auto' and 'yes' download best available, 'no' requires lossless.
+        allow_lossy = (policy in ("auto", "yes"))
+        skip_non_lossless = (policy == "no")
+        fmt = "mp3" if policy == "yes" else env_str("YAMDL_FORMAT", "flac")
+
         if dry_run:
-            log_msg(f"[DRY-RUN] yamdl: {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
+            log_msg(f"[DRY-RUN] yamdl ({backend}/{policy}): {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
             return DownloadResult(ok=False, provider=self.name)
 
-        stage = Path(tempfile.mkdtemp(prefix=".yamdl_stage_", dir=str(outdir)))
-        try:
-            cmd = [bin_path, "download", "--token", token, "--link", url, "--format", fmt, "--output", str(stage)]
-            dl_env = build_sanitized_subprocess_env({"YAMDL_PROXY": proxy} if proxy else None)
-            log_msg(f"yamdl: {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
+        if backend in ("auto", "native"):
+            plugin = self._load_native_plugin()
+            if plugin is not None:
+                stage = Path(tempfile.mkdtemp(prefix=".yn_track_", dir=str(outdir)))
+                try:
+                    plugin_kwargs = {
+                        "url": url,
+                        "outdir": stage,
+                        "token": token,
+                        "fmt": fmt,
+                        "proxy": proxy,
+                        "target_mode": "various",
+                        "folder_name": "",
+                        "track_timeout": env_int("YAMDL_TRACK_TIMEOUT_SEC", 120),
+                        "delay_min": 0.0,
+                        "delay_max": 0.0,
+                        "batch_size": 0,
+                        "batch_pause_min": 0.0,
+                        "batch_pause_max": 0.0,
+                        "log_fn": lambda m, lvl="INFO": log_msg(redact_secrets(str(m), [token, proxy] if proxy else [token]), level=lvl, user=username),
+                    }
+                    sig_params = inspect.signature(plugin.download_url).parameters
+                    if "allow_lossy" in sig_params:
+                        plugin_kwargs["allow_lossy"] = allow_lossy
+                    if "skip_non_lossless" in sig_params:
+                        plugin_kwargs["skip_non_lossless"] = skip_non_lossless
+                    ok_n, detail_n, files_n = plugin.download_url(**plugin_kwargs)
+                    if ok_n and files_n:
+                        moved_n: list[Path] = []
+                        for f_str in files_n:
+                            src_p = Path(f_str)
+                            if is_valid_audio_file(src_p):
+                                dst_p = move_file_unique_atomic(src_p, outdir, _clean_part(src_p.stem, "track"), src_p.suffix)
+                                ensure_media_permissions(dst_p)
+                                moved_n.append(dst_p)
+                        if moved_n:
+                            return DownloadResult(ok=True, provider=self.name, downloaded_files=moved_n)
+                    if str(detail_n).startswith("lossless_unavailable") and policy == "no":
+                        return DownloadResult(ok=False, not_found=True, provider=self.name)
+                    if "auth_error" in str(detail_n):
+                        return DownloadResult(ok=False, failed=True, provider=self.name, error=str(detail_n)[:160])
+                    if backend == "native":
+                        return DownloadResult(ok=False, failed=True, provider=self.name, error=str(detail_n)[:160])
+                    log_msg(f"[yamdl_native] track download failed ({detail_n}); falling back to yamdl CLI", level="WARN", user=username)
+                except Exception as exc:
+                    safe_exc = redact_secrets(str(exc), [token, proxy] if proxy else [token])
+                    if backend == "native":
+                        return DownloadResult(ok=False, failed=True, provider=self.name, error=f"yamdl_native error: {safe_exc[:140]}")
+                    log_msg(f"[yamdl_native] track exception ({safe_exc}); falling back to yamdl CLI", level="WARN", user=username)
+                finally:
+                    shutil.rmtree(stage, ignore_errors=True)
+            elif backend == "native":
+                return DownloadResult(ok=False, failed=True, provider=self.name, error="yamdl_native plugin is not installed or incompatible")
+
+        if not self._has_cli_binary():
+            return DownloadResult(ok=False, failed=True, provider=self.name, error="yamdl CLI binary not installed")
+
+        bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
+        base_fmt = env_str("YAMDL_FORMAT", "flac").strip().lower()
+        cli_formats = ["mp3"] if base_fmt == "mp3" else (["flac", "mp3"] if allow_lossy else [base_fmt])
+        dl_env = build_sanitized_subprocess_env({"YAMDL_PROXY": proxy} if proxy else None)
+        last_err = "No audio file produced"
+
+        for try_fmt in cli_formats:
+            stage = Path(tempfile.mkdtemp(prefix=".yamdl_stage_", dir=str(outdir)))
             try:
-                rc, _, timed_out = run_streaming_command(
-                    cmd,
-                    cwd=stage,
-                    env=dl_env,
-                    timeout=env_int("YADAL_TIMEOUT_SEC", 120),
-                    username=username,
-                    redact_secrets_list=[token, proxy] if proxy else [token],
-                )
-            except OSError as exc:
-                return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
+                cmd = [bin_path, "download", "--token", token, "--link", url, "--format", try_fmt, "--output", str(stage)]
+                log_msg(f"yamdl ({try_fmt}): {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
+                try:
+                    rc, _, timed_out = run_streaming_command(
+                        cmd,
+                        cwd=stage,
+                        env=dl_env,
+                        timeout=env_int("YADAL_TIMEOUT_SEC", 120),
+                        username=username,
+                        redact_secrets_list=[token, proxy] if proxy else [token],
+                    )
+                except OSError as exc:
+                    return DownloadResult(ok=False, failed=True, provider=self.name, error=str(exc))
 
-            if timed_out:
-                return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
-            if rc != 0:
-                return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={rc}")
+                if timed_out:
+                    last_err = "timeout"
+                    continue
+                if rc != 0:
+                    last_err = f"rc={rc}"
+                    continue
 
-            moved = _organize_yamdl_stage(stage, outdir, "various")
-            if not moved:
-                log_msg(f"[yamdl] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
-                return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
-            return DownloadResult(ok=True, provider=self.name, downloaded_files=moved)
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
+                rejected_cli: list[str] = []
+                moved = _organize_yamdl_stage(stage, outdir, "various", username=username, rejected_out=rejected_cli)
+                if moved:
+                    return DownloadResult(ok=True, provider=self.name, downloaded_files=moved)
+                last_err = "Audio stream verification failed" if rejected_cli else "No audio file produced"
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+
+        log_msg(f"[yamdl] No valid audio file appeared for {query.artist} - {query.title} ({last_err})", level="WARN", user=username)
+        return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error=last_err)
 
     def _load_native_plugin(self):
         plugin_path = Path(env_str("YAMDL_NATIVE_PLUGIN", str(SCRIPT_DIR / "plugins" / "yamdl-native" / "yamdl_native.py")))
@@ -607,9 +759,15 @@ class YamdlProvider(BaseProvider):
                 return False, [], "timeout"
             if rc != 0:
                 return False, [], f"rc={rc}"
-            moved = _organize_yamdl_stage(stage, outdir, target_mode, folder_name=folder_name)
+            rejected_s: list[str] = []
+            moved = _organize_yamdl_stage(
+                stage, outdir, target_mode, folder_name=folder_name,
+                cancel_event=cancel_event, username=username, rejected_out=rejected_s,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                return False, [], "cancelled"
             if not moved:
-                return False, [], "no_files"
+                return False, [], ("invalid_media" if rejected_s else "no_files")
             return True, moved, "ok"
         except OSError as exc:
             return False, [], str(exc)
@@ -630,6 +788,7 @@ class YamdlProvider(BaseProvider):
         created_files_out: list[Path] | None = None,
         allow_lossy: bool = False,
         skip_non_lossless: bool = False,
+        resume_from_idx: int = 1,
     ) -> tuple[bool, str]:
         token = get_user_token(username)
         if not token:
@@ -672,10 +831,19 @@ class YamdlProvider(BaseProvider):
                         plugin_kwargs["allow_lossy"] = bool(allow_lossy)
                     if "skip_non_lossless" in sig_params:
                         plugin_kwargs["skip_non_lossless"] = bool(skip_non_lossless)
+                    if "resume_from_idx" in sig_params:
+                        plugin_kwargs["resume_from_idx"] = max(1, int(resume_from_idx))
                     ok_n, detail_n, files_n = plugin.download_url(**plugin_kwargs)
                     if created_files_out is not None and files_n:
                         created_files_out.extend(Path(p) for p in files_n)
-                    if ok_n or detail_n == "cancelled" or str(detail_n).startswith("lossless_unavailable_confirm:"):
+                    det_s = str(detail_n or "")
+                    if (
+                        ok_n
+                        or det_s == "cancelled"
+                        or det_s.startswith("lossless_unavailable_confirm:")
+                        or det_s.startswith("lossless_unavailable_all_skipped")
+                        or "auth_error" in det_s
+                    ):
                         return ok_n, detail_n
                     if backend == "native":
                         return False, detail_n

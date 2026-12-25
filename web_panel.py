@@ -43,20 +43,28 @@ from discovery_modules.db import (
     get_mb_retry_queue,
     get_playlist_schedule_status,
     get_playlist_state,
+    get_server_zip_limits,
     get_setting,
     get_storage_progress as get_storage_progress_db,
     get_system_nd_creds,
-    set_system_nd_creds,
-    set_storage_progress as set_storage_progress_db,
     get_user,
+    get_user_identity,
     get_user_storage,
+    increment_user_auth_version,
+    is_bearer_token_revoked,
     list_jobs,
     list_users,
+    mark_job_cancel_requested,
     migrate_legacy_json_if_needed,
+    requeue_job_with_limits,
     resolve_effective_playlist_params,
+    revoke_bearer_token,
     set_global_playlist_limits,
     set_playlist_schedule_settings,
+    set_server_zip_limits,
     set_setting,
+    set_storage_progress as set_storage_progress_db,
+    set_system_nd_creds,
     update_user_profile,
     upsert_user_storage,
 )
@@ -103,6 +111,7 @@ from discovery_modules.storage import (
 )
 from discovery_modules.worker import (
     ZIP_ROOT,
+    _dir_usage_stats,
     detect_provider_from_url,
     ensure_worker_started,
     get_worker_status,
@@ -148,8 +157,9 @@ router = APIRouter()
 _AUTH_CACHE_LOCK = threading.Lock()
 _AUTH_CACHE: dict[str, tuple[float, dict | None]] = {}
 _AUTH_CACHE_MAX = 2048
-_AUTH_CACHE_POS_TTL = 45.0
+_AUTH_CACHE_POS_TTL = max(1.0, min(60.0, env_float("AUTH_CACHE_TTL_SEC", 15.0)))
 _AUTH_CACHE_NEG_TTL = 10.0
+_WARMUP_PARSE_SEM = threading.BoundedSemaphore(2)
 
 
 _VERSION_CACHE = {"ts": 0.0, "val": ""}
@@ -222,8 +232,19 @@ def _nd_api_json(path: str, token: str, timeout: int = 6) -> tuple[int, object]:
         return 0, {}
 
 
+def _evict_auth_cache(token: str) -> None:
+    if not token:
+        return
+    tok_key = hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()
+    with _AUTH_CACHE_LOCK:
+        _AUTH_CACHE.pop(tok_key, None)
+
+
 def _verify_navidrome_token(token: str) -> dict | None:
     if not token:
+        return None
+    if is_bearer_token_revoked(token):
+        _evict_auth_cache(token)
         return None
     now_m = time.monotonic()
     tok_key = hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()
@@ -839,7 +860,10 @@ def navidrome_login(request: Request, username: str = Form(...), password: str =
         is_admin = bool(local_u["is_admin"])
         ensure_user(uname, is_admin=is_admin, sso_enabled=True)
         ua = request.headers.get("user-agent") or ""
-        tok, exp = create_local_session(uname, ua)
+        try:
+            tok, exp = create_local_session(uname, ua, expected_auth_version=local_u.get("auth_version"))
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         return JSONResponse({
             "ok": True,
             "token": tok,
@@ -909,9 +933,34 @@ def auth_me(user: dict = Depends(check_auth)) -> JSONResponse:
 @router.post("/api/auth/logout")
 def auth_logout(request: Request) -> JSONResponse:
     tok = _extract_bearer_token(request)
-    if is_downloaders_only() and tok:
-        revoke_local_session(tok)
-    return JSONResponse({"ok": True})
+    if tok:
+        if is_downloaders_only():
+            linfo = verify_local_session(tok)
+            if linfo and linfo.get("username"):
+                increment_user_auth_version(linfo["username"])
+                gamdl_mod.revoke_pairing_tokens(linfo["username"])
+            revoke_local_session(tok)
+        else:
+            payload = _decode_jwt_payload(tok)
+            exp_val = 0.0
+            with contextlib.suppress(TypeError, ValueError):
+                exp_val = float(payload.get("exp") or 0.0)
+            revoke_bearer_token(tok, exp_val)
+            _evict_auth_cache(tok)
+            sub_u = str(payload.get("sub") or "").strip()
+            if sub_u:
+                increment_user_auth_version(sub_u)
+                gamdl_mod.revoke_pairing_tokens(sub_u)
+    resp = JSONResponse({"ok": True})
+    prefix = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/")
+    if prefix and not _PREFIX_RE.fullmatch(prefix):
+        prefix = ""
+    for cname in list(request.cookies.keys()):
+        if cname.startswith("dd_zip_"):
+            resp.delete_cookie(cname, path="/")
+            if prefix:
+                resp.delete_cookie(cname, path=prefix)
+    return resp
 
 
 @router.post("/api/auth/change-password")
@@ -931,8 +980,10 @@ def auth_change_password(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     revoke_all_local_sessions(uname)
+    gamdl_mod.revoke_pairing_tokens(uname)
     ua = request.headers.get("user-agent") if request else ""
-    new_tok, exp = create_local_session(uname, ua or "")
+    ident_after = get_user_identity(uname)
+    new_tok, exp = create_local_session(uname, ua or "", expected_auth_version=ident_after.get("local_auth_version"))
     log_msg("Local password changed", user=uname)
     return JSONResponse({"ok": True, "token": new_tok, "expires_at": exp})
 
@@ -966,6 +1017,8 @@ def admin_upsert_local_user(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    if password != "" or adm_val is not None:
+        gamdl_mod.revoke_pairing_tokens(username.strip())
     log_msg(f"Admin updated local account '{username.strip()}'")
     return JSONResponse({"ok": True})
 
@@ -987,6 +1040,7 @@ def admin_delete_local_user(
         raise HTTPException(status_code=400, detail=str(exc))
     if not deleted:
         raise HTTPException(status_code=404, detail="Local user not found.")
+    gamdl_mod.revoke_pairing_tokens(target)
     log_msg(f"Admin deleted local user '{target}' (purge_data={purge_data == 1})")
     return JSONResponse({"ok": True})
 
@@ -1052,10 +1106,17 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             p_item["has_proxy"] = bool(eff_proxy)
             p_item["has_personal_proxy"] = yamdl_mod.has_personal_proxy(uname)
             p_item["proxy_masked"] = yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else ""
+            p_item["lossy_policy"] = yamdl_mod.get_user_lossy_policy(uname)
             backend_mode = env_str("YAMDL_BACKEND", "auto").strip().lower()
-            p_item["native_ready"] = bool(
-                backend_mode in ("auto", "native") and yamdl_mod.YamdlProvider()._load_native_plugin() is not None
-            )
+            plug = yamdl_mod.YamdlProvider()._load_native_plugin() if backend_mode in ("auto", "native") else None
+            p_item["native_ready"] = bool(plug is not None)
+            if plug is not None and hasattr(plug, "get_capabilities"):
+                caps = plug.get_capabilities()
+                p_item["probe_ready"] = bool(caps.get("probe_ready"))
+                p_item["tag_ready"] = bool(caps.get("tag_ready"))
+            else:
+                p_item["probe_ready"] = shutil.which("ffprobe") is not None
+                p_item["tag_ready"] = shutil.which("ffmpeg") is not None
 
         providers_info.append(p_item)
 
@@ -1235,6 +1296,32 @@ def admin_save_playlist_schedule(
         f"Admin updated playlist auto-build schedule: enabled={sched['auto_enabled']}, interval={sched['interval_days']}d, jitter={sched['jitter_hours']}h"
     )
     return JSONResponse({"ok": True, "playlist_schedule": sched})
+
+
+@router.post("/api/admin/zip-limits")
+def admin_save_zip_limits(
+    zip_part_max_mb: int = Form(...),
+    zip_max_job_mb: int = Form(...),
+    zip_max_files_per_job: int = Form(...),
+    zip_total_budget_mb: int = Form(...),
+    zip_min_free_mb: int = Form(...),
+    _: dict = Depends(check_admin),
+) -> JSONResponse:
+    try:
+        limits = set_server_zip_limits(
+            zip_part_max_mb=int(zip_part_max_mb),
+            zip_max_job_mb=int(zip_max_job_mb),
+            zip_max_files_per_job=int(zip_max_files_per_job),
+            zip_total_budget_mb=int(zip_total_budget_mb),
+            zip_min_free_mb=int(zip_min_free_mb),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(
+        f"Admin updated server ZIP limits: part={limits['zip_part_max_mb']}MB, job={limits['zip_max_job_mb']}MB, "
+        f"files={limits['zip_max_files_per_job']}, budget={limits['zip_total_budget_mb']}MB, min_free={limits['zip_min_free_mb']}MB"
+    )
+    return JSONResponse({"ok": True, "zip_limits": limits})
 
 
 @router.post("/api/admin/playlist-limits")
@@ -1483,6 +1570,16 @@ def yamdl_proxy_save(proxy_url: str = Form(""), user: dict = Depends(check_auth)
     })
 
 
+@router.post("/api/providers/yamdl/lossy-policy")
+def yamdl_lossy_policy_save(policy: str = Form("auto"), user: dict = Depends(check_auth)) -> JSONResponse:
+    try:
+        saved = yamdl_mod.set_user_lossy_policy(user["username"], policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(f"Updated Yandex Music lossy fallback policy: {saved}", user=user["username"])
+    return JSONResponse({"ok": True, "policy": saved})
+
+
 @router.post("/api/providers/gamdl/auth/start")
 def gamdl_auth_start(user: dict = Depends(check_auth)) -> JSONResponse:
     return JSONResponse(gamdl_mod.start_pty_auth(user["username"]))
@@ -1563,7 +1660,8 @@ def gamdl_pair_start(request: Request, user: dict = Depends(check_auth)) -> JSON
 async def gamdl_auth_import(request: Request, file: UploadFile = File(...)) -> JSONResponse:
     pair_tok = (request.headers.get("x-pairing-token") or "").strip()
     if pair_tok:
-        _check_pairing_rate_limit(_client_ip(request))
+        if not getattr(request.state, "pairing_rl_checked", False):
+            _check_pairing_rate_limit(_client_ip(request))
         target_user = await run_in_threadpool(gamdl_mod.consume_pairing_token, pair_tok)
         if not target_user:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired pairing token")
@@ -1608,6 +1706,16 @@ def lb_warmup_start(
     return JSONResponse({"ok": True, "job": job})
 
 
+def _parse_and_enqueue_warmup(username: str, filename: str, raw: bytes) -> dict:
+    if not _WARMUP_PARSE_SEM.acquire(timeout=10):
+        raise RuntimeError("Server is busy parsing playlist uploads. Please retry shortly.")
+    try:
+        items = parse_playlist_bytes(filename, raw)
+        return enqueue_warmup_job(username, "file", items)
+    finally:
+        _WARMUP_PARSE_SEM.release()
+
+
 @router.post("/api/lb/warmup/upload")
 async def lb_warmup_upload(
     file: UploadFile = File(...),
@@ -1618,8 +1726,12 @@ async def lb_warmup_upload(
     if len(raw) > LB_WARMUP_MAX_BYTES:
         raise HTTPException(status_code=413, detail="Playlist file exceeds 5 MB limit.")
     try:
-        items = parse_playlist_bytes(file.filename or "playlist.txt", raw)
-        job = enqueue_warmup_job(user["username"], "file", items)
+        job = await run_in_threadpool(
+            _parse_and_enqueue_warmup,
+            user["username"],
+            file.filename or "playlist.txt",
+            raw,
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except ValueError as exc:
@@ -1788,6 +1900,13 @@ def media_download(
     pol = (lossless_policy or "ask").strip().lower()
     if pol not in ("ask", "skip", "lossy"):
         pol = "ask"
+    if chosen_prov == "yamdl":
+        user_pol = yamdl_mod.get_user_lossy_policy(user["username"])
+        if user_pol == "yes":
+            pol = "lossy"
+        elif user_pol == "no":
+            pol = "skip"
+    ident = get_user_identity(user["username"])
     job_id = _enqueue_checked(
         user["username"],
         "provider_download",
@@ -1799,6 +1918,8 @@ def media_download(
             "lossless_policy": pol,
             "allow_lossy": (pol == "lossy"),
             "skip_non_lossless": (pol == "skip"),
+            "grant_user_id": ident.get("user_id") or "",
+            "grant_auth_version": int(ident.get("auth_version") or 1),
         },
     )
     return JSONResponse({"ok": True, "job_id": job_id, "target": target, "provider": chosen_prov})
@@ -1910,25 +2031,35 @@ def confirm_lossy_download(job_id: str, user: dict = Depends(check_auth)) -> JSO
     jid = (job_id or "").strip()
     if not _JOB_ID_RE.match(jid):
         raise HTTPException(status_code=400, detail="Invalid job_id")
-    with db_tx() as conn:
-        row = conn.execute("SELECT username, status, payload_json FROM jobs_queue WHERE job_id=?", (jid,)).fetchone()
-        if not row:
+    job = get_job(jid)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if str(job["username"]) != user["username"] and not user["is_admin"]:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    res = json.loads(job.get("result_json") or "{}")
+    resume_idx = max(1, int(res.get("resume_from_idx") or 1))
+    ident = get_user_identity(user["username"])
+    requeue_updates = {
+        "allow_lossy": True,
+        "lossless_policy": "lossy",
+        "resume_from_idx": resume_idx,
+    }
+    if ident.get("exists"):
+        requeue_updates["grant_user_id"] = ident.get("user_id") or ""
+        requeue_updates["grant_auth_version"] = int(ident.get("auth_version") or 1)
+    ok, kind, lim = requeue_job_with_limits(jid, requeue_updates)
+    if not ok:
+        if kind == "not_found":
             raise HTTPException(status_code=404, detail="Job not found")
-        if str(row["username"]) != user["username"] and not user["is_admin"]:
-            raise HTTPException(status_code=403, detail="Forbidden")
-        if str(row["status"]) != "awaiting_lossy_confirm":
-            raise HTTPException(status_code=409, detail=f"Job is not awaiting lossy confirmation (status={row['status']})")
-        payload = json.loads(row["payload_json"] or "{}")
-        payload["allow_lossy"] = True
-        conn.execute(
-            "UPDATE jobs_queue SET status='queued', payload_json=?, result_json='{}', error='', "
-            "progress_pct=0.0, progress_stage='queued', progress_detail='Confirmed lossy (max available quality)', finished_at=0.0 "
-            "WHERE job_id=?",
-            (json.dumps(payload, ensure_ascii=False), jid),
-        )
+        if kind.startswith("wrong_status:"):
+            raise HTTPException(status_code=409, detail=f"Job is not awaiting lossy confirmation ({kind})")
+        u_obj = get_user(user["username"]) or {}
+        with lang_context(u_obj.get("ui_lang") or None):
+            detail = tr("queue_limit_total" if kind == "total" else "queue_limit_user", limit=lim)
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail)
     wake_worker()
-    log_msg(f"[DL {jid}] User confirmed max available lossy fallback", user=user["username"])
-    return JSONResponse({"ok": True, "job_id": jid})
+    log_msg(f"[DL {jid}] User confirmed max available lossy fallback (resume_from_idx={resume_idx})", user=user["username"])
+    return JSONResponse({"ok": True, "job_id": jid, "resume_from_idx": resume_idx})
 
 
 @router.post("/api/jobs/{job_id}/cancel")
@@ -1949,7 +2080,10 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
         raise HTTPException(status_code=400, detail="Invalid job_id")
     want_del = (delete_files == 1)
     with db_tx() as conn:
-        row = conn.execute("SELECT username, job_type, status, result_json FROM jobs_queue WHERE job_id=?", (jid,)).fetchone()
+        row = conn.execute(
+            "SELECT username, job_type, status, progress_stage, result_json FROM jobs_queue WHERE job_id=?",
+            (jid,),
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
         owner = str(row["username"])
@@ -1957,12 +2091,16 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
             raise HTTPException(status_code=403, detail="Cannot cancel another user's job")
         st = str(row["status"])
         jtype = str(row["job_type"])
+        stage = str(row["progress_stage"] or "")
         if st == "running":
             if jtype != "provider_download":
                 raise HTTPException(status_code=409, detail="Only running download jobs can be cancelled mid-operation")
+            if stage in ("scanning_nc", "done", "ready"):
+                raise HTTPException(status_code=409, detail=f"Job cannot be cancelled in stage '{stage}'")
             res = json.loads(row["result_json"] or "{}")
             if want_del:
                 res["delete_on_cancel"] = True
+            mark_job_cancel_requested(jid, conn=conn)
             conn.execute(
                 "UPDATE jobs_queue SET progress_stage='cancelling', progress_detail='Stopping download...', result_json=? WHERE job_id=?",
                 (json.dumps(res, ensure_ascii=False), jid),
@@ -1973,7 +2111,9 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
             raise HTTPException(status_code=409, detail=f"Job is already '{st}'")
         if remove == 1 and st == "awaiting_lossy_confirm":
             conn.execute("DELETE FROM jobs_queue WHERE job_id=?", (jid,))
+            _safe_rmtree_job_dir(str(ZIP_ROOT / jid))
             return JSONResponse({"ok": True, "removed": True})
+        mark_job_cancel_requested(jid, conn=conn)
         conn.execute(
             "UPDATE jobs_queue SET status='cancelled', progress_stage='cancelled', finished_at=? WHERE job_id=?",
             (time.time(), jid),
@@ -2109,6 +2249,29 @@ def _find_zip_part_meta(res: dict, part_num: int) -> dict | None:
     return None
 
 
+def _verify_zip_job_grant(job_row: dict) -> tuple[bool, str]:
+    owner = str(job_row.get("username") or "").strip()
+    if not owner:
+        return False, "Missing job owner"
+    ident = get_user_identity(owner)
+    if not ident.get("exists"):
+        return False, "Account no longer exists"
+    if is_downloaders_only():
+        if not ident.get("has_local_auth"):
+            return False, "Local account disabled"
+    else:
+        if not (ident.get("is_admin") or ident.get("sso_enabled")):
+            return False, "Account SSO disabled"
+    payload = json.loads(job_row.get("payload_json") or "{}")
+    g_uid = str(payload.get("grant_user_id") or "")
+    g_av = payload.get("grant_auth_version")
+    if g_uid and ident.get("user_id") != g_uid:
+        return False, "User identity mismatch"
+    if g_av is not None and int(ident.get("auth_version") or 0) != int(g_av):
+        return False, "Download grant revoked after credential/access change"
+    return True, ""
+
+
 @router.post("/api/tidal/zip/{job_id}/prepare-cookie")
 def tidal_zip_prepare_cookie(
     job_id: str,
@@ -2124,6 +2287,9 @@ def tidal_zip_prepare_cookie(
         raise HTTPException(status_code=404, detail="Job not found")
     if job["status"] not in ("ready", "downloading"):
         raise HTTPException(status_code=404, detail="ZIP is not ready or expired")
+    ok_grant, grant_err = _verify_zip_job_grant(job)
+    if not ok_grant:
+        raise HTTPException(status_code=403, detail=grant_err)
     res = json.loads(job.get("result_json") or "{}")
     pt = _find_zip_part_meta(res, max(1, int(part)))
     if not pt or pt.get("expired") or not pt.get("ticket"):
@@ -2152,11 +2318,14 @@ def tidal_zip_delete(job_id: str, part: int = 0, user: dict = Depends(check_auth
     if not _JOB_ID_RE.match(job_id):
         raise HTTPException(status_code=400, detail="Invalid job_id")
     with db_tx() as conn:
-        row = conn.execute("SELECT username, status, result_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
+        row = conn.execute("SELECT username, status, result_json, job_type, payload_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
         if str(row["username"]) != user["username"] and not user["is_admin"]:
             raise HTTPException(status_code=403, detail="Forbidden")
+        st_val = str(row["status"] or "")
+        if st_val not in ("ready", "downloading", "expired", "downloaded"):
+            raise HTTPException(status_code=409, detail=f"Cannot delete archive for job in status '{st_val}'")
         res = json.loads(row["result_json"] or "{}")
         parts = res.get("parts")
         if part > 0 and isinstance(parts, list) and parts:
@@ -2192,12 +2361,16 @@ def tidal_zip(job_id: str, part: int = 1, ticket: str = "", request: Request = N
     part_num = max(1, int(part))
     cleanup_expired_zip_jobs(ZIP_ROOT)
     cookie_ticket = (request.cookies.get(f"dd_zip_{part_num}") or "").strip() if request else ""
-    provided_ticket = cookie_ticket or (ticket or "").strip()
+    allow_query_ticket = env_bool("ZIP_ALLOW_QUERY_TICKET", False)
+    provided_ticket = cookie_ticket or ((ticket or "").strip() if allow_query_ticket else "")
 
     with db_tx() as conn:
         row = conn.execute("SELECT * FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
         if not row or row["status"] not in ("ready", "downloading"):
             raise HTTPException(status_code=404, detail="ZIP is not ready or expired")
+        ok_grant, grant_err = _verify_zip_job_grant(dict(row))
+        if not ok_grant:
+            raise HTTPException(status_code=401, detail=grant_err)
         res = json.loads(row["result_json"] or "{}")
         pt = _find_zip_part_meta(res, part_num)
         if not pt or pt.get("expired"):
@@ -2287,6 +2460,8 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
         "mb_prefetch": _get_prefetch_status(),
         "playlist_limits": get_global_playlist_limits(),
         "playlist_schedule": None if is_downloaders_only() else get_playlist_schedule_status(),
+        "zip_limits": get_server_zip_limits(),
+        "zip_usage": (lambda b, f: {"used_mb": round(b / (1024 * 1024), 1), "files": f})(*_dir_usage_stats(ZIP_ROOT)),
         "users": users_list,
         "jobs": list_jobs(limit=25),
         "disk": disk,
@@ -2507,6 +2682,8 @@ def admin_update_user(
     with db_tx() as conn:
         ensure_user(target, conn=conn)
         update_user_profile(target, conn=conn, **prof_kwargs)
+        if prof_kwargs.get("sso_enabled") is False:
+            increment_user_auth_version(target, conn=conn)
         if prof_kwargs.get("service_active") is False:
             conn.execute(
                 "UPDATE jobs_queue SET status='cancelled' WHERE username=? AND job_type='discovery_run' AND status='queued'",
@@ -2530,6 +2707,8 @@ def admin_update_user(
             if nc_updates:
                 upsert_user_storage(target, conn=conn, **nc_updates)
 
+    if prof_kwargs.get("sso_enabled") is False:
+        gamdl_mod.revoke_pairing_tokens(target)
     if nc_fields_given or validated_storage is not None:
         invalidate_nc_url_cache()
     if not is_downloaders_only() and prof_kwargs.get("service_active") is True and not prev_target.get("service_active"):
@@ -2582,7 +2761,38 @@ def debug_diagnostics(admin: dict = Depends(check_admin)) -> JSONResponse:
 
 
 _README_PATH = SCRIPT_DIR / "README.md"
+_MAX_LOGIN_BODY_BYTES = 16 * 1024
+_MAX_WARMUP_UPLOAD_BYTES = 6 * 1024 * 1024
+_MAX_GAMDL_IMPORT_BYTES = 18 * 1024 * 1024
 _MAX_MULTIPART_BODY_BYTES = 20 * 1024 * 1024
+_MAX_REGULAR_BODY_BYTES = 2 * 1024 * 1024
+
+
+class _BodyTooLargeError(Exception):
+    def __init__(self, limit_bytes: int):
+        self.limit_bytes = limit_bytes
+
+
+def _extract_body_too_large(exc: BaseException) -> _BodyTooLargeError | None:
+    if isinstance(exc, _BodyTooLargeError):
+        return exc
+    sub = getattr(exc, "exceptions", None)
+    if sub:
+        for child in sub:
+            found = _extract_body_too_large(child)
+            if found is not None:
+                return found
+    return None
+
+
+def _max_body_bytes_for_route(norm_path: str, is_multipart: bool) -> int:
+    if norm_path == "/api/auth/login":
+        return _MAX_LOGIN_BODY_BYTES
+    if norm_path == "/api/lb/warmup/upload":
+        return _MAX_WARMUP_UPLOAD_BYTES
+    if norm_path == "/api/providers/gamdl/auth/import":
+        return _MAX_GAMDL_IMPORT_BYTES
+    return _MAX_MULTIPART_BODY_BYTES if is_multipart else _MAX_REGULAR_BODY_BYTES
 _CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -2699,30 +2909,23 @@ async def prefix_middleware(request: Request, call_next):
     if prefix and _PREFIX_RE.fullmatch(prefix):
         request.scope["root_path"] = prefix
 
-    # Pre-body guard: enforce Content-Length cap and auth/rate-limit BEFORE FastAPI parses multipart/form-data
+    # Pre-body auth guard on multipart uploads (byte limits are enforced by _StrictBodyLimitASGI)
     raw_path = request.url.path
     norm_path = raw_path[len(prefix):] if (prefix and raw_path.startswith(prefix)) else raw_path
-    norm_path = norm_path.rstrip("/") or "/"
+    norm_path = re.sub(r"/+", "/", norm_path).rstrip("/") or "/"
     ctype = (request.headers.get("content-type") or "").lower()
-    if request.method in ("POST", "PUT", "PATCH") and "multipart/form-data" in ctype and norm_path.startswith("/api/"):
-        cl_hdr = request.headers.get("content-length")
-        if cl_hdr:
+    if request.method in ("POST", "PUT", "PATCH") and "multipart/form-data" in ctype and norm_path.startswith("/api/") and norm_path != "/api/auth/login":
+        if norm_path == "/api/providers/gamdl/auth/import" and (request.headers.get("x-pairing-token") or "").strip():
             try:
-                if int(cl_hdr) > _MAX_MULTIPART_BODY_BYTES:
-                    return JSONResponse({"detail": "Request body exceeds 20 MB limit"}, status_code=413)
-            except ValueError:
-                return JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
-        if norm_path != "/api/auth/login":
-            if norm_path == "/api/providers/gamdl/auth/import" and (request.headers.get("x-pairing-token") or "").strip():
-                try:
-                    _check_pairing_rate_limit(_client_ip(request))
-                except HTTPException as exc:
-                    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-            else:
-                try:
-                    await run_in_threadpool(check_auth, request)
-                except HTTPException as exc:
-                    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+                _check_pairing_rate_limit(_client_ip(request))
+                request.state.pairing_rl_checked = True
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        else:
+            try:
+                await run_in_threadpool(check_auth, request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
 
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
@@ -2732,3 +2935,90 @@ async def prefix_middleware(request: Request, call_next):
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
     response.headers["Content-Security-Policy"] = _CSP_HEADER
     return response
+
+
+def _security_json_response(detail: str, status_code: int) -> JSONResponse:
+    return JSONResponse(
+        {"detail": detail},
+        status_code=status_code,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+            "Content-Security-Policy": _CSP_HEADER,
+        },
+    )
+
+
+class _StrictBodyLimitASGI:
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.asgi_app(scope, receive, send)
+            return
+        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in (scope.get("headers") or [])}
+        prefix = headers.get("x-forwarded-prefix", "").strip().rstrip("/")
+        if not prefix or not _PREFIX_RE.fullmatch(prefix):
+            prefix = ""
+        raw_path = scope.get("path") or "/"
+        norm_path = raw_path[len(prefix):] if (prefix and raw_path.startswith(prefix)) else raw_path
+        norm_path = re.sub(r"/+", "/", norm_path).rstrip("/") or "/"
+        if not norm_path.startswith("/api/"):
+            await self.asgi_app(scope, receive, send)
+            return
+
+        ctype = headers.get("content-type", "").lower()
+        max_bytes = _max_body_bytes_for_route(norm_path, "multipart/form-data" in ctype)
+        cl_hdr = headers.get("content-length")
+        if cl_hdr is not None:
+            try:
+                cl_int = int(cl_hdr)
+            except ValueError:
+                await _security_json_response("Invalid Content-Length header", 400)(scope, receive, send)
+                return
+            if cl_int < 0 or cl_int > max_bytes:
+                await _security_json_response(f"Request body exceeds {max_bytes} byte limit", 413)(scope, receive, send)
+                return
+
+        seen_bytes = 0
+        limit_hit = False
+        response_started = False
+
+        async def _bounded_receive():
+            nonlocal seen_bytes, limit_hit
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                seen_bytes += len(msg.get("body") or b"")
+                if seen_bytes > max_bytes:
+                    limit_hit = True
+                    raise _BodyTooLargeError(max_bytes)
+            return msg
+
+        async def _tracking_send(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                if limit_hit:
+                    return
+                response_started = True
+            elif message.get("type") == "http.response.body" and limit_hit and not response_started:
+                return
+            await send(message)
+
+        try:
+            await self.asgi_app(scope, _bounded_receive, _tracking_send)
+        except BaseException as exc:
+            b_exc = _extract_body_too_large(exc)
+            if b_exc is not None or limit_hit:
+                if not response_started:
+                    await _security_json_response(f"Request body exceeds {max_bytes} byte limit", 413)(scope, receive, send)
+                return
+            raise
+        if limit_hit and not response_started:
+            await _security_json_response(f"Request body exceeds {max_bytes} byte limit", 413)(scope, receive, send)
+
+
+app.add_middleware(_StrictBodyLimitASGI)

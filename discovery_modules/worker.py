@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 import contextlib
+import fcntl
+import inspect
 import json
+import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import zipfile
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -19,20 +24,26 @@ from discovery_modules.db import (
     claim_next_job,
     cleanup_expired_zip_jobs,
     cleanup_old_jobs,
+    count_job_files,
+    create_schedule_batch,
     delete_job_files,
-    record_job_files,
-    finish_job,
     enqueue_job_with_limits,
+    finish_job,
+    get_active_schedule_batch,
     get_conn,
     get_playlist_schedule_status,
+    get_server_zip_limits,
     get_system_nd_creds,
     get_user,
     get_user_storage,
-    list_users,
-    mark_playlist_schedule_run,
     init_db,
+    is_job_cancel_requested,
+    list_users,
     mark_interrupted_jobs,
+    mark_playlist_schedule_run,
+    record_job_files,
     update_job_progress,
+    update_schedule_batch,
 )
 from discovery_modules.i18n import lang_context, tr
 from discovery_modules.local_auth import is_downloaders_only
@@ -54,6 +65,7 @@ _WORKER_EVENT = threading.Event()
 _WORKER_STARTED = False
 _WORKER_THREAD: threading.Thread | None = None
 _WORKER_LOCK = threading.Lock()
+_WORKER_SINGLETON_FH = None
 def _mask_sensitive(text: str) -> str:
     return redact_secrets(text)
 
@@ -69,14 +81,32 @@ def _safe_job_error(provider_name: str, detail: str) -> str:
     return f"Provider '{provider_name}' failed"
 
 
+def _dir_usage_stats(root: Path) -> tuple[int, int]:
+    """Returns (total_bytes, regular_file_count) inside root without following symlinks."""
+    if not root.exists():
+        return 0, 0
+    total_bytes = 0
+    file_count = 0
+    for p in root.rglob("*"):
+        with contextlib.suppress(OSError):
+            if not p.is_symlink() and p.is_file():
+                total_bytes += int(p.stat().st_size)
+                file_count += 1
+    return total_bytes, file_count
+
+
 def _build_multipart_zips(
     dl_dir: Path,
     job_dir: Path,
     files: list[Path],
     base_name: str,
     part_max_bytes: int,
+    *,
+    job_id: str = "",
+    cancel_event: threading.Event | None = None,
+    min_free_bytes: int = 0,
 ) -> list[dict]:
-    """Splits files across one or more ZIP_STORED archives <= part_max_bytes each."""
+    """Splits files across one or more ZIP_STORED archives <= part_max_bytes each, respecting cancellation."""
     ordered = sorted(files, key=lambda p: str(p.relative_to(dl_dir)))
     buckets: list[list[Path]] = []
     cur_bucket: list[Path] = []
@@ -96,10 +126,16 @@ def _build_multipart_zips(
     parts_meta: list[dict] = []
     exp_ts = time.time() + 900
     for idx, bucket in enumerate(buckets, 1):
+        if (cancel_event is not None and cancel_event.is_set()) or (job_id and is_job_cancel_requested(job_id)):
+            raise InterruptedError("cancelled")
         zip_name = f"{base_name}.zip" if total_parts == 1 else f"{base_name}_part{idx}_of_{total_parts}.zip"
         zip_path = job_dir / zip_name
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
             for f in bucket:
+                if (cancel_event is not None and cancel_event.is_set()) or (job_id and is_job_cancel_requested(job_id)):
+                    raise InterruptedError("cancelled")
+                if min_free_bytes > 0 and shutil.disk_usage(job_dir).free < min_free_bytes:
+                    raise RuntimeError(f"Insufficient free disk space during ZIP packing (need >= {min_free_bytes // (1024 * 1024)} MB)")
                 zf.write(f, arcname=f.relative_to(dl_dir))
         parts_meta.append({
             "part": idx,
@@ -167,7 +203,11 @@ def _cleanup_orphan_zip_dirs() -> None:
     conn = get_conn()
     try:
         rows = conn.execute("SELECT job_id, status FROM jobs_queue").fetchall()
-        active_ids = {str(r["job_id"]) for r in rows if r["status"] in ("queued", "running", "ready", "downloading")}
+        active_ids = {
+            str(r["job_id"])
+            for r in rows
+            if r["status"] in ("queued", "running", "ready", "downloading", "awaiting_lossy_confirm")
+        }
     finally:
         conn.close()
     for p in ZIP_ROOT.iterdir():
@@ -178,6 +218,68 @@ def _cleanup_orphan_zip_dirs() -> None:
         with contextlib.suppress(OSError):
             if (time.time() - p.stat().st_mtime) > 120:
                 shutil.rmtree(p, ignore_errors=True)
+
+
+def _run_bounded_py_subprocess(cmd: list[str], *, cwd: Path, timeout: int = 3600, username: str = "") -> tuple[int, list[str], bool]:
+    """Runs Python job wrapper in its own pgid with bounded output lines & clean process-group termination."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    tail: deque[str] = deque(maxlen=250)
+
+    def _drain() -> None:
+        if not proc.stdout:
+            return
+        max_line = 4096
+        try:
+            while True:
+                raw = proc.stdout.readline(max_line)
+                if not raw:
+                    break
+                if len(raw) >= max_line and not raw.endswith("\n"):
+                    while True:
+                        rest = proc.stdout.readline(max_line)
+                        if not rest or rest.endswith("\n"):
+                            break
+                    raw = raw.rstrip("\r\n") + " ...[truncated]"
+                ln = raw.rstrip("\r\n")
+                if ln.strip():
+                    tail.append(_mask_sensitive(ln.strip()))
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+    timed_out = False
+    deadline = time.monotonic() + max(10, int(timeout))
+    rc = -1
+    while True:
+        polled = proc.poll()
+        if polled is not None:
+            rc = polled
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(2.0)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+            rc = -1
+            break
+        time.sleep(0.25)
+    t.join(timeout=5)
+    return rc, list(tail), timed_out
 
 
 def _exec_weekly_sync_job(job: dict, payload: dict) -> dict:
@@ -194,18 +296,18 @@ def _exec_weekly_sync_job(job: dict, payload: dict) -> dict:
         cmd.append("--no-download")
     update_job_progress(job_id, 5.0, "starting", f"Syncing LB Weekly ({username})")
     log_msg(f"[WEB] Starting LB Weekly sync (user={username})", user=username)
-    proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), capture_output=True, text=True, timeout=3600)
-    if proc.returncode not in (0, 3, 4, 5, 6):
-        full_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-        for line in full_err.splitlines():
-            if line.strip():
-                log_msg(_mask_sensitive(line.strip()), level="DL_RAW", user=username)
-        raise RuntimeError(f"weekly_sync failed (rc={proc.returncode})")
-    if proc.returncode == 3:
+    rc, tail_lines, timed_out = _run_bounded_py_subprocess(cmd, cwd=SCRIPT_DIR, timeout=3600, username=username)
+    if timed_out:
+        raise RuntimeError("weekly_sync timed out (3600s)")
+    if rc not in (0, 3, 4, 5, 6):
+        for line in tail_lines[-80:]:
+            log_msg(line, level="DL_RAW", user=username)
+        raise RuntimeError(f"weekly_sync failed (rc={rc})")
+    if rc == 3:
         return {"status": "skipped_lock_busy", "ok": False}
-    if proc.returncode == 5:
+    if rc == 5:
         return {"status": "skipped_busy", "ok": True}
-    if proc.returncode == 6:
+    if rc == 6:
         return {"status": "done_no_tracks", "ok": True}
     return {"status": "done", "ok": True}
 
@@ -214,14 +316,42 @@ def _check_scheduled_playlist_runs() -> None:
     if is_downloaders_only():
         return
     sched = get_playlist_schedule_status()
-    if not sched.get("auto_enabled"):
-        return
-    next_at = float(sched.get("next_run_at") or 0.0)
     now = time.time()
-    if next_at <= 0.0 or now < next_at:
+    batch = get_active_schedule_batch()
+
+    if batch is None:
+        if not sched.get("auto_enabled"):
+            return
+        next_at = float(sched.get("next_run_at") or 0.0)
+        if next_at <= 0.0 or now < next_at:
+            return
+        conn = get_conn()
+        try:
+            active_rows = conn.execute(
+                "SELECT DISTINCT username FROM jobs_queue WHERE job_type='discovery_run' AND status IN ('queued', 'running')"
+            ).fetchall()
+            already_active = {str(r["username"]) for r in active_rows}
+        finally:
+            conn.close()
+        eligible = []
+        for u in list_users():
+            uname = str(u.get("username") or "")
+            st = get_user_storage(uname)
+            if u.get("service_active") and st.get("dirs_confirmed") and uname not in already_active:
+                eligible.append(uname)
+        if not eligible:
+            mark_playlist_schedule_run(when=now)
+            return
+        batch = create_schedule_batch(eligible)
+
+    pending = list(batch.get("pending_users") or [])
+    enqueued_users = list(batch.get("enqueued_users") or [])
+    failed_users = list(batch.get("failed_users") or [])
+    if not pending:
+        update_schedule_batch(batch["batch_id"], pending_users=[], enqueued_users=enqueued_users, failed_users=failed_users, completed=True)
+        mark_playlist_schedule_run(when=now)
         return
-    mark_playlist_schedule_run(when=now)
-    enqueued = 0
+
     conn = get_conn()
     try:
         active_rows = conn.execute(
@@ -230,16 +360,37 @@ def _check_scheduled_playlist_runs() -> None:
         already_active = {str(r["username"]) for r in active_rows}
     finally:
         conn.close()
-    for u in list_users():
-        uname = str(u.get("username") or "")
+
+    remaining: list[str] = []
+    newly_enqueued = 0
+    for idx_u, uname in enumerate(pending):
+        u_row = get_user(uname)
         st = get_user_storage(uname)
-        if u.get("service_active") and st.get("dirs_confirmed") and uname not in already_active:
-            jid = secrets.token_hex(16)
-            ok, _, _ = enqueue_job_with_limits(jid, uname, "discovery_run", {"init": False, "dry_run": False, "no_download": False})
-            if ok:
-                enqueued += 1
-    if enqueued > 0:
-        log_msg(f"[SCHEDULER] Queued automatic playlist build for {enqueued} user(s) (interval={sched['interval_days']}d)")
+        if not u_row or not u_row.get("service_active") or not st.get("dirs_confirmed"):
+            failed_users.append(uname)
+            continue
+        if uname in already_active:
+            enqueued_users.append(uname)
+            continue
+        jid = secrets.token_hex(16)
+        ok, kind, _ = enqueue_job_with_limits(jid, uname, "discovery_run", {"init": False, "dry_run": False, "no_download": False})
+        if ok:
+            enqueued_users.append(uname)
+            newly_enqueued += 1
+        elif kind == "user":
+            remaining.append(uname)
+            continue
+        else:
+            remaining.extend(pending[idx_u:])
+            break
+
+    if newly_enqueued > 0:
+        log_msg(f"[SCHEDULER] Queued automatic playlist build for {newly_enqueued} user(s) (interval={sched['interval_days']}d, remaining={len(remaining)})")
+    if not remaining:
+        update_schedule_batch(batch["batch_id"], pending_users=[], enqueued_users=enqueued_users, failed_users=failed_users, completed=True)
+        mark_playlist_schedule_run(when=now)
+    else:
+        update_schedule_batch(batch["batch_id"], pending_users=remaining, enqueued_users=enqueued_users, failed_users=failed_users, completed=False)
 
 
 def _exec_discovery_job(job: dict, payload: dict) -> dict:
@@ -262,23 +413,23 @@ def _exec_discovery_job(job: dict, payload: dict) -> dict:
     if payload.get("no_download"):
         cmd.append("--no-download")
     log_msg(tr("web_dd_start", label="daily_discovery --init" if is_init else "daily_discovery", user=username), user=username)
-    proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), capture_output=True, text=True, timeout=3600)
-    if proc.returncode not in (0, 3, 4, 5, 6):
-        full_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-        for line in full_err.splitlines():
-            if line.strip():
-                log_msg(_mask_sensitive(line.strip()), level="DL_RAW", user=username)
-        raise RuntimeError(f"daily_discovery failed (rc={proc.returncode})")
-    if proc.returncode == 3:
+    rc, tail_lines, timed_out = _run_bounded_py_subprocess(cmd, cwd=SCRIPT_DIR, timeout=3600, username=username)
+    if timed_out:
+        raise RuntimeError("daily_discovery timed out (3600s)")
+    if rc not in (0, 3, 4, 5, 6):
+        for line in tail_lines[-80:]:
+            log_msg(line, level="DL_RAW", user=username)
+        raise RuntimeError(f"daily_discovery failed (rc={rc})")
+    if rc == 3:
         log_msg(tr("job_busy"), level="WARN", user=username)
         return {"status": "skipped_lock_busy", "ok": False}
-    if proc.returncode == 4:
+    if rc == 4:
         log_msg("daily_discovery finished with partial errors", level="WARN", user=username)
         return {"status": "done_partial_error", "ok": True}
-    if proc.returncode == 5:
+    if rc == 5:
         log_msg(tr("pl_all_busy"), user=username)
         return {"status": "skipped_busy", "ok": True}
-    if proc.returncode == 6:
+    if rc == 6:
         log_msg(tr("lib_empty"), level="WARN", user=username)
         return {"status": "done_no_tracks", "ok": True}
     log_msg(tr("web_dd_done", label="daily_discovery --init" if is_init else "daily_discovery", user=username), user=username)
@@ -303,8 +454,14 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
     job_dir = ZIP_ROOT / job_id
     dl_dir = job_dir / "files"
     keep_dir = False
+    limits = get_server_zip_limits()
+    cancel_ev = register_job_cancel(job_id)
 
     try:
+        if is_job_cancel_requested(job_id):
+            cancel_ev.set()
+            return {"status": "cancelled", "cancelled": True, "created_files_count": 0, "deleted_files_count": 0}
+
         dl_dir.mkdir(parents=True, exist_ok=True)
         target_map = {
             "music": (str(storage.get("music_root") or "").strip(), storage.get("nc_path_music") or ""),
@@ -320,39 +477,88 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             outdir, nc_rel = dl_dir, ""
         outdir.mkdir(parents=True, exist_ok=True)
 
-        if target == "zip":
-            min_free_mb = max(0, env_int("ZIP_MIN_FREE_MB", 512))
-            if min_free_mb > 0 and shutil.disk_usage(ZIP_ROOT).free < min_free_mb * 1024 * 1024:
-                raise RuntimeError(f"Insufficient free disk space for ZIP (need >= {min_free_mb} MB)")
+        min_free_bytes = int(limits["zip_min_free_mb"]) * 1024 * 1024
+        max_job_bytes = int(limits["zip_max_job_mb"]) * 1024 * 1024
+        max_job_files = int(limits["zip_max_files_per_job"])
+        total_budget_bytes = int(limits["zip_total_budget_mb"]) * 1024 * 1024
 
-        cancel_ev = register_job_cancel(job_id)
+        if target == "zip":
+            if shutil.disk_usage(ZIP_ROOT).free < min_free_bytes:
+                raise RuntimeError(f"Insufficient free disk space for ZIP (need >= {limits['zip_min_free_mb']} MB)")
+            if total_budget_bytes > 0:
+                used_zip_b, _ = _dir_usage_stats(ZIP_ROOT)
+                if used_zip_b >= total_budget_bytes:
+                    raise RuntimeError(f"Server ZIP storage budget exhausted ({limits['zip_total_budget_mb']} MB). Delete old archives first.")
+        else:
+            if shutil.disk_usage(outdir).free < min_free_bytes:
+                raise RuntimeError(f"Insufficient free disk space on target storage (need >= {limits['zip_min_free_mb']} MB)")
+
         created_files: list[Path] = []
+        quota_abort_reason = {"msg": ""}
+        watch_stop = threading.Event()
+
         def _dl_progress(pct: float, stage: str, detail_txt: str = "") -> None:
             update_job_progress(job_id, pct, stage, detail_txt)
 
+        def _watchdog() -> None:
+            while not watch_stop.wait(1.0):
+                if cancel_ev.is_set():
+                    return
+                if is_job_cancel_requested(job_id):
+                    cancel_ev.set()
+                    return
+                with contextlib.suppress(OSError):
+                    chk_root = ZIP_ROOT if target == "zip" else outdir
+                    if shutil.disk_usage(chk_root).free < min_free_bytes:
+                        quota_abort_reason["msg"] = f"Free disk space dropped below reserve ({limits['zip_min_free_mb']} MB)"
+                        cancel_ev.set()
+                        return
+                if target == "zip":
+                    j_bytes, j_files = _dir_usage_stats(job_dir)
+                    if max_job_bytes > 0 and j_bytes > max_job_bytes:
+                        quota_abort_reason["msg"] = f"Job exceeded max ZIP size limit ({limits['zip_max_job_mb']} MB)"
+                        cancel_ev.set()
+                        return
+                    if max_job_files > 0 and j_files > max_job_files:
+                        quota_abort_reason["msg"] = f"Job exceeded max file count limit ({max_job_files})"
+                        cancel_ev.set()
+                        return
+                    if total_budget_bytes > 0:
+                        z_bytes, _ = _dir_usage_stats(ZIP_ROOT)
+                        if z_bytes > total_budget_bytes:
+                            quota_abort_reason["msg"] = f"Server ZIP storage budget exceeded ({limits['zip_total_budget_mb']} MB)"
+                            cancel_ev.set()
+                            return
+
+        wd_thread = threading.Thread(target=_watchdog, daemon=True, name=f"dd-wd-{job_id[:8]}")
+        wd_thread.start()
         try:
             update_job_progress(job_id, 15.0, "downloading", f"{provider_name} → {target}")
             log_msg(tr("web_yadal_start", job=job_id, url=url, outdir=outdir, provider=provider_name), user=username)
-            ok, detail = prov.download_url(
-                url,
-                outdir,
-                username,
-                target_mode=target,
-                folder_name=payload.get("folder_name", ""),
-                job_id=job_id,
-                cancel_event=cancel_ev,
-                progress_cb=_dl_progress,
-                created_files_out=created_files,
-                allow_lossy=bool(payload.get("allow_lossy")),
-                skip_non_lossless=bool(payload.get("skip_non_lossless")),
-            )
+            dl_kwargs = {
+                "target_mode": target,
+                "folder_name": payload.get("folder_name", ""),
+                "job_id": job_id,
+                "cancel_event": cancel_ev,
+                "progress_cb": _dl_progress,
+                "created_files_out": created_files,
+                "allow_lossy": bool(payload.get("allow_lossy")),
+                "skip_non_lossless": bool(payload.get("skip_non_lossless")),
+            }
+            if "resume_from_idx" in inspect.signature(prov.download_url).parameters:
+                dl_kwargs["resume_from_idx"] = max(1, int(payload.get("resume_from_idx") or 1))
+            ok, detail = prov.download_url(url, outdir, username, **dl_kwargs)
         finally:
-            clear_job_cancel(job_id)
+            watch_stop.set()
+            wd_thread.join(timeout=2)
 
         if target != "zip" and created_files:
             record_job_files(job_id, username, created_files)
 
-        if detail == "cancelled" or cancel_ev.is_set():
+        if quota_abort_reason["msg"]:
+            raise RuntimeError(quota_abort_reason["msg"])
+
+        if detail == "cancelled" or cancel_ev.is_set() or is_job_cancel_requested(job_id):
             deleted_cnt = 0
             if target != "zip" and created_files:
                 conn_c = get_conn()
@@ -377,17 +583,46 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             }
 
         if not ok and str(detail).startswith("lossless_unavailable_confirm:"):
-            reason = str(detail).split(":", 1)[1].strip()[:200]
-            log_msg(f"[DL {job_id}] Awaiting user confirmation for lossy fallback: {reason}", level="WARN", user=username)
-            return {
+            rest = str(detail).split(":", 1)[1].strip()
+            resume_idx = 1
+            reason = rest[:200]
+            if ":" in rest:
+                head, tail = rest.split(":", 1)
+                if head.strip().isdigit():
+                    resume_idx = max(1, int(head.strip()))
+                    reason = tail.strip()[:200]
+            if target == "zip":
+                keep_dir = True
+                _, zip_staged_cnt = _dir_usage_stats(dl_dir)
+                tot_saved = zip_staged_cnt
+            else:
+                tot_saved = count_job_files(job_id) or len(created_files)
+            log_msg(f"[DL {job_id}] Awaiting user confirmation for lossy fallback (resume_idx={resume_idx}): {reason}", level="WARN", user=username)
+            res_confirm = {
                 "status": "awaiting_lossy_confirm",
                 "lossless_reason": reason,
-                "created_files_count": len(created_files),
+                "resume_from_idx": resume_idx,
+                "created_files_count": tot_saved,
             }
+            if target == "zip":
+                res_confirm["job_dir"] = str(job_dir)
+            return res_confirm
 
         update_job_progress(job_id, 80.0, "organizing", f"Verifying downloaded files ({provider_name})")
+        resumed_idx_val = max(1, int(payload.get("resume_from_idx") or 1))
         if not ok:
-            raise RuntimeError(_safe_job_error(provider_name, detail))
+            if resumed_idx_val > 1 and str(detail).startswith("resumed_no_more_tracks"):
+                if target == "zip" and _dir_usage_stats(dl_dir)[1] > 0:
+                    ok = True
+                    detail = "partial:resumed"
+                elif target != "zip" and count_job_files(job_id) > 0:
+                    return {
+                        "status": "done_partial_error",
+                        "created_files_count": count_job_files(job_id),
+                        "partial_summary": "earlier_tracks_saved",
+                    }
+            if not ok:
+                raise RuntimeError(_safe_job_error(provider_name, detail))
 
         partial_summary = detail[8:] if detail.startswith("partial:") else ""
 
@@ -398,10 +633,29 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             ]
             if not files:
                 raise RuntimeError(tr("web_yadal_nofiles", job=job_id))
-            part_max_mb = max(50, env_int("ZIP_PART_MAX_MB", env_int("ZIP_MAX_MB", 1800)))
+            raw_bytes = sum(int(f.stat().st_size) for f in files)
+            if max_job_bytes > 0 and raw_bytes > max_job_bytes:
+                raise RuntimeError(f"ZIP source size ({raw_bytes // (1024*1024)} MB) exceeds max job limit ({limits['zip_max_job_mb']} MB)")
+            if max_job_files > 0 and len(files) > max_job_files:
+                raise RuntimeError(f"ZIP file count ({len(files)}) exceeds limit ({max_job_files})")
+            free_now = shutil.disk_usage(ZIP_ROOT).free
+            if free_now < (raw_bytes + min_free_bytes):
+                raise RuntimeError(f"Insufficient free disk space to pack ZIP safely (need >= {(raw_bytes + min_free_bytes) // (1024*1024)} MB)")
+            if total_budget_bytes > 0:
+                used_now, _ = _dir_usage_stats(ZIP_ROOT)
+                if (used_now + raw_bytes) > total_budget_bytes:
+                    raise RuntimeError(f"Packing ZIP would exceed server ZIP storage budget ({limits['zip_total_budget_mb']} MB)")
+
+            part_max_mb = max(50, int(limits["zip_part_max_mb"]))
             base_name = _build_zip_basename(dl_dir, files)
             update_job_progress(job_id, 86.0, "packing_zip", f"Packing {len(files)} files (max {part_max_mb} MB/part)")
-            parts_meta = _build_multipart_zips(dl_dir, job_dir, files, base_name, part_max_mb * 1024 * 1024)
+            try:
+                parts_meta = _build_multipart_zips(
+                    dl_dir, job_dir, files, base_name, part_max_mb * 1024 * 1024,
+                    job_id=job_id, cancel_event=cancel_ev, min_free_bytes=min_free_bytes,
+                )
+            except InterruptedError:
+                return {"status": "cancelled", "cancelled": True, "created_files_count": 0, "deleted_files_count": 0}
             shutil.rmtree(dl_dir, ignore_errors=True)
             keep_dir = True
             first = parts_meta[0]
@@ -416,6 +670,9 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 "parts": parts_meta,
                 "partial_summary": partial_summary,
             }
+
+        if cancel_ev.is_set() or is_job_cancel_requested(job_id):
+            return {"status": "cancelled", "cancelled": True, "created_files_count": len(created_files), "deleted_files_count": 0}
 
         scan_ok = True
         if storage.get("nextcloud_enabled") and nc_rel:
@@ -438,13 +695,15 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             }
 
         final_st = "done_partial_error" if partial_summary else "done"
+        total_recorded = count_job_files(job_id) or len(created_files)
         log_msg(tr("web_yadal_done", job=job_id), user=username)
         return {
             "status": final_st,
-            "created_files_count": len(created_files),
+            "created_files_count": total_recorded,
             "partial_summary": partial_summary,
         }
     finally:
+        clear_job_cancel(job_id)
         if not keep_dir and job_dir.exists() and is_path_inside(job_dir, ZIP_ROOT) and job_dir.resolve() != ZIP_ROOT.resolve():
             shutil.rmtree(job_dir, ignore_errors=True)
 
@@ -483,10 +742,31 @@ def _exec_nextcloud_scan(job: dict, payload: dict) -> dict:
     return {"status": "done"}
 
 
+def _is_maintenance_active() -> bool:
+    maint_p = Path(env_str("DD_MAINT_LOCK", "/var/lock/daily_discovery_maint.lock"))
+    if not maint_p.is_file():
+        return False
+    try:
+        fd = os.open(str(maint_p), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
 def _worker_loop() -> None:
     last_cleanup = 0.0
     while True:
         try:
+            if _is_maintenance_active():
+                time.sleep(2.0)
+                continue
             if time.time() - last_cleanup > 60.0:
                 init_db()
                 cleanup_expired_zip_jobs(ZIP_ROOT)
@@ -550,9 +830,24 @@ def _worker_loop() -> None:
 
 
 def ensure_worker_started() -> None:
-    global _WORKER_STARTED, _WORKER_THREAD
+    global _WORKER_STARTED, _WORKER_THREAD, _WORKER_SINGLETON_FH
     with _WORKER_LOCK:
         if not _WORKER_STARTED or _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
+            if _WORKER_SINGLETON_FH is None:
+                lock_p = STATE_DIR / ".web_worker.lock"
+                lock_p.parent.mkdir(parents=True, exist_ok=True)
+                fh = lock_p.open("a+", encoding="utf-8")
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fh.close()
+                    log_msg("[WORKER] Another web process already owns dd-worker lock; skipping duplicate worker (use --workers 1)", level="WARN")
+                    return
+                fh.seek(0)
+                fh.truncate()
+                fh.write(f"{os.getpid()}\n")
+                fh.flush()
+                _WORKER_SINGLETON_FH = fh
             if not _WORKER_STARTED:
                 init_db()
                 mark_interrupted_jobs()

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="icon" type="image/svg+xml" href="./static/favicon.svg">
-<link rel="stylesheet" href="./static/styles.css?v=w1">
+<link rel="stylesheet" href="./static/styles.css?v=w3">
 </head>
 <body class="theme-retro">
   <div id="login-overlay">
@@ -145,7 +145,7 @@
           </fieldset>
 
           <fieldset class="tile-card tile-playlists full-only">
-            <legend data-i18n="sec_playlists">Playlists</legend>
+            <legend><span data-i18n="sec_playlists">Playlists</span> <button type="button" class="help-tip" data-tip="tip_playlists" aria-label="?">?</button></legend>
             <details class="dl-advanced-details" id="pl-params-details">
               <summary data-i18n="pl_params_title">Playlist parameters</summary>
               <form id="plParamsForm" method="post" style="margin-top:8px;">
@@ -179,19 +179,17 @@
               <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="dry" data-i18n="btn_dryrun">Preview (--dry-run)</button>
               <button type="button" class="btn-retro btn-tonal" data-action="rebuild" data-arg="local" data-i18n="btn_local_only">Rebuild (local only)</button>
               <button type="button" class="btn-retro btn-tonal" data-action="sync-weekly" data-i18n="btn_sync_weekly">Sync LB Weekly</button>
-              <button type="button" class="help-tip" data-tip="tip_playlists" aria-label="?">?</button>
             </div>
           </fieldset>
 
           <fieldset class="tile-card tile-nc nc-only" id="nc-fieldset" style="display:none;">
-            <legend data-i18n="sec_nc">Nextcloud Scan (occ files:scan)</legend>
+            <legend><span data-i18n="sec_nc">Nextcloud Scan (occ files:scan)</span> <button type="button" class="help-tip" data-tip="tip_nc_scan" aria-label="?">?</button></legend>
             <div class="btn-row">
               <button type="button" class="btn-retro btn-primary" data-action="scan" data-arg="all" data-i18n="btn_scan_all">Scan Nextcloud (all)</button>
               <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="music">music</button>
               <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="various">Various</button>
               <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="various_albums">Various Albums</button>
               <button type="button" class="btn-retro btn-tonal" data-action="scan" data-arg="discovery">DailyDiscovery</button>
-              <button type="button" class="help-tip" data-tip="tip_nc_scan" aria-label="?">?</button>
             </div>
           </fieldset>
 
@@ -314,13 +312,12 @@
             </div>
           </fieldset>
           <fieldset>
-            <legend data-i18n="sec_warmup_fav">Import Favorites (Liked Tracks)</legend>
+            <legend><span data-i18n="sec_warmup_fav">Import Favorites (Liked Tracks)</span> <button type="button" class="help-tip" data-tip="tip_warmup" aria-label="?">?</button></legend>
             <div class="btn-row">
               <button type="button" class="btn-retro btn-primary" data-action="warmup-fav" data-arg="navidrome" data-i18n="btn_fav_nd">From Navidrome</button>
               <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="yadal" data-i18n="btn_fav_tidal">From TIDAL</button>
               <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="yamdl" data-i18n="btn_fav_yandex">From Yandex Music</button>
               <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="gamdl" data-i18n="btn_fav_apple">From Apple Music</button>
-              <button type="button" class="help-tip" data-tip="tip_warmup" aria-label="?">?</button>
             </div>
             <div id="warmup-status-msg" class="status-meta" style="margin-top:6px;"></div>
           </fieldset>
@@ -337,8 +334,8 @@
           <fieldset>
             <legend>TIDAL (yadal) — <a href="https://codeberg.org/tomkoid/yadal" target="_blank" rel="noopener noreferrer">tomkoid/yadal</a></legend>
             <p id="yadal-status-line" style="margin-bottom:6px;"></p>
-            <p class="status-meta" style="margin-bottom:6px;" data-i18n="yadal_auth_desc">Processed locally by yadal via official TIDAL PKCE OAuth.</p>
-            <div class="btn-row"><button type="button" class="btn-retro btn-primary" data-action="yadal-auth" data-i18n="btn_start_yadal">Start TIDAL PKCE Auth</button><button type="button" class="help-tip" data-tip="tip_yadal_auth" aria-label="?">?</button></div>
+            <p class="status-meta" style="margin-bottom:6px;"><span data-i18n="yadal_auth_desc">Processed locally by yadal via official TIDAL PKCE OAuth.</span> <button type="button" class="help-tip" data-tip="tip_yadal_auth" aria-label="?">?</button></p>
+            <div class="btn-row"><button type="button" class="btn-retro btn-primary" data-action="yadal-auth" data-i18n="btn_start_yadal">Start TIDAL PKCE Auth</button></div>
             <div id="yadal-auth-box" style="display:none; margin-top:6px;">
               <div id="yadal-auth-link" style="margin-bottom:4px; word-break:break-all;"></div>
               <div class="form-row"><input type="text" id="yadal-redirect-input" class="input-retro" autocomplete="off" placeholder="Paste redirect URL (https://tidal.com/android/login/auth?code=...)"><button type="button" class="btn-retro btn-tonal" data-action="yadal-send">Submit</button></div>
@@ -348,9 +345,21 @@
           <fieldset>
             <legend>Yandex Music (yamdl) — <span id="yamdl-native-legend" style="display:none;"><a href="https://github.com/jeiwan10/DailyDiscoveryNavidrome-yamdl-native" target="_blank" rel="noopener noreferrer">Native</a> &amp; </span><a href="https://github.com/Stmol/yandex-music-downloader" target="_blank" rel="noopener noreferrer">Stmol/yamdl</a> &amp; <a href="https://github.com/MarshalX/yandex-music-api" target="_blank" rel="noopener noreferrer">MarshalX/yandex-music-api</a></legend>
             <p id="yamdl-status-line" style="margin-bottom:6px;"></p>
-            <p class="status-meta" style="margin-bottom:6px;" data-i18n="yamdl_auth_desc">Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api.</p>
-            <div class="btn-row"><button type="button" class="btn-retro btn-primary" data-action="yamdl-auth" data-i18n="btn_start_yamdl">Start Yandex Device Auth</button><button type="button" class="help-tip" data-tip="tip_yamdl_auth" aria-label="?">?</button></div>
+            <p class="status-meta" style="margin-bottom:6px;"><span data-i18n="yamdl_auth_desc">Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api.</span> <button type="button" class="help-tip" data-tip="tip_yamdl_auth" aria-label="?">?</button></p>
+            <div class="btn-row"><button type="button" class="btn-retro btn-primary" data-action="yamdl-auth" data-i18n="btn_start_yamdl">Start Yandex Device Auth</button></div>
             <div id="yamdl-auth-box" style="margin-top:6px; font-weight:bold;"></div>
+            <form id="yamdlLossyPolicyForm" method="post" style="margin-top:8px;">
+              <div class="form-row">
+                <label for="yamdl-lossy-policy"><span data-i18n="yamdl_lossy_lbl">Download lossy if no lossless:</span> <button type="button" class="help-tip" data-tip="tip_yamdl_lossy" aria-label="?">?</button></label>
+                <select id="yamdl-lossy-policy" name="policy" class="select-retro">
+                  <option value="auto" data-i18n="opt_yamdl_lossy_auto">Automatically (default)</option>
+                  <option value="yes" data-i18n="opt_yamdl_lossy_yes">Yes</option>
+                  <option value="no" data-i18n="opt_yamdl_lossy_no">No (strict lossless)</option>
+                </select>
+                <button type="submit" class="btn-retro btn-tonal" data-i18n="btn_save_yamdl_policy">Save</button>
+              </div>
+              <div id="yamdl-lossy-status" class="status-meta"></div>
+            </form>
             <details class="gamdl-alt-details" id="yamdl-proxy-details">
               <summary><span data-i18n="yamdl_proxy_title">Optional: HTTP / SOCKS5 proxy for Yandex Music</span> <button type="button" class="help-tip" data-tip="tip_yamdl_proxy" aria-label="?">?</button></summary>
               <form id="yamdlProxyForm" method="post" autocomplete="off" style="margin-top:6px;">
@@ -369,7 +378,7 @@
           <fieldset>
             <legend>Apple Music (gamdl) — <a href="https://github.com/glomatico/gamdl" target="_blank" rel="noopener noreferrer">glomatico/gamdl</a></legend>
             <p id="gamdl-status-line" style="margin-bottom:6px;"></p>
-            <p class="status-meta" style="margin-bottom:6px;" data-i18n="gamdl_auth_desc">Processed via gamdl Python API. Apple password and 2FA code are NEVER stored or logged.</p>
+            <p class="status-meta" style="margin-bottom:6px;"><span data-i18n="gamdl_auth_desc">Processed via gamdl Python API. Apple password and 2FA code are NEVER stored or logged.</span> <button type="button" class="help-tip" data-tip="tip_gamdl_auth" aria-label="?">?</button></p>
             <div class="notice-box gamdl-warn-box" data-i18n="gamdl_security_warn">Transparency warning: Using third-party Apple Music clients may violate Apple Terms and carry higher risks for your Apple Account (device limits up to 90 days). Where possible, use a separate account and prefer local apple-auth.json import below.</div>
 
             <form id="gamdlApiForm" method="post" autocomplete="off">
@@ -389,7 +398,6 @@
                 <button type="submit" id="gamdl-api-submit" class="btn-retro btn-primary" disabled data-i18n="btn_start_gamdl">Sign in to Apple Music</button>
                 <button type="button" id="gamdl-api-cancel" class="btn-retro btn-danger" style="display:none;" data-action="gamdl-cancel" data-i18n="btn_gamdl_cancel">Cancel</button>
                 <button type="button" id="gamdl-verify-btn" class="btn-retro btn-tonal" data-action="gamdl-verify" data-i18n="btn_gamdl_verify">Verify session</button>
-                <button type="button" class="help-tip" data-tip="tip_gamdl_auth" aria-label="?">?</button>
               </div>
             </form>
 
@@ -500,6 +508,35 @@
               <div class="btn-row">
                 <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_prefetch">Save Interval</button>
                 <button type="button" id="btn-prefetch-run" class="btn-retro btn-tonal" data-action="prefetch-run" data-i18n="btn_run_prefetch">Run Now (--force)</button>
+              </div>
+            </form>
+          </fieldset>
+          <fieldset id="admin-zip-limits-fieldset">
+            <legend data-i18n="sec_admin_zip_limits">Server Download &amp; ZIP Limits</legend>
+            <div id="admin-zip-usage" class="status-meta" style="margin-bottom:6px;"></div>
+            <form id="adminZipLimitsForm" method="post">
+              <div class="form-row">
+                <label for="az-part-mb" data-i18n="lbl_az_part">Max ZIP part size (MB):</label>
+                <input type="number" min="50" max="50000" step="1" id="az-part-mb" name="zip_part_max_mb" class="input-retro" value="1800" required>
+              </div>
+              <div class="form-row">
+                <label for="az-job-mb" data-i18n="lbl_az_job">Max size per job (MB, 0=unlim):</label>
+                <input type="number" min="0" max="500000" step="1" id="az-job-mb" name="zip_max_job_mb" class="input-retro" value="5000" required>
+              </div>
+              <div class="form-row">
+                <label for="az-files" data-i18n="lbl_az_files">Max files per job (0=unlim):</label>
+                <input type="number" min="0" max="100000" step="1" id="az-files" name="zip_max_files_per_job" class="input-retro" value="500" required>
+              </div>
+              <div class="form-row">
+                <label for="az-budget-mb" data-i18n="lbl_az_budget">Total ZIP storage budget (MB, 0=unlim):</label>
+                <input type="number" min="0" max="2000000" step="1" id="az-budget-mb" name="zip_total_budget_mb" class="input-retro" value="10240" required>
+              </div>
+              <div class="form-row">
+                <label for="az-min-free-mb" data-i18n="lbl_az_free">Min free disk reserve (MB):</label>
+                <input type="number" min="100" max="500000" step="1" id="az-min-free-mb" name="zip_min_free_mb" class="input-retro" value="1024" required>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_zip_limits">Save ZIP Limits</button>
               </div>
             </form>
           </fieldset>
@@ -758,6 +795,6 @@
   <div id="dd-help-popover" class="dd-help-popover" role="tooltip" aria-hidden="true"></div>
 
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=y2"></script>
+  <script src="./static/app.js?v=y5"></script>
 </body>
 </html>

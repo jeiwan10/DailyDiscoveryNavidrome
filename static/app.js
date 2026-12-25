@@ -290,7 +290,25 @@ const I18N = {
     ph_search_album: "Exact album title (optional)",
     ph_search_title: "Exact song title (optional)",
     search_apple_short: "Enter at least 2 characters in Artist, Album, or Song title.",
-    tip_prio: "Select the priority order for automated track downloads. Set any slot to Disabled to completely exclude that service from automatic downloads."
+    tip_prio: "Select the priority order for automated track downloads. Set any slot to Disabled to completely exclude that service from automatic downloads.",
+    yamdl_lossy_lbl: "Download lossy if no lossless:",
+    opt_yamdl_lossy_auto: "Automatically (default)",
+    opt_yamdl_lossy_yes: "Yes",
+    opt_yamdl_lossy_no: "No (strict lossless)",
+    btn_save_yamdl_policy: "Save",
+    yamdl_lossy_saved: "Yandex lossy policy saved:",
+    tip_yamdl_lossy: "• Automatically (default):\nScheduled runs download the best available quality without asking. Manual downloads in UI ask once if lossless is missing.\n\n• Yes:\nNever asks; always falls back to max available lossy (both scheduled and manual).\n\n• No:\nNever asks; strictly skips tracks without lossless.",
+    sec_admin_zip_limits: "Server Download & ZIP Limits",
+    lbl_az_part: "Max ZIP part size (MB):",
+    lbl_az_job: "Max size per job (MB, 0=unlim):",
+    lbl_az_files: "Max files per job (0=unlim):",
+    lbl_az_budget: "Total ZIP storage budget (MB, 0=unlim):",
+    lbl_az_free: "Min free disk reserve (MB):",
+    btn_save_zip_limits: "Save ZIP Limits",
+    zip_limits_saved: "Server ZIP limits saved.",
+    zip_usage_lbl: "Current ZIP storage used:",
+    yamdl_probe_missing: "⚠ ffprobe missing (strict lossless verification unavailable)",
+    yamdl_tag_missing: "⚠ ffmpeg missing (tracks saved without remux/tags)"
   },
   ru: {
     title: "Daily Discovery – Веб-портал",
@@ -579,7 +597,25 @@ const I18N = {
     ph_search_album: "Точное название альбома (опционально)",
     ph_search_title: "Точное название песни (опционально)",
     search_apple_short: "Введите минимум 2 символа в поле «Исполнитель», «Альбом» или «Название песни».",
-    tip_prio: "Порядок использования загрузчиков при автосборке плейлистов. Выберите «Отключен», чтобы полностью исключить сервис из автоматических загрузок."
+    tip_prio: "Порядок использования загрузчиков при автосборке плейлистов. Выберите «Отключен», чтобы полностью исключить сервис из автоматических загрузок.",
+    yamdl_lossy_lbl: "Качать в lossy, если нет lossless:",
+    opt_yamdl_lossy_auto: "Автоматически (по умолчанию)",
+    opt_yamdl_lossy_yes: "Да",
+    opt_yamdl_lossy_no: "Нет (только lossless)",
+    btn_save_yamdl_policy: "Сохранить",
+    yamdl_lossy_saved: "Политика lossy для Яндекса сохранена:",
+    tip_yamdl_lossy: "• Автоматически (по умолчанию):\nПри автосборке по таймеру качает лучшее доступное качество без вопросов. При ручной загрузке в UI спрашивает 1 раз при отсутствии lossless.\n\n• Да:\nНикогда не спрашивает; всегда докачивает макс. доступный lossy (и по таймеру, и вручную).\n\n• Нет:\nНикогда не спрашивает; строго пропускает треки без lossless.",
+    sec_admin_zip_limits: "Серверные квоты и лимиты ZIP",
+    lbl_az_part: "Макс. размер части ZIP (МБ):",
+    lbl_az_job: "Макс. размер задачи (МБ, 0=без лим.):",
+    lbl_az_files: "Макс. файлов в задаче (0=без лим.):",
+    lbl_az_budget: "Общий бюджет ZIP на сервере (МБ, 0=без лим.):",
+    lbl_az_free: "Мин. резерв свободного места (МБ):",
+    btn_save_zip_limits: "Сохранить лимиты ZIP",
+    zip_limits_saved: "Серверные лимиты ZIP сохранены.",
+    zip_usage_lbl: "Сейчас занято ZIP-архивами:",
+    yamdl_probe_missing: "⚠ не найден ffprobe (строгая проверка потока недоступна)",
+    yamdl_tag_missing: "⚠ не найден ffmpeg (файлы сохраняются без тегов)"
   }
 };
 
@@ -607,6 +643,7 @@ let yamdlPoll = null;
 let gamdlPoll = null;
 let gamdlApiPoll = null;
 let savedStorageState = {};
+let yamdlLossyPolicy = "auto";
 let lastPlaylistParams = null;
 let lastPlaylistSchedule = null;
 const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
@@ -1214,6 +1251,12 @@ async function loadConfig(opts = {}) {
       }
       if (p.name === "yamdl") {
         renderYamdlProxyStatus(p);
+        yamdlLossyPolicy = ["auto", "yes", "no"].includes(p.lossy_policy) ? p.lossy_policy : "auto";
+        if (!preserveForms) {
+          const lpSel = document.getElementById("yamdl-lossy-policy");
+          if (lpSel) lpSel.value = yamdlLossyPolicy;
+        }
+        renderYamdlLossyStatus(yamdlLossyPolicy, p);
         const natLeg = document.getElementById("yamdl-native-legend");
         if (natLeg) natLeg.style.display = p.native_ready ? "" : "none";
       }
@@ -1222,11 +1265,18 @@ async function loadConfig(opts = {}) {
       if (lineEl) {
         lineEl.replaceChildren();
         lineEl.appendChild(makeBadge(p.authenticated ? t("auth_ok") : t("auth_no"), Boolean(p.authenticated)));
-        lineEl.appendChild(document.createTextNode("  Binary: "));
+        lineEl.appendChild(document.createTextNode("  Backend: "));
         const b = document.createElement("b");
         b.textContent = p.available ? "OK" : "missing";
         lineEl.appendChild(b);
         lineEl.appendChild(document.createTextNode(` (${p.detail || ""})`));
+        if (p.name === "yamdl") {
+          if (p.probe_ready === false) {
+            lineEl.appendChild(document.createTextNode(" " + t("yamdl_probe_missing")));
+          } else if (p.tag_ready === false) {
+            lineEl.appendChild(document.createTextNode(" " + t("yamdl_tag_missing")));
+          }
+        }
       }
       if (p.expired) {
         const box = document.createElement("div");
@@ -2318,6 +2368,18 @@ async function loadAdminOverview() {
     const gh = document.getElementById("gl-limits-hint");
     if (gh) gh.textContent = currentLang === "ru" ? `Мин. доля своей библиотеки: ${gl.min_local_pct}%` : `Min own library share: ${gl.min_local_pct}%`;
   }
+  if (d.zip_limits) {
+    const zl = d.zip_limits;
+    const pEl = document.getElementById("az-part-mb"); if (pEl && document.activeElement !== pEl) pEl.value = zl.zip_part_max_mb;
+    const jEl = document.getElementById("az-job-mb"); if (jEl && document.activeElement !== jEl) jEl.value = zl.zip_max_job_mb;
+    const fEl = document.getElementById("az-files"); if (fEl && document.activeElement !== fEl) fEl.value = zl.zip_max_files_per_job;
+    const bEl = document.getElementById("az-budget-mb"); if (bEl && document.activeElement !== bEl) bEl.value = zl.zip_total_budget_mb;
+    const rEl = document.getElementById("az-min-free-mb"); if (rEl && document.activeElement !== rEl) rEl.value = zl.zip_min_free_mb;
+  }
+  const zuEl = document.getElementById("admin-zip-usage");
+  if (zuEl && d.zip_usage) {
+    zuEl.textContent = `${t("zip_usage_lbl")} ${d.zip_usage.used_mb} MB (${d.zip_usage.files} files)`;
+  }
   if (d.global_nextcloud) {
     document.getElementById("glob-nc-en").checked = Boolean(d.global_nextcloud.enabled);
     document.getElementById("glob-nc-cmd").value = d.global_nextcloud.occ_cmd || "";
@@ -2548,7 +2610,7 @@ document.getElementById("dlForm").addEventListener("submit", async (e) => {
   const urlVal = document.getElementById("tidal-url")?.value || "";
   const polInput = document.getElementById("dl-lossless-policy");
 
-  if (!dlPolicyConfirmedOnce && isYandexPlaylistSubmission(provVal, urlVal)) {
+  if (!dlPolicyConfirmedOnce && yamdlLossyPolicy === "auto" && isYandexPlaylistSubmission(provVal, urlVal)) {
     if (openLosslessPolicyModal()) return;
   }
   dlPolicyConfirmedOnce = false;
@@ -2673,6 +2735,19 @@ document.getElementById("adminPlLimitsForm")?.addEventListener("submit", async (
   alert(t("gl_limits_saved"));
   loadAdminOverview();
   loadConfig({ preserveForms: true });
+});
+
+document.getElementById("adminZipLimitsForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/admin/zip-limits", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    alert(data.detail || "Error");
+    return;
+  }
+  alert(t("zip_limits_saved"));
+  loadAdminOverview();
 });
 
 document.getElementById("prefetchForm")?.addEventListener("submit", async (e) => {
@@ -2955,6 +3030,30 @@ function onPrioritySlotChange(changedEl) {
   const active = slots.map((s) => s.value).filter((v) => v !== "none");
   hidden.value = active.join(",");
 }
+
+function renderYamdlLossyStatus(pol, info = null) {
+  const el = document.getElementById("yamdl-lossy-status");
+  if (!el) return;
+  const key = pol === "yes" ? "opt_yamdl_lossy_yes" : (pol === "no" ? "opt_yamdl_lossy_no" : "opt_yamdl_lossy_auto");
+  let msg = `${t("yamdl_lossy_saved")} ${t(key)}`;
+  if (info && info.probe_ready === false) msg += " • " + t("yamdl_probe_missing");
+  else if (info && info.tag_ready === false) msg += " • " + t("yamdl_tag_missing");
+  el.textContent = msg;
+}
+
+document.getElementById("yamdlLossyPolicyForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const res = await apiFetch("./api/providers/yamdl/lossy-policy", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    alert(d.detail || "Error");
+    return;
+  }
+  yamdlLossyPolicy = d.policy || "auto";
+  renderYamdlLossyStatus(yamdlLossyPolicy);
+});
 
 function renderYamdlProxyStatus(info) {
   const el = document.getElementById("yamdl-proxy-status");

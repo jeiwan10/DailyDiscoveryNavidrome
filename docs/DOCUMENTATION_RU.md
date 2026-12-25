@@ -658,3 +658,26 @@ sudo bash install.sh --remove
 - **Проверка контрольных сумм (`SHA256SUMS`):** Утилиты `yadal`, `yamdl` и плагин `yamdl_native` проверяются по официальным файлам `SHA256SUMS` перед установкой на сервер.
 - **Фиксация ревизий Cargo:** Сборка `yadal` из исходников по умолчанию использует проверенный коммит `$YADAL_PINNED_REV` (`683d16b6bd88...`) с возможностью интерактивного выбора тега или SHA.
 - **Регулярный аудит зависимостей:** GitHub Actions еженедельно запускает автоматическую проверку `pip-audit -r requirements.txt` для выявления и устранения уязвимостей в библиотеках.
+
+
+---
+
+## 10. Актуализация архитектуры безопасности, квот и `yamdl_native` v1.3.1
+
+- **Нативный плагин Яндекс.Музыки (`yamdl_native` v1.3.1):** Полностью интегрирован как в `download_track` (регулярные плейлисты), так и в `download_url` (ручные загрузки из веб-панели). `YamdlProvider.is_available()` учитывает готовность плагина даже без установленного CLI `yamdl`. Для проверки потока строго обязателен `ffprobe` (`probe_ready=True`) как для lossless, так и для lossy. Вызовы `ffprobe`/`ffmpeg` работают с очищенным `env`, ограниченным буфером вывода и прерываются по `cancel_event`. Токены и расшифровка `encraw` выполняются в RAM, а временные медиафайлы (`.yn_stage_*`) размещаются на диске в `outdir`.
+- **Персональная политика lossy (`users.yamdl_lossy_policy`):**
+  - `auto` (по умолчанию): при автосборке по таймеру качает как получится (lossless или макс. lossy) без вопросов; при ручной загрузке в UI спрашивает **1 раз** на первом встретившемся треке без lossless (на любом индексе) с продолжением по `resume_from_idx`.
+  - `yes`: никогда не спрашивает; при отсутствии lossless докачивает макс. доступный lossy и по таймеру, и вручную.
+  - `no`: никогда не спрашивает; строго пропускает треки без lossless.
+  - Эндпоинт: `POST /api/providers/yamdl/lossy-policy` (`policy=auto|yes|no`).
+- **Серверные квоты и лимиты ZIP (панель администратора):** Хранятся в SQLite (`POST /api/admin/zip-limits`, отображаются в `GET /api/admin/overview`): `zip_part_max_mb` (`1800`), `zip_max_job_mb` (`5000`, для ZIP-задач), `zip_max_files_per_job` (`500`, для ZIP-задач), `zip_total_budget_mb` (`10240`, бюджет ZIP), `zip_min_free_mb` (`1024`, резерв диска для ZIP и прямых загрузок). Контролируются до старта, watchdog-потоком раз в 1 с и перед каждым файлом при упаковке `ZIP_STORED`. Также проверка `ffprobe` + 0.25с декодирования `ffmpeg -xerror` применяется во всех провайдерах (`yadal`, `gamdl`, `yamdl`, `yamdl_native`), а `ffmpeg`/`ffprobe` устанавливается автоматически при первичной установке и обновлении.
+- **Изменения схемы БД:**
+  - `users`: `user_id` (неизменяемый UUIDv4), `auth_version`, `yamdl_lossy_policy` (`'auto'`).
+  - `local_auth`: `auth_version` (защита от гонки логина при сбросе пароля; явный `maxmem` для `hashlib.scrypt`).
+  - `jobs_queue`: `cancel_requested` (персистентный флаг отмены, проверяемый между стадиями и при упаковке ZIP).
+  - `job_files`: `dev_id`, `inode`, `size_bytes`, `mtime_ns`, `sha256_prefix` (сверка с `O_NOFOLLOW` перед удалением; сиротские записи очищаются в `cleanup_old_jobs()`).
+  - `revoked_tokens`: SHA-256 хэши отозванных Navidrome JWT до `exp`.
+  - `playlist_schedule_batches`: устойчивое состояние батча планировщика при переполнении очереди.
+- **Изоляция и квоты файлов:** `gamdl` всегда использует приватный staging `.gamdl_stage_*` во всех режимах. Логическая квота `discovery_dir` уменьшается при удалении последней управляемой ссылки на inode в этой области (внешние хардлинки не вызывают лишнего удаления).
+- **Новые переменные `.env`:** `DD_MAINT_LOCK`, `ZIP_MAX_JOB_MB`, `ZIP_MAX_FILES_PER_JOB`, `ZIP_TOTAL_BUDGET_MB`, `ZIP_MIN_FREE_MB`, `ZIP_ALLOW_QUERY_TICKET` (`0`), `AUTH_CACHE_TTL_SEC` (`15`), `AWAITING_CONFIRM_TTL_HOURS` (`24`), `MAX_AWAITING_CONFIRM_PER_USER` (`5`). В allowlist `install.sh` добавлены `STATE_DIR`, `LOGS_DIR`, `MB_PREFETCH_LOCK`.
+- **Обслуживание и релизы:** `install.sh --update` клонирует ветку `main` HEAD, останавливает службы под эксклюзивным `/var/lock/daily_discovery_maint.lock` до создания снапшота, копирует `version.txt` даже без `.git`, проверяет обе записи в `SHA256SUMS` и зависимости для `yamdl_native`, и отказывает в создании незашифрованного бэкапа без controlling TTY (если не передан `--allow-plaintext-backup` или `BACKUP_ENC_PASS_FILE`). Релизы `yadal` выпускаются с неизменяемыми автонумеруемыми тегами `-rN` без `--clobber`. Запуск `uvicorn` выполняется строго с `--workers 1`.

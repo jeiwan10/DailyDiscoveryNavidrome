@@ -25,6 +25,7 @@ from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    append_bounded_pty_output,
     build_sanitized_subprocess_env,
     ensure_media_permissions,
     is_valid_audio_file,
@@ -34,6 +35,7 @@ from discovery_modules.providers.base import (
     sanitize_filename_stem,
     sanitize_path_component,
     sanitize_relative_dir,
+    verify_audio_file,
 )
 from discovery_modules.security import (
     create_ephemeral_dir,
@@ -45,6 +47,10 @@ from discovery_modules.security import (
 )
 
 _PTY_SESSIONS: dict[str, dict] = {}
+_PTY_GEN = 0
+_PTY_MAX_ACTIVE = 16
+_PTY_COOLDOWN_SEC = 2.0
+_PTY_LAST_START: dict[str, float] = {}
 _PTY_LOCK = threading.Lock()
 
 
@@ -128,7 +134,8 @@ def _refresh_tidal_session(path: Path, data: dict, username: str) -> str:
         with urllib.request.urlopen(req, timeout=15) as resp:
             res = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
-        log_msg(f"[TIDAL] Token refresh error ({path.name}): {exc}", level="WARN", user=username)
+        sec_list = [s for s in (refresh_token, client_secret) if s]
+        log_msg(f"[TIDAL] Token refresh error ({path.name}): {redact_secrets(str(exc), sec_list)}", level="WARN", user=username)
         return ""
     new_access = (res.get("access_token") or "").strip()
     if not new_access:
@@ -465,10 +472,16 @@ class YadalProvider(BaseProvider):
                 return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
             new_files: list[Path] = []
             for src in staged_audio:
+                ok_v, v_info = verify_audio_file(src)
+                if not ok_v:
+                    log_msg(f"[yadal] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
+                    continue
                 safe_stem = sanitize_filename_stem(src.stem, fallback="track")
                 dst = move_file_unique_atomic(src, outdir, safe_stem, src.suffix)
                 ensure_media_permissions(dst)
                 new_files.append(dst)
+            if not new_files:
+                return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="Audio stream verification failed")
             return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -522,8 +535,19 @@ class YadalProvider(BaseProvider):
             staged_audio = [p for p in sorted(stage.rglob("*")) if is_valid_audio_file(p)]
             if not staged_audio:
                 return False, "No audio files were downloaded"
+            ok_cnt = 0
+            bad_cnt = 0
             for src in staged_audio:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "cancelled"
                 if src.is_symlink() or not is_valid_audio_file(src):
+                    continue
+                ok_v, v_info = verify_audio_file(src, cancel_event=cancel_event)
+                if v_info == "cancelled":
+                    return False, "cancelled"
+                if not ok_v:
+                    bad_cnt += 1
+                    log_msg(f"[yadal] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
                     continue
                 rel = src.relative_to(stage)
                 safe_rel_dir = sanitize_relative_dir(rel.parent)
@@ -532,24 +556,64 @@ class YadalProvider(BaseProvider):
                 ensure_media_permissions(dst)
                 if created_files_out is not None:
                     created_files_out.append(dst)
+                ok_cnt += 1
+            if ok_cnt == 0:
+                return False, "Downloaded files failed audio stream verification"
+            if bad_cnt > 0:
+                return True, f"partial:{ok_cnt}/{ok_cnt + bad_cnt}"
             return True, "ok"
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
 
+def _snapshot_pty_status(st: dict | None) -> dict:
+    if not st:
+        return {"active": False, "done": True, "ok": False, "url": "", "output": ""}
+    return {
+        "active": not bool(st.get("done")),
+        "done": bool(st.get("done")),
+        "ok": bool(st.get("ok")),
+        "url": str(st.get("url") or ""),
+        "output": str(st.get("output") or "")[-3000:],
+    }
+
+
 def start_pty_auth(username: str) -> dict:
+    global _PTY_GEN
+    now = time.monotonic()
     with _PTY_LOCK:
-        old_st = _PTY_SESSIONS.pop(username, None)
-    if old_st and not old_st.get("done"):
-        with contextlib.suppress(OSError):
-            os.killpg(old_st["proc"].pid, signal.SIGKILL)
+        cur = _PTY_SESSIONS.get(username)
+        if cur and not cur.get("done"):
+            return _snapshot_pty_status(cur)
+        last_ts = _PTY_LAST_START.get(username, 0.0)
+        if (now - last_ts) < _PTY_COOLDOWN_SEC:
+            return {"active": False, "done": True, "ok": False, "url": "", "output": "Please wait before retrying TIDAL auth."}
+        active_cnt = sum(1 for s in _PTY_SESSIONS.values() if not s.get("done"))
+        if active_cnt >= _PTY_MAX_ACTIVE:
+            return {"active": False, "done": True, "ok": False, "url": "", "output": "Too many active TIDAL auth sessions."}
+        _PTY_GEN += 1
+        gen = _PTY_GEN
+        _PTY_LAST_START[username] = now
+        state = {
+            "_gen": gen,
+            "status": "starting",
+            "proc": None,
+            "fd": -1,
+            "fd_lock": threading.Lock(),
+            "fd_closed": True,
+            "output": "",
+            "done": False,
+            "ok": False,
+            "url": "",
+        }
+        _PTY_SESSIONS[username] = state
+
     tmp_dir = create_ephemeral_dir("dd_yadal_auth_")
     tmp_out = tmp_dir / "probe"
     tmp_out.mkdir(parents=True, exist_ok=True)
     session_tmp = tmp_dir / "session.json"
     enc_target = _user_enc_session_path(username)
     bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
-
     env = build_sanitized_subprocess_env({
         "HOME": str(tmp_dir),
         "XDG_CONFIG_HOME": str(tmp_dir),
@@ -578,10 +642,19 @@ def start_pty_auth(username: str) -> dict:
             with contextlib.suppress(OSError):
                 os.close(slave_fd)
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        return {"active": False, "done": True, "ok": False, "url": "", "output": f"Failed to start auth process: {exc}"}
+        with _PTY_LOCK:
+            if _PTY_SESSIONS.get(username) is state and state["_gen"] == gen:
+                state["status"] = "done"
+                state["done"] = True
+                state["output"] = f"Failed to start auth process: {exc}"
+            return _snapshot_pty_status(_PTY_SESSIONS.get(username))
     os.close(slave_fd)
 
-    state = {"proc": proc, "fd": master_fd, "fd_lock": threading.Lock(), "fd_closed": False, "output": "", "done": False, "ok": False, "url": ""}
+    with _PTY_LOCK:
+        state["proc"] = proc
+        state["fd"] = master_fd
+        state["fd_closed"] = False
+        state["status"] = "active"
 
     def reader() -> None:
         deadline = time.monotonic() + 600
@@ -590,7 +663,8 @@ def start_pty_auth(username: str) -> dict:
                 if time.monotonic() >= deadline:
                     with contextlib.suppress(OSError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    state["output"] += "\n[AUTH TIMEOUT]\n"
+                    with _PTY_LOCK:
+                        state["output"] = append_bounded_pty_output(state["output"], "\n[AUTH TIMEOUT]\n")
                     break
                 r, _, _ = select.select([master_fd], [], [], 0.5)
                 if r:
@@ -600,10 +674,11 @@ def start_pty_auth(username: str) -> dict:
                         break
                     if not chunk:
                         break
-                    state["output"] += chunk
-                    m = re.search(r"https://login\.tidal\.com/\S+", state["output"])
-                    if m:
-                        state["url"] = m.group(0)
+                    with _PTY_LOCK:
+                        state["output"] = append_bounded_pty_output(state["output"], chunk)
+                        m = re.search(r"https://login\.tidal\.com/\S+", state["output"])
+                        if m:
+                            state["url"] = m.group(0)
                 if proc.poll() is not None:
                     break
         finally:
@@ -612,47 +687,48 @@ def start_pty_auth(username: str) -> dict:
                     state["fd_closed"] = True
                     with contextlib.suppress(OSError):
                         os.close(master_fd)
-            alt_sess = tmp_dir / "yadal" / "session.json"
-            src_sess = session_tmp if session_tmp.is_file() else (alt_sess if alt_sess.is_file() else None)
-            if src_sess and src_sess.stat().st_size > 10:
-                with _yadal_session_lock(username):
-                    write_encrypted_bytes(enc_target, src_sess.read_bytes(), username=username)
-                state["ok"] = True
+            with _PTY_LOCK:
+                is_current = (_PTY_SESSIONS.get(username) is state and state["_gen"] == gen)
+                if is_current:
+                    state["status"] = "finishing"
+            if is_current:
+                alt_sess = tmp_dir / "yadal" / "session.json"
+                src_sess = session_tmp if session_tmp.is_file() else (alt_sess if alt_sess.is_file() else None)
+                if src_sess and src_sess.stat().st_size > 10:
+                    with _yadal_session_lock(username):
+                        write_encrypted_bytes(enc_target, src_sess.read_bytes(), username=username)
+                    ok_val = True
+                else:
+                    ok_val = ("logged in as:" in state["output"]) or ("using token from session file" in state["output"])
+                with _PTY_LOCK:
+                    state["ok"] = ok_val
+                    state["status"] = "done"
+                    state["done"] = True
             else:
-                state["ok"] = ("logged in as:" in state["output"]) or ("using token from session file" in state["output"])
-            state["done"] = True
+                with _PTY_LOCK:
+                    state["status"] = "done"
+                    state["done"] = True
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    with _PTY_LOCK:
-        _PTY_SESSIONS[username] = state
     threading.Thread(target=reader, daemon=True).start()
-    time.sleep(1.0)
+    time.sleep(0.8)
     return get_pty_status(username)
 
 
 def send_pty_input(username: str, text: str) -> dict:
     with _PTY_LOCK:
         st = _PTY_SESSIONS.get(username)
-    if not st or st["done"]:
+    if not st or st.get("done") or st.get("status") != "active":
         return get_pty_status(username)
     with st["fd_lock"]:
         if st.get("fd_closed") or st.get("done"):
             return get_pty_status(username)
         with contextlib.suppress(OSError):
             os.write(st["fd"], (text.strip() + "\n").encode("utf-8"))
-    time.sleep(1.0)
+    time.sleep(0.8)
     return get_pty_status(username)
 
 
 def get_pty_status(username: str) -> dict:
     with _PTY_LOCK:
-        st = _PTY_SESSIONS.get(username)
-    if not st:
-        return {"active": False, "done": True, "ok": False, "url": "", "output": ""}
-    return {
-        "active": not st["done"],
-        "done": st["done"],
-        "ok": st["ok"],
-        "url": st["url"],
-        "output": st["output"][-3000:],
-    }
+        return _snapshot_pty_status(_PTY_SESSIONS.get(username))

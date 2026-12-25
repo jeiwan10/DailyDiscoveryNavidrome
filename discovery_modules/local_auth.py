@@ -58,6 +58,17 @@ def validate_password_strength(password: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _scrypt_maxmem(n: int, r: int, p: int) -> int:
+    needed = 128 * max(1, int(n)) * max(1, int(r)) * max(1, int(p))
+    return max(64 * 1024 * 1024, min(256 * 1024 * 1024, needed * 2))
+
+
+def _ensure_local_auth_version_col(conn) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(local_auth)").fetchall()}
+    if "auth_version" not in cols:
+        conn.execute("ALTER TABLE local_auth ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1;")
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
@@ -66,6 +77,7 @@ def hash_password(password: str) -> str:
         n=SCRYPT_N,
         r=SCRYPT_R,
         p=SCRYPT_P,
+        maxmem=_scrypt_maxmem(SCRYPT_N, SCRYPT_R, SCRYPT_P),
         dklen=SCRYPT_DKLEN,
     )
     return (
@@ -93,6 +105,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
             n=n,
             r=r,
             p=p,
+            maxmem=_scrypt_maxmem(n, r, p),
             dklen=len(expected),
         )
         return hmac.compare_digest(derived, expected)
@@ -128,6 +141,7 @@ def upsert_local_user(
         raise ValueError(err_u)
     now = time.time()
     with db_tx() as conn:
+        _ensure_local_auth_version_col(conn)
         row = conn.execute("SELECT * FROM local_auth WHERE username=?", (u,)).fetchone()
         if not row:
             if single_admin_mode:
@@ -145,8 +159,8 @@ def upsert_local_user(
             mc_int = 1 if must_change else 0
             conn.execute(
                 """
-                INSERT INTO local_auth(username, password_hash, is_admin, must_change, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO local_auth(username, password_hash, is_admin, must_change, auth_version, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?, ?)
                 """,
                 (u, pw_hash, adm_int, mc_int, now, now),
             )
@@ -177,6 +191,8 @@ def upsert_local_user(
             if must_change is not None:
                 updates.append("must_change=?")
                 params.append(1 if must_change else 0)
+            if revoke_sessions:
+                updates.append("auth_version=auth_version+1")
             params.append(u)
             conn.execute(f"UPDATE local_auth SET {', '.join(updates)} WHERE username=?", params)
             if revoke_sessions:
@@ -265,14 +281,22 @@ def authenticate_local_user(username: str, password: str) -> dict | None:
                     "UPDATE local_auth SET password_hash=?, updated_at=? WHERE username=?",
                     (hash_password(password), time.time(), str(row["username"])),
                 )
+    row_keys = row.keys() if hasattr(row, "keys") else ()
+    av = int(row["auth_version"]) if "auth_version" in row_keys and row["auth_version"] is not None else 1
     return {
         "username": str(row["username"]),
         "is_admin": bool(row["is_admin"]),
         "must_change": bool(row["must_change"]),
+        "auth_version": av,
     }
 
 
-def create_local_session(username: str, user_agent: str = "") -> tuple[str, float]:
+def create_local_session(
+    username: str,
+    user_agent: str = "",
+    *,
+    expected_auth_version: int | None = None,
+) -> tuple[str, float]:
     ttl_hours = max(1, env_int("LOCAL_SESSION_TTL_HOURS", 168))
     now = time.time()
     exp = now + ttl_hours * 3600
@@ -280,6 +304,11 @@ def create_local_session(username: str, user_agent: str = "") -> tuple[str, floa
     tok_hash = _hash_token(raw_token)
     ua = (user_agent or "")[:200]
     with db_tx() as conn:
+        _ensure_local_auth_version_col(conn)
+        if expected_auth_version is not None:
+            arow = conn.execute("SELECT auth_version FROM local_auth WHERE username=?", (username,)).fetchone()
+            if not arow or int(arow["auth_version"] or 1) != int(expected_auth_version):
+                raise PermissionError("Credentials were updated during sign-in; please retry.")
         conn.execute("DELETE FROM local_sessions WHERE expires_at <= ?", (now,))
         conn.execute(
             """

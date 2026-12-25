@@ -14,6 +14,10 @@ BACKUP_SNAPSHOTS_DIR="$BACKUP_ROOT/snapshots"
 BACKUP_KEYS_DIR="$BACKUP_ROOT/keys"
 INSTALL_LOG_FILE="/var/log/daily_discovery_install.log"
 BACKUP_ENC_PASS=""
+ALLOW_PLAINTEXT_BACKUP=0
+ACTIVE_BACKUP_STAGE_DIR=""
+ACTIVE_BACKUP_OUT_FILE=""
+MAINT_LOCK_FILE="/var/lock/daily_discovery_maint.lock"
 MAINT_LOCK_FD=""
 APP_LOG_FILE="$LOGS_DIR/daily_discovery.log"
 SVC_USER="navidrome"
@@ -61,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --downloaders-only)      DOWNLOADERS_ONLY=1; shift ;;
     --activate-navidrome)    ACTIVATE_NAVIDROME=1; shift ;;
     --reset-admin-password)  MODE="reset_admin_password"; shift ;;
+    --allow-plaintext-backup) ALLOW_PLAINTEXT_BACKUP=1; shift ;;
     --reniew-session)        MODE="renew_session"; shift ;;
     --remove)                MODE="remove"; shift ;;
     --lang)
@@ -89,12 +94,50 @@ t() {
 explain() { printf "\033[0;36m[?]\033[0m %s\n" "$(t "$1" "$2")" >&2; }
 security_warn() { printf "\033[1;33m[SECURITY]\033[0m %s\n" "$(t "$1" "$2")" >&2; }
 
+release_maint_lock() {
+  if [[ -n "${MAINT_LOCK_FD:-}" ]]; then
+    flock -u "$MAINT_LOCK_FD" 2>/dev/null || true
+    eval "exec ${MAINT_LOCK_FD}>&-" 2>/dev/null || true
+    MAINT_LOCK_FD=""
+  fi
+}
+
 cleanup_tmp() {
   BACKUP_ENC_PASS=""
   unset BACKUP_ENC_PASS || true
+  if [[ -n "${ACTIVE_BACKUP_STAGE_DIR:-}" && -d "$ACTIVE_BACKUP_STAGE_DIR" ]]; then
+    rm -rf "$ACTIVE_BACKUP_STAGE_DIR" || true
+  fi
+  if [[ -n "${ACTIVE_BACKUP_OUT_FILE:-}" && -f "$ACTIVE_BACKUP_OUT_FILE" ]]; then
+    rm -f "$ACTIVE_BACKUP_OUT_FILE" || true
+  fi
+  release_maint_lock
   if [[ -n "$TMP_FETCH_DIR" && -d "$TMP_FETCH_DIR" ]]; then rm -rf "$TMP_FETCH_DIR" || true; fi
 }
 trap cleanup_tmp EXIT
+trap 'cleanup_tmp; exit 130' INT TERM
+
+acquire_maint_lock() {
+  if [[ -n "${MAINT_LOCK_FD:-}" ]]; then
+    return 0
+  fi
+  local lock_p="${DD_MAINT_LOCK:-$MAINT_LOCK_FILE}"
+  mkdir -p "$(dirname "$lock_p")"
+  touch "$lock_p"
+  if [[ -n "${SVC_GROUP:-}" ]] && getent group "$SVC_GROUP" >/dev/null 2>&1; then
+    chown root:"$SVC_GROUP" "$lock_p" 2>/dev/null || true
+    chmod 0640 "$lock_p" 2>/dev/null || chmod 0644 "$lock_p" 2>/dev/null || true
+  else
+    chmod 0644 "$lock_p" 2>/dev/null || true
+  fi
+  exec {MAINT_LOCK_FD}>"$lock_p"
+  if ! flock -w 30 -x "$MAINT_LOCK_FD"; then
+    release_maint_lock
+    err "$(t "Failed to acquire maintenance lock ($lock_p)" "Не удалось захватить блокировку обслуживания ($lock_p)")"
+    return 1
+  fi
+  return 0
+}
 
 run_as_svc() {
   if command -v sudo >/dev/null 2>&1; then sudo -u "$SVC_USER" "$@"
@@ -197,7 +240,9 @@ ask_yn() {
 _is_allowed_env_key() {
   case "$1" in
     APP_MODE|LOCAL_SESSION_TTL_HOURS|LOCAL_SCRYPT_N|UI_LANG|DD_REQUIRE_SHM|DD_MASTER_KEY_FILE|\
-    DB_FILE|STATE_LOCK|NAVIDROME_URL|NAVIDROME_PUBLIC_URL|NAVIDROME_DB_PATH|\
+    STATE_DIR|LOGS_DIR|LOG_FILE|DB_FILE|STATE_LOCK|MB_PREFETCH_LOCK|DD_MAINT_LOCK|\
+    AUTH_CACHE_TTL_SEC|AWAITING_CONFIRM_TTL_HOURS|MAX_AWAITING_CONFIRM_PER_USER|\
+    NAVIDROME_URL|NAVIDROME_PUBLIC_URL|NAVIDROME_DB_PATH|\
     ND_USER|ND_TOKEN|ND_SALT|NOW_PLAYING_MAX_MINUTES|SCAN_WAIT_SEC|SSO_AUTO_ALLOW|\
     DEFAULT_USER_QUOTA_GB|LISTENBRAINZ_USER|LISTENBRAINZ_TOKEN|LISTENBRAINZ_LIMIT|\
     SITE_URL|MB_USER_AGENT|MB_CACHE_ONLY|MB_PREFETCH_INTERVAL_HOURS|MB_PREFETCH_BATCH_SIZE|\
@@ -211,7 +256,7 @@ _is_allowed_env_key() {
     YAMDL_DELAY_MIN_SEC|YAMDL_DELAY_MAX_SEC|YAMDL_BATCH_SIZE|YAMDL_BATCH_PAUSE_MIN_SEC|\
     YAMDL_BATCH_PAUSE_MAX_SEC|GAMDL_BIN|GAMDL_ENABLED|GAMDL_STOREFRONT|GAMDL_CODEC_PRIORITY|\
     GAMDL_DRM_FALLBACK|GAMDL_PLAYREADY_DEVICE|GAMDL_CONCURRENT_DOWNLOADS|GAMDL_URL_TIMEOUT_SEC|\
-    GAMDL_DELAY_MIN_SEC|GAMDL_DELAY_MAX_SEC|ZIP_PART_MAX_MB|ZIP_MAX_MB|ZIP_MIN_FREE_MB|\
+    GAMDL_DELAY_MIN_SEC|GAMDL_DELAY_MAX_SEC|ZIP_PART_MAX_MB|ZIP_MAX_MB|ZIP_MAX_JOB_MB|ZIP_MAX_FILES_PER_JOB|ZIP_TOTAL_BUDGET_MB|ZIP_MIN_FREE_MB|ZIP_ALLOW_QUERY_TICKET|\
     PROVIDER_PRIORITY|MAX_DOWNLOADS_PER_RUN|YADAL_MAX_FAILURES|MAX_RUN_MINUTES|\
     DRY_RUN_DOWNLOAD|TOTAL_TRACKS|MAX_PER_ARTIST|RETENTION_DAYS|CRON_SLEEP_MAX_SEC|\
     MUSIC_ROOT|DISCOVERY_DIR|VARIOUS_DIR|VARIOUS_ALBUMS_DIR|\
@@ -411,9 +456,30 @@ PY_WAIT_LOCK
 
 prompt_backup_encryption_passphrase() {
   BACKUP_ENC_PASS=""
-  if [[ ! -r /dev/tty ]]; then
-    warn "$(t "No TTY available for backup passphrase prompt; creating unencrypted backup (0700 dir)." "Нет TTY для запроса пароля бэкапа; создаётся незашифрованный архив (каталог 0700).")"
+  if [[ -n "${BACKUP_ENC_PASS_FILE:-}" && -r "${BACKUP_ENC_PASS_FILE}" ]]; then
+    local pmode
+    pmode="$(stat -c '%a' "$BACKUP_ENC_PASS_FILE" 2>/dev/null || echo "")"
+    if [[ -n "$pmode" && "$pmode" != "600" && "$pmode" != "400" ]]; then
+      err "$(t "BACKUP_ENC_PASS_FILE ($BACKUP_ENC_PASS_FILE) has unsafe permissions ($pmode); require 0600 or 0400." "Файл BACKUP_ENC_PASS_FILE ($BACKUP_ENC_PASS_FILE) имеет небезопасные права ($pmode); требуются 0600 или 0400.")"
+      return 1
+    fi
+    BACKUP_ENC_PASS="$(tr -d '\r\n' < "$BACKUP_ENC_PASS_FILE")"
+    [[ ${#BACKUP_ENC_PASS} -ge 8 ]] || { err "BACKUP_ENC_PASS_FILE password must be >= 8 chars"; return 1; }
     return 0
+  fi
+  local has_tty=0
+  if { exec 9<>/dev/tty; } 2>/dev/null; then
+    has_tty=1
+    exec 9>&- 9<&-
+  fi
+  if [[ "$has_tty" -eq 0 ]]; then
+    if [[ "$ALLOW_PLAINTEXT_BACKUP" -eq 1 ]]; then
+      security_warn "No controlling TTY; proceeding with UNENCRYPTED backup because --allow-plaintext-backup was passed!" \
+                    "Нет controlling TTY; создаётся НЕЗАШИФРОВАННЫЙ бэкап, так как указан --allow-plaintext-backup!"
+      return 0
+    fi
+    err "$(t "No controlling TTY for backup encryption passphrase. Re-run interactively or pass --allow-plaintext-backup / BACKUP_ENC_PASS_FILE." "Нет интерактивного терминала (TTY) для ввода пароля шифрования бэкапа. Запустите интерактивно или передайте --allow-plaintext-backup / BACKUP_ENC_PASS_FILE.")"
+    return 1
   fi
   echo
   if ask_yn "$(t "Encrypt full backup archive (includes .env & .master.key) with a password?" "Зашифровать полный архив бэкапа (включает .env и .master.key) паролем?")" "y"; then
@@ -454,9 +520,10 @@ create_snapshot_backup() {
 
   prompt_backup_encryption_passphrase || return 1
 
-  local ts stage_dir db_path master_key_path out_archive=""
+  local ts stage_dir db_path master_key_path out_archive="" tmp_archive=""
   ts="$(date +%Y%m%d_%H%M%S)"
   stage_dir="$(mktemp -d "${BACKUP_SNAPSHOTS_DIR}/.stage_${ts}_XXXXXX")"
+  ACTIVE_BACKUP_STAGE_DIR="$stage_dir"
   chmod 0700 "$stage_dir"
   mkdir -p "$stage_dir/app" "$stage_dir/systemd"
 
@@ -514,16 +581,25 @@ PY
 
   if [[ -n "$BACKUP_ENC_PASS" ]]; then
     out_archive="${BACKUP_SNAPSHOTS_DIR}/${ts}.tar.gz.enc"
-    tar -C "$stage_dir" -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass fd:3 -out "$out_archive" 3<<<"$BACKUP_ENC_PASS"
-    chmod 0600 "$out_archive"
+    tmp_archive="${out_archive}.tmp.$$"
+    ACTIVE_BACKUP_OUT_FILE="$tmp_archive"
+    tar -C "$stage_dir" -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass fd:3 -out "$tmp_archive" 3<<<"$BACKUP_ENC_PASS"
+    chmod 0600 "$tmp_archive"
+    mv -f "$tmp_archive" "$out_archive"
+    ACTIVE_BACKUP_OUT_FILE=""
     ok "$(t "Created ENCRYPTED full backup: $out_archive" "Создан ЗАШИФРОВАННЫЙ полный бэкап: $out_archive")"
   else
     out_archive="${BACKUP_SNAPSHOTS_DIR}/${ts}.tar.gz"
-    tar -C "$stage_dir" -czf "$out_archive" .
-    chmod 0600 "$out_archive"
+    tmp_archive="${out_archive}.tmp.$$"
+    ACTIVE_BACKUP_OUT_FILE="$tmp_archive"
+    tar -C "$stage_dir" -czf "$tmp_archive" .
+    chmod 0600 "$tmp_archive"
+    mv -f "$tmp_archive" "$out_archive"
+    ACTIVE_BACKUP_OUT_FILE=""
     ok "$(t "Created full backup archive: $out_archive" "Создан полный архив бэкапа: $out_archive")"
   fi
   rm -rf "$stage_dir"
+  ACTIVE_BACKUP_STAGE_DIR=""
   LAST_SNAPSHOT_DIR="$out_archive"
 
   local snaps=() i
@@ -581,7 +657,7 @@ restore_from_snapshot() {
   if [[ -f "$snap_ref" ]]; then
     extract_tmp="$(mktemp -d "${BACKUP_SNAPSHOTS_DIR}/.restore_XXXXXX")"
     chmod 0700 "$extract_tmp"
-    trap '[[ -n "${extract_tmp:-}" ]] && rm -rf "$extract_tmp" || true' RETURN
+    trap 'trap - RETURN; [[ -n "${extract_tmp:-}" ]] && rm -rf "$extract_tmp" || true' RETURN
     if [[ "$snap_ref" == *.tar.gz.enc ]]; then
       local dec_pass="${BACKUP_ENC_PASS:-}"
       if [[ -z "$dec_pass" ]]; then
@@ -626,12 +702,27 @@ PY
     ( load_env_safe "$APP_DIR/.env"; check_music_overlap_with_app_dir ) || return 1
   fi
 
-  # Synchronize maintenance: stop services & wait for active discovery/prefetch locks
+  # Synchronize maintenance: hold maint lock, remember active units, stop services & wait for locks
+  acquire_maint_lock || return 1
+  local was_web_active=0 was_timer_active=0
+  systemctl is-active --quiet discovery-web.service 2>/dev/null && was_web_active=1 || true
+  systemctl is-active --quiet discovery-mb-prefetch.timer 2>/dev/null && was_timer_active=1 || true
+  if [[ -f "$APP_DIR/.env" ]]; then
+    load_env_safe "$APP_DIR/.env"
+  fi
+  local pf_lock_p="${MB_PREFETCH_LOCK:-$STATE_DIR/mb_prefetch.lock}"
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
-  wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || return 1
-  wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 || return 1
-  wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30 || return 1
+  if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || \
+     ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 || \
+     ! wait_for_active_jobs_lock "$pf_lock_p" 30; then
+    [[ "$was_web_active" -eq 1 ]] && systemctl start discovery-web.service 2>/dev/null || true
+    [[ "$was_timer_active" -eq 1 ]] && systemctl start discovery-mb-prefetch.timer 2>/dev/null || true
+    return 1
+  fi
 
+  detect_previous_service_user
+  local rest_user="${PREV_SVC_USER:-navidrome}"
+  local rest_group="${PREV_SVC_GROUP:-$(id -gn "$rest_user" 2>/dev/null || echo "$rest_user")}"
   local live_key="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
   local tmp_live_key=""
   if [[ -f "$live_key" && ! -f "$snap_dir/app/state/.master.key" ]]; then
@@ -650,11 +741,11 @@ PY
 ')"
   if [[ -f "$snap_dir/app/state/.master.key" ]]; then
     mkdir -p "$(dirname "$target_key")"
-    install -m 0600 "$snap_dir/app/state/.master.key" "$target_key"
+    install -m 0600 -o "$rest_user" -g "$rest_group" "$snap_dir/app/state/.master.key" "$target_key"
   elif [[ -n "$tmp_live_key" && -s "$tmp_live_key" ]]; then
-    install -m 0600 "$tmp_live_key" "$live_key"
+    install -m 0600 -o "$rest_user" -g "$rest_group" "$tmp_live_key" "$live_key"
   elif [[ -f "$key_backup" ]]; then
-    install -m 0600 "$key_backup" "$live_key"
+    install -m 0600 -o "$rest_user" -g "$rest_group" "$key_backup" "$live_key"
     warn "$(t "Restored .master.key from legacy key backup: $key_backup" "Восстановлен .master.key из старого хранилища ключей: $key_backup")"
   fi
   [[ -n "$tmp_live_key" ]] && rm -f "$tmp_live_key"
@@ -695,7 +786,16 @@ PY
   fi
 
   apply_app_permissions
+  if [[ -f "$target_key" ]]; then
+    chown "$SVC_USER:$SVC_GROUP" "$target_key" 2>/dev/null || true
+    chmod 0600 "$target_key" 2>/dev/null || true
+    if ! run_as_svc test -r "$target_key"; then
+      err "$(t "Service user '$SVC_USER' cannot read master key: $target_key" "Пользователь службы '$SVC_USER' не может прочитать мастер-ключ: $target_key")"
+      return 1
+    fi
+  fi
   systemctl daemon-reload
+  release_maint_lock
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
   systemctl restart discovery-web.service || { err "Failed to restart discovery-web.service after restore!"; return 1; }
   systemctl is-active --quiet discovery-web.service || { err "discovery-web.service is not active"; return 1; }
@@ -734,32 +834,33 @@ rollback_on_update_err() {
 check_navidrome_token() {
   local nd_url="$1" nd_user="$2" nd_token="$3" nd_salt="$4"
   [[ -n "$nd_url" && -n "$nd_user" && -n "$nd_token" && -n "$nd_salt" ]] || return 1
-  local tmp_json http_code status
-  tmp_json="$(mktemp)"
-  http_code="$(curl -s -G -o "$tmp_json" -w '%{http_code}' \
-    --data-urlencode "u=${nd_user}" --data-urlencode "t=${nd_token}" --data-urlencode "s=${nd_salt}" \
-    --data-urlencode "v=1.16.1" --data-urlencode "c=DailyDiscovery" --data-urlencode "f=json" \
-    "${nd_url%/}/rest/ping.view" || echo 000)"
-  if [[ "$http_code" == "401" || "$http_code" == "403" || "$http_code" == "000" ]]; then
-    rm -f "$tmp_json"
-    warn "$(t "Navidrome API unreachable or unauthorized (HTTP $http_code)" "Navidrome API недоступен или неверные данные (HTTP $http_code)")"
-    return 1
-  fi
-  status="$(python3 - "$tmp_json" <<'PY' 2>/dev/null || true
-import json, sys
+  local result
+  result="$(printf '%s\n%s\n' "$nd_token" "$nd_salt" | python3 - "$nd_url" "$nd_user" <<'PY_ND_CHK' 2>/dev/null || true
+import json, sys, urllib.error, urllib.request
+from urllib.parse import urlencode
+nd_url, nd_user = sys.argv[1].rstrip("/"), sys.argv[2]
+lines = sys.stdin.read().splitlines()
+if len(lines) < 2:
+    print("http|000"); sys.exit(0)
+tok, salt = lines[0], lines[1]
+body = urlencode([("u", nd_user), ("t", tok), ("s", salt), ("v", "1.16.1"), ("c", "DailyDiscovery"), ("f", "json")]).encode("utf-8")
+req = urllib.request.Request(f"{nd_url}/rest/ping.view", data=body, headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, method="POST")
 try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-    resp = data.get("subsonic-response", {})
-    err = resp.get("error", {})
-    print(f"{resp.get('status','')}|{err.get('code','')}|{err.get('message','')}")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        sr = data.get("subsonic-response", {})
+        err = sr.get("error", {})
+        print(f"api|{sr.get('status','')}|{err.get('code','')}|{err.get('message','')}")
+except urllib.error.HTTPError as e:
+    print(f"http|{e.code}")
 except Exception:
-    print("unknown||")
-PY
+    print("http|000")
+PY_ND_CHK
 )"
-  rm -f "$tmp_json"
-  case "$status" in
-    ok\|*) ok "$(t "Navidrome Subsonic token verified" "Токен Navidrome Subsonic API подтверждён")"; return 0 ;;
-    *)     warn "$(t "Navidrome auth failed: $status" "Ошибка входа в Navidrome: $status")"; return 1 ;;
+  case "$result" in
+    api\|ok\|*) ok "$(t "Navidrome Subsonic token verified" "Токен Navidrome Subsonic API подтверждён")"; return 0 ;;
+    http\|*)   warn "$(t "Navidrome API unreachable or unauthorized (HTTP ${result#http|})" "Navidrome API недоступен или неверные данные (HTTP ${result#http|})")"; return 1 ;;
+    *)         warn "$(t "Navidrome auth failed: ${result#api|}" "Ошибка входа в Navidrome: ${result#api|}")"; return 1 ;;
   esac
 }
 
@@ -771,12 +872,14 @@ prompt_navidrome_token_auth() {
     nd_user="$(ask "Navidrome admin user" "$default_user")"
     nd_pass="$(ask_secret "Navidrome password (used only to generate Subsonic token, not stored)" "")"
     [[ -z "$nd_pass" ]] && { warn "$(t "Password cannot be empty" "Пароль не может быть пустым")"; continue; }
-    read -r nd_salt nd_token < <(python3 - "$nd_pass" <<'PY'
+    read -r nd_salt nd_token < <(printf '%s' "$nd_pass" | python3 - <<'PY_ND_GEN'
 import hashlib, secrets, sys
+pw = sys.stdin.read()
 salt = secrets.token_hex(6)
-print(salt, hashlib.md5((sys.argv[1] + salt).encode("utf-8")).hexdigest())
-PY
+print(salt, hashlib.md5((pw + salt).encode("utf-8")).hexdigest())
+PY_ND_GEN
 )
+    unset nd_pass || true
     if check_navidrome_token "$nd_url" "$nd_user" "$nd_token" "$nd_salt"; then
       export ND_USER="$nd_user" ND_TOKEN="$nd_token" ND_SALT="$nd_salt"
       unset ND_PASS || true
@@ -1032,13 +1135,23 @@ else:
         pass
 PY
 
-  for b in "${YADAL_BIN:-/usr/local/bin/yadal}" "${YAMDL_BIN:-/usr/local/bin/yamdl}" "${APP_DIR}/venv/bin/gamdl"; do
+  for b in "${YADAL_BIN:-/usr/local/bin/yadal}" "${YAMDL_BIN:-/usr/local/bin/yamdl}" "${APP_DIR}/venv/bin/gamdl" "ffmpeg" "ffprobe"; do
     if [[ -x "$b" ]] || command -v "$b" >/dev/null 2>&1; then
       echo "Binary ok: $b"
     else
       echo "Binary missing: $b"
     fi
   done
+  echo "Maintenance lock: ${DD_MAINT_LOCK:-/var/lock/daily_discovery_maint.lock}"
+  if [[ -x "${APP_DIR}/venv/bin/python" && -f "${APP_DIR}/plugins/yamdl-native/yamdl_native.py" ]]; then
+    "${APP_DIR}/venv/bin/python" - "${APP_DIR}/plugins/yamdl-native/yamdl_native.py" <<'PY_CHK_YN' 2>/dev/null || true
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("yn_check", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print("yamdl_native:", mod.get_capabilities())
+PY_CHK_YN
+  fi
 
   if ss -tln 2>/dev/null | grep -q ":${port} "; then
     echo "Port ${port}: listening"
@@ -1138,7 +1251,7 @@ check_listenbrainz_token() {
   [[ -z "$lb_token" ]] && return 0
   local tmp_json http_code valid
   tmp_json="$(mktemp)"
-  http_code="$(curl -s -o "$tmp_json" -w '%{http_code}' -H "Authorization: Token ${lb_token}" "https://api.listenbrainz.org/1/validate-token" || echo 000)"
+  http_code="$(printf 'Authorization: Token %s\n' "$lb_token" | curl -s -o "$tmp_json" -w '%{http_code}' -H @- "https://api.listenbrainz.org/1/validate-token" || echo 000)"
   valid="$(python3 -c 'import json,sys; print("1" if json.load(open(sys.argv[1])).get("valid") else "0")' "$tmp_json" 2>/dev/null || echo 0)"
   rm -f "$tmp_json"
   if [[ "$http_code" == "200" && "$valid" == "1" ]]; then ok "$(t "ListenBrainz token verified" "Токен ListenBrainz подтверждён")"; return 0; fi
@@ -1529,6 +1642,49 @@ cargo_install_yadal_ref() {
   CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 "${cmd[@]}"
 }
 
+ensure_ffmpeg_installed() {
+  if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+    return 0
+  fi
+  log "$(t 'Installing ffmpeg (includes ffprobe for mandatory audio stream verification)...' 'Установка ffmpeg (включает ffprobe для обязательной проверки аудиопотоков)...')"
+  case "$PKG_MGR" in
+    apt)    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg || warn "Failed to install ffmpeg via apt" ;;
+    dnf)    dnf install -y ffmpeg || warn "Failed to install ffmpeg via dnf" ;;
+    pacman) pacman -Sy --noconfirm --needed ffmpeg || warn "Failed to install ffmpeg via pacman" ;;
+    *)      warn "$(t 'Please install ffmpeg/ffprobe manually.' 'Установите ffmpeg/ffprobe вручную.')" ;;
+  esac
+}
+
+ensure_yamdl_native_runtime_deps() {
+  local plugin_py="${1:-$APP_DIR/plugins/yamdl-native/yamdl_native.py}"
+  if [[ -x "$APP_DIR/venv/bin/pip" ]]; then
+    if ! "$APP_DIR/venv/bin/python" - <<'PY_YM_VER' 2>/dev/null
+import importlib.metadata as m, re, sys
+v = m.version("yandex-music")
+raw_nums = tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+nums = (raw_nums + (0, 0, 0))[:3]
+sys.exit(0 if nums >= (3, 2, 0) else 1)
+PY_YM_VER
+    then
+      log "$(t 'Upgrading yandex-music[crypto]>=3.2.0 in venv for yamdl_native...' 'Обновление yandex-music[crypto]>=3.2.0 в venv для yamdl_native...')"
+      "$APP_DIR/venv/bin/pip" install --no-input -U "yandex-music[crypto]>=3.2.0" || true
+    fi
+  fi
+  ensure_ffmpeg_installed
+  if [[ -x "$APP_DIR/venv/bin/python" && -f "$plugin_py" ]]; then
+    "$APP_DIR/venv/bin/python" - "$plugin_py" <<'PY_NP_CAPS_CHK' || warn "$(t 'yamdl_native capability check reported not ready; yamdl CLI fallback remains active.' 'Проверка готовности yamdl_native выявила недостающие зависимости; останется fallback на yamdl CLI.')"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("yn_cap_chk", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+caps = mod.get_capabilities()
+print("[INFO] yamdl_native capabilities:", caps)
+if not caps.get("ready"):
+    sys.exit(1)
+PY_NP_CAPS_CHK
+  fi
+}
+
 acquire_yamdl_native_plugin() {
   local plugin_dir="$APP_DIR/plugins/yamdl-native"
   local plugin_py="$plugin_dir/yamdl_native.py"
@@ -1574,6 +1730,7 @@ PY_YN_VER
       return 0
     fi
     if [[ -n "$cur_norm" && "$cur_norm" == "$latest_norm" ]]; then
+      ensure_yamdl_native_runtime_deps "$plugin_py"
       ok "$(t "yamdl_native is already installed and up to date (v${cur_norm})" "Плагин для нативной загрузки Яндекс.Музыки (yamdl_native) установлен и актуален (v${cur_norm})")"
       return 0
     fi
@@ -1639,12 +1796,10 @@ NPDISCEN
     return 1
   fi
 
-  if grep -qE '[[:space:]](\*|\./)?manifest\.json$' "$tmp_dir/SHA256SUMS"; then
-    if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/manifest.json"; then
-      rm -rf "$tmp_dir"
-      err "$(t 'Refusing to install yamdl_native: manifest.json SHA256 check failed!' 'Отказ от установки yamdl_native: ошибка SHA256 для manifest.json!')"
-      return 1
-    fi
+  if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/manifest.json"; then
+    rm -rf "$tmp_dir"
+    err "$(t 'Refusing to install yamdl_native: manifest.json SHA256 check failed or missing from SHA256SUMS!' 'Отказ от установки yamdl_native: отсутствует или не совпал SHA256 для manifest.json!')"
+    return 1
   fi
 
   if ! python3 - "$tmp_dir/manifest.json" "$tmp_dir/yamdl_native.py" <<'PY_NP_CHK'
@@ -1653,6 +1808,12 @@ from pathlib import Path
 man = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 if int(man.get("api_version", 0)) != 1:
     sys.exit("Incompatible plugin api_version")
+if not str(man.get("plugin_version") or "").strip():
+    sys.exit("Missing plugin_version")
+if man.get("target_project") != "DailyDiscoveryNavidrome":
+    sys.exit("Unexpected target_project in manifest")
+if man.get("entrypoint") != "yamdl_native.py":
+    sys.exit("Unexpected entrypoint in manifest")
 py_compile.compile(sys.argv[2], doraise=True)
 PY_NP_CHK
   then
@@ -1665,6 +1826,7 @@ PY_NP_CHK
   install -m 0640 -o root -g "$SVC_GROUP" "$tmp_dir/yamdl_native.py" "$plugin_py"
   install -m 0640 -o root -g "$SVC_GROUP" "$tmp_dir/manifest.json" "$plugin_man"
   rm -rf "$tmp_dir"
+  ensure_yamdl_native_runtime_deps "$plugin_py"
   ok "$(t "Installed verified yamdl_native plugin${latest_tag:+ ($latest_tag)} to plugins/yamdl-native/yamdl_native.py" "Проверенный плагин yamdl_native${latest_tag:+ ($latest_tag)} установлен в plugins/yamdl-native/yamdl_native.py")"
 }
 
@@ -1759,11 +1921,26 @@ check_and_update_yadal() {
       ok "$(t "yadal is already installed and up to date ($latest_tag)" "Пакет для загрузки с TIDAL (yadal) установлен и актуален ($latest_tag)")"
     elif [[ -n "$latest_tag" ]]; then
       if ask_yn "$(t "New yadal release ($latest_tag) found in jeiwan10/DailyDiscoveryNavidrome. Update?" "Найден новый релиз yadal ($latest_tag) в jeiwan10/DailyDiscoveryNavidrome. Обновить?")" "y"; then
-        local tmp_dir tb=""; tmp_dir="$(mktemp -d)"
-        if curl -fsSL "${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}.tar.gz" -o "$tmp_dir/y.tar.gz" && tar -xzf "$tmp_dir/y.tar.gz" -C "$tmp_dir"; then
+        local tmp_dir tb="" arch_name="yadal-linux-${pkg_arch}.tar.gz"
+        tmp_dir="$(mktemp -d)"
+        if curl -fsSL "${REPO_URL}/releases/latest/download/${arch_name}" -o "$tmp_dir/${arch_name}"; then
+          if curl -fsSL "${REPO_URL}/releases/latest/download/SHA256SUMS" -o "$tmp_dir/SHA256SUMS"; then
+            if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${arch_name}"; then
+              rm -rf "$tmp_dir"; err "yadal update aborted: SHA256 mismatch!"; return 1
+            fi
+          else
+            warn "$(t 'SHA256SUMS missing in yadal update release.' 'SHA256SUMS отсутствует в релизе обновления yadal.')"
+            if ! ask_yn "$(t 'Continue yadal update without SHA256 verification?' 'Продолжить обновление yadal без проверки SHA256?')" "n"; then
+              rm -rf "$tmp_dir"; return 0
+            fi
+          fi
+          tar -xzf "$tmp_dir/${arch_name}" -C "$tmp_dir"
           tb="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
         elif curl -fsSL "${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
-          tb="$tmp_dir/yadal"
+          warn "$(t 'Raw yadal binary downloaded without SHA256SUMS.' 'Скачан бинарник yadal без SHA256SUMS.')"
+          if ask_yn "$(t 'Continue yadal update without SHA256 verification?' 'Продолжить обновление yadal без проверки SHA256?')" "n"; then
+            tb="$tmp_dir/yadal"
+          fi
         fi
         if [[ -n "$tb" ]]; then
           install -m 0755 "$tb" "$YADAL_BIN_SELECTED"; export YADAL_RELEASE_TAG="$latest_tag"; ok "yadal updated ($latest_tag)"
@@ -2101,6 +2278,7 @@ EOF
   snippet="$(cat <<EOF
 # --- Daily Discovery BEGIN (v2) ---
 location = /run/updatedailydiscovery/api/auth/login {
+    client_max_body_size 64k;
     limit_req zone=discovery_login burst=5 nodelay;
     limit_conn discovery_conn 5;
     limit_req_status 429;
@@ -2306,7 +2484,7 @@ deploy_files_and_perms() {
            "$APP_DIR/static" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
   enable_install_log
   local f src_f dst_f
-  for f in daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh .env.example README.md SECURITY.md THIRD_PARTY_NOTICES.md LICENSE LICENSE-yadal-GPL3.txt; do
+  for f in daily_discovery.py mb_prefetch.py web_panel.py index.html requirements.txt install.sh .env.example README.md SECURITY.md THIRD_PARTY_NOTICES.md LICENSE LICENSE-yadal-GPL3.txt version.txt; do
     src_f="$SRC_DIR/$f"; dst_f="$APP_DIR/$f"
     if [[ -f "$src_f" && "$(readlink -f "$src_f")" != "$(readlink -f "$dst_f" 2>/dev/null || echo "$dst_f")" ]]; then
       cp -f "$src_f" "$dst_f"
@@ -2422,7 +2600,9 @@ run_db_migration() {
 }
 
 sync_admin_db_from_env() {
-  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import sync_admin_from_env; sync_admin_from_env()"
+  local only_missing="${1:-0}" py_om="False"
+  [[ "$only_missing" == "1" ]] && py_om="True"
+  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import sync_admin_from_env; sync_admin_from_env(only_missing=${py_om})"
   ok "$(t 'Admin settings synchronized to SQLite DB' 'Настройки администратора синхронизированы в SQLite')"
 }
 
@@ -2550,7 +2730,7 @@ EnvironmentFile=-${APP_DIR}/.env
 Environment="LOGS_DIR=${LOGS_DIR}"
 Environment="LOG_FILE=${log_file}"
 Environment="STATE_LOCK=${state_lock}"
-ExecStart=${APP_DIR}/venv/bin/uvicorn web_panel:app --host 127.0.0.1 --port ${web_port} --proxy-headers --forwarded-allow-ips=127.0.0.1
+ExecStart=${APP_DIR}/venv/bin/uvicorn web_panel:app --host 127.0.0.1 --port ${web_port} --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -2728,13 +2908,14 @@ PYMIG
   fi
   run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.local_auth import disable_local_auth; disable_local_auth()"
   ok "$(t 'Built-in local authentication disabled; all local sessions revoked. Navidrome SSO is now active.' 'Встроенная локальная аутентификация отключена; все локальные сессии отозваны. Активен Navidrome SSO.')"
-  sync_admin_db_from_env
+  sync_admin_db_from_env 1
   install_units_and_cron
 }
 
 if [[ "$MODE" == "install" ]]; then
   choose_service_user
-  [[ "$PKG_MGR" == "apt" ]] && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv curl cron logrotate sudo ca-certificates locales
+  [[ "$PKG_MGR" == "apt" ]] && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv curl cron logrotate sudo ca-certificates locales ffmpeg
+  ensure_ffmpeg_installed
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
@@ -2780,15 +2961,29 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   fi
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
-  create_snapshot_backup
+  acquire_maint_lock || exit 1
+  local pf_lock_p="${MB_PREFETCH_LOCK:-$STATE_DIR/mb_prefetch.lock}"
+  local was_web_active=0 was_timer_active=0
+  systemctl is-active --quiet discovery-web.service 2>/dev/null && was_web_active=1 || true
+  systemctl is-active --quiet discovery-mb-prefetch.timer 2>/dev/null && was_timer_active=1 || true
   log "$(t 'Stopping services and checking active background locks...' 'Остановка служб и проверка активных фоновых блокировок...')"
   systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
-  if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 ||      ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 ||      ! wait_for_active_jobs_lock "$STATE_DIR/mb_prefetch.lock" 30; then
-    systemctl start discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
+  if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || \
+     ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 || \
+     ! wait_for_active_jobs_lock "$pf_lock_p" 30; then
+    [[ "$was_web_active" -eq 1 ]] && systemctl start discovery-web.service 2>/dev/null || true
+    [[ "$was_timer_active" -eq 1 ]] && systemctl start discovery-mb-prefetch.timer 2>/dev/null || true
     err "$(t 'Update aborted cleanly because an active task holds the lock; services restarted.' 'Обновление безопасно отменено (активная задача удерживает lock); службы запущены обратно.')"
     exit 1
   fi
+  if ! create_snapshot_backup; then
+    [[ "$was_web_active" -eq 1 ]] && systemctl start discovery-web.service 2>/dev/null || true
+    [[ "$was_timer_active" -eq 1 ]] && systemctl start discovery-mb-prefetch.timer 2>/dev/null || true
+    err "$(t 'Backup cancelled or failed; services restarted without changes.' 'Создание бэкапа отменено или не удалось; службы запущены без изменений.')"
+    exit 1
+  fi
   trap rollback_on_update_err ERR
+  ensure_ffmpeg_installed
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
   setup_venv
@@ -2807,14 +3002,18 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   else
     install_units_and_cron
   fi
+  release_maint_lock
   trap - ERR
   print_final_summary
 elif [[ "$ACTIVATE_NAVIDROME" -eq 1 ]]; then
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
+  acquire_maint_lock || exit 1
+  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
   create_snapshot_backup
   trap rollback_on_update_err ERR
   activate_navidrome_flow
+  release_maint_lock
   trap - ERR
   print_final_summary
 elif [[ "$MODE" == "reconfigure" ]]; then

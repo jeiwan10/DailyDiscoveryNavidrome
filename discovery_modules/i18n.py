@@ -115,6 +115,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "login_rate_limited": "Too many login attempts. Please try again later.",
         "standalone_disabled": "This feature is unavailable in downloaders-only mode. Run install.sh --activate-navidrome to enable Navidrome SSO.",
         "local_auth_invalid": "Invalid username or password.",
+        "zip_limit_exceeded": "Server ZIP quota/limit exceeded: {reason}",
+        "yamdl_lossy_updated": "Yandex Music lossy fallback policy set to: {policy}",
     },
     "ru": {
         "pf_no_lb_user": "Не задан пользователь ListenBrainz; пропуск загрузки CF",
@@ -218,6 +220,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "login_rate_limited": "Слишком много попыток входа. Попробуйте позже.",
         "standalone_disabled": "Эта функция недоступна в режиме «только загрузчики». Выполните install.sh --activate-navidrome для включения Navidrome SSO.",
         "local_auth_invalid": "Неверное имя пользователя или пароль.",
+        "zip_limit_exceeded": "Превышен серверный лимит/бюджет ZIP: {reason}",
+        "yamdl_lossy_updated": "Политика lossy для Яндекс.Музыки установлена: {policy}",
     },
 }
 

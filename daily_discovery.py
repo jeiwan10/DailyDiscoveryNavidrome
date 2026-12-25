@@ -64,6 +64,52 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 _ISRC_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
 
 
+def _is_maint_lock_busy() -> bool:
+    maint_p = Path(env_str("DD_MAINT_LOCK", "/var/lock/daily_discovery_maint.lock"))
+    if not maint_p.is_file():
+        return False
+    try:
+        fd = os.open(str(maint_p), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def maint_shared_lock():
+    maint_p = Path(env_str("DD_MAINT_LOCK", "/var/lock/daily_discovery_maint.lock"))
+    if not maint_p.is_file():
+        yield True
+        return
+    try:
+        fd = os.open(str(maint_p), os.O_RDONLY)
+    except OSError:
+        yield True
+        return
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            log_msg("Maintenance lock is active; skipping discovery run to protect state/DB", level="WARN")
+            yield False
+            return
+        yield True
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 @contextlib.contextmanager
 def managed_lock(lock_path: Path, wait_timeout_sec: int = 300, poll_interval: float = 2.0):
     """Persistent flock file — never unlinked while another process holds flock."""
@@ -967,6 +1013,7 @@ def build_playlist_tracks(
     discovery_dir = Path(storage.get("discovery_dir") or "")
     music_root = Path(storage.get("music_root") or "")
     nc_enabled = bool(storage.get("nextcloud_enabled"))
+    downloads_halted = bool(no_download)
     priority_list = user_obj.get("provider_priority") if user_obj.get("provider_priority") is not None else ["yadal", "yamdl", "gamdl"]
     if not priority_list and not downloads_halted:
         downloads_halted = True
@@ -996,7 +1043,6 @@ def build_playlist_tracks(
     random.shuffle(shuffled_recs)
     max_dl = env_int("MAX_DOWNLOADS_PER_RUN", 20)
     max_fails = env_int("YADAL_MAX_FAILURES", 3)
-    downloads_halted = no_download
     halt_logged = False
 
     for rec in (shuffled_recs if rec_target > 0 else []):
@@ -1384,15 +1430,20 @@ def main() -> None:
     if args.cron and env_int("CRON_SLEEP_MAX_SEC", 129600) > 0:
         delay = random.randint(0, env_int("CRON_SLEEP_MAX_SEC", 129600))
         if delay > 0:
-            log_msg(f"[CRON] Sleeping {delay}s before run")
-            time.sleep(delay)
+            log_msg(f"[CRON] Sleeping {delay}s before run (interruptible on maintenance)")
+            sleep_end = time.monotonic() + delay
+            while time.monotonic() < sleep_end:
+                if _is_maint_lock_busy():
+                    log_msg("[CRON] Maintenance lock became active during jitter sleep; exiting cleanly", level="WARN")
+                    sys.exit(0)
+                time.sleep(min(5.0, max(0.2, sleep_end - time.monotonic())))
 
     dry_run = args.dry_run or env_bool("DRY_RUN_DOWNLOAD", False)
     if dry_run:
         log_msg(tr("dd_dry_run"))
 
-    with managed_lock(LOCK_FILE) as ok_lock:
-        if not ok_lock:
+    with maint_shared_lock() as ok_maint, managed_lock(LOCK_FILE) as ok_lock:
+        if not ok_maint or not ok_lock:
             sys.exit(3)
         if not dry_run:
             migrate_legacy_json_if_needed()

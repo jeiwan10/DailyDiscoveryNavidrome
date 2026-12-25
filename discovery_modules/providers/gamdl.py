@@ -25,16 +25,22 @@ from urllib.parse import urlencode, urlsplit
 import random
 from discovery_modules.config import SCRIPT_DIR, env_float, env_int, env_str
 from discovery_modules.logger import log_msg
+from discovery_modules.db import get_user_identity
 from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
     TrackQuery,
+    append_bounded_pty_output,
+    build_sanitized_subprocess_env,
     ensure_media_permissions,
     is_valid_audio_file,
+    move_file_unique_atomic,
     normalize_text as normalize,
     sleep_interruptible,
     run_streaming_command,
     sanitize_path_component,
+    sanitize_relative_dir,
+    verify_audio_file,
 )
 from discovery_modules.security import (
     create_ephemeral_dir,
@@ -49,9 +55,15 @@ PAIRING_TOKEN_TTL_SEC = 600
 API_PROMPT_TIMEOUT_SEC = 300
 
 _GAMDL_PTY: dict[str, dict] = {}
+_GAMDL_PTY_GEN = 0
+_GAMDL_PTY_MAX = 16
+_GAMDL_PTY_LAST: dict[str, float] = {}
 _GAMDL_LOCK = threading.Lock()
 
 _GAMDL_API: dict[str, dict] = {}
+_GAMDL_API_GEN = 0
+_GAMDL_API_MAX = 16
+_GAMDL_API_LAST: dict[str, float] = {}
 _GAMDL_API_LOCK = threading.Lock()
 
 # Maps sha256(pairing_token).hexdigest() -> {"username": str, "exp": float}
@@ -132,20 +144,30 @@ def _reserve_unique_destination(dst_dir: Path, base_stem: str, suffix: str) -> P
             continue
 
 
-def _move_staged_audio_flat(stage_dir: Path, outdir: Path) -> list[Path]:
-    """Move valid audio files produced in staging into outdir without colliding."""
+def _move_staged_audio_flat(
+    stage_dir: Path,
+    outdir: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    username: str = "",
+    rejected_out: list[str] | None = None,
+) -> list[Path]:
+    """Verify and move audio files produced in staging into outdir atomically without colliding."""
     audio_files = [p for p in sorted(stage_dir.rglob("*")) if is_valid_audio_file(p)]
     moved: list[Path] = []
     for src in audio_files:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        ok_v, v_info = verify_audio_file(src, cancel_event=cancel_event)
+        if v_info == "cancelled":
+            break
+        if not ok_v:
+            if rejected_out is not None:
+                rejected_out.append(src.name)
+            log_msg(f"[gamdl] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
+            continue
         stem = _clean_part(src.stem, "track")
-        dst = _reserve_unique_destination(outdir, stem, src.suffix)
-        try:
-            shutil.move(str(src), str(dst))
-        except Exception:
-            with contextlib.suppress(OSError):
-                if dst.exists() and dst.stat().st_size == 0:
-                    dst.unlink()
-            raise
+        dst = move_file_unique_atomic(src, outdir, stem, src.suffix)
         if is_valid_audio_file(dst):
             ensure_media_permissions(dst)
             moved.append(dst.resolve())
@@ -371,6 +393,9 @@ def _prune_pairing_tokens_locked(now: float) -> None:
 
 
 def create_pairing_token(username: str, import_url: str) -> dict:
+    ident = get_user_identity(username)
+    if not ident.get("exists"):
+        raise RuntimeError("Account does not exist")
     raw_token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
     now = time.time()
@@ -379,7 +404,12 @@ def create_pairing_token(username: str, import_url: str) -> dict:
         _prune_pairing_tokens_locked(now)
         for h in [k for k, v in _PAIRING_TOKENS.items() if v.get("username") == username]:
             _PAIRING_TOKENS.pop(h, None)
-        _PAIRING_TOKENS[digest] = {"username": username, "exp": exp}
+        _PAIRING_TOKENS[digest] = {
+            "username": username,
+            "user_id": ident.get("user_id") or "",
+            "auth_version": int(ident.get("auth_version") or 1),
+            "exp": exp,
+        }
     cmd = (
         f'(d="$(mktemp -d)" && trap \'rm -rf "$d"\' EXIT && '
         f'gamdl --config "$d/config.yml" auth --apple-auth-path "$d/apple-auth.json" && '
@@ -396,7 +426,20 @@ def create_pairing_token(username: str, import_url: str) -> dict:
     }
 
 
+def revoke_pairing_tokens(username: str | None = None) -> int:
+    with _PAIRING_LOCK:
+        if username is None:
+            cnt = len(_PAIRING_TOKENS)
+            _PAIRING_TOKENS.clear()
+            return cnt
+        victims = [k for k, v in _PAIRING_TOKENS.items() if v.get("username") == username]
+        for k in victims:
+            _PAIRING_TOKENS.pop(k, None)
+        return len(victims)
+
+
 def consume_pairing_token(raw_token: str) -> str | None:
+    from discovery_modules.local_auth import is_downloaders_only
     tok = (raw_token or "").strip()
     if not tok or len(tok) > 256:
         return None
@@ -414,7 +457,21 @@ def consume_pairing_token(raw_token: str) -> str | None:
         info = _PAIRING_TOKENS.pop(matched_key)
         if now >= float(info.get("exp", 0.0)):
             return None
-        return str(info.get("username") or "") or None
+    uname = str(info.get("username") or "").strip()
+    if not uname:
+        return None
+    ident = get_user_identity(uname)
+    if not ident.get("exists"):
+        return None
+    if ident.get("user_id") != str(info.get("user_id") or "") or int(ident.get("auth_version") or 0) != int(info.get("auth_version") or -1):
+        return None
+    if is_downloaders_only():
+        if not ident.get("has_local_auth"):
+            return None
+    else:
+        if not (ident.get("is_admin") or ident.get("sso_enabled")):
+            return None
+    return uname
 
 
 # --- Option B: Direct Python API Auth (no PTY / no prompt_toolkit TUI) ---
@@ -465,28 +522,46 @@ def start_api_auth(
     cred_q: queue.Queue = queue.Queue(maxsize=1)
     two_fa_q: queue.Queue = queue.Queue(maxsize=1)
 
+    global _GAMDL_API_GEN
+    now = time.monotonic()
     has_initial_creds = bool(email.strip() and password)
     if has_initial_creds:
         cred_q.put_nowait((email.strip(), password))
 
-    state = {
-        "active": True,
-        "done": False,
-        "ok": False,
-        "step": "authenticating" if has_initial_creds else "credentials",
-        "message": "Signing in to Apple Account..." if has_initial_creds else "Enter Apple Account email and password.",
-        "error": "",
-        "storefront": "",
-        "active_subscription": None,
-        "_cred_q": cred_q,
-        "_2fa_q": two_fa_q,
-        "_cancelled": cancelled,
-    }
-
     with _GAMDL_API_LOCK:
         prev = _GAMDL_API.get(username)
         if prev and not prev.get("done"):
-            prev["_cancelled"].set()
+            return _snapshot_api_auth_unlocked(prev)
+        if (now - _GAMDL_API_LAST.get(username, 0.0)) < 2.0:
+            return {
+                "active": False, "done": True, "ok": False, "step": "error",
+                "message": "", "error": "Please wait before starting Apple Music auth again.",
+                "storefront": "", "active_subscription": None,
+            }
+        active_cnt = sum(1 for s in _GAMDL_API.values() if not s.get("done"))
+        if active_cnt >= _GAMDL_API_MAX:
+            return {
+                "active": False, "done": True, "ok": False, "step": "error",
+                "message": "", "error": "Too many active Apple Music auth sessions.",
+                "storefront": "", "active_subscription": None,
+            }
+        _GAMDL_API_GEN += 1
+        gen = _GAMDL_API_GEN
+        _GAMDL_API_LAST[username] = now
+        state = {
+            "active": True,
+            "done": False,
+            "ok": False,
+            "_gen": gen,
+            "step": "authenticating" if has_initial_creds else "credentials",
+            "message": "Signing in to Apple Account..." if has_initial_creds else "Enter Apple Account email and password.",
+            "error": "",
+            "storefront": "",
+            "active_subscription": None,
+            "_cred_q": cred_q,
+            "_2fa_q": two_fa_q,
+            "_cancelled": cancelled,
+        }
         _GAMDL_API[username] = state
 
     def worker() -> None:
@@ -544,7 +619,18 @@ def start_api_auth(
                 state["error"] = snap_msg
                 state["step"] = "error"
                 return
+            with _GAMDL_API_LOCK:
+                if _GAMDL_API.get(username) is not state or state.get("_gen") != gen or cancelled.is_set():
+                    state["step"] = "cancelled"
+                    state["message"] = "Authentication cancelled."
+                    return
+                state["step"] = "finishing"
             with _gamdl_auth_lock(username):
+                with _GAMDL_API_LOCK:
+                    if _GAMDL_API.get(username) is not state or state.get("_gen") != gen or cancelled.is_set():
+                        state["step"] = "cancelled"
+                        state["message"] = "Authentication cancelled."
+                        return
                 write_encrypted_bytes(enc_p, new_bytes, username=username)
             if storefront:
                 from discovery_modules.db import set_setting
@@ -1075,10 +1161,12 @@ class GamdlProvider(BaseProvider):
             if rc != 0:
                 return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={rc}")
 
-            new_files = _move_staged_audio_flat(stage, outdir)
+            rejected: list[str] = []
+            new_files = _move_staged_audio_flat(stage, outdir, username=username, rejected_out=rejected)
             if not new_files:
-                log_msg(f"[gamdl] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
-                return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
+                log_msg(f"[gamdl] Exited 0 but no valid audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
+                err_msg = "Audio stream verification failed" if rejected else "No audio file produced"
+                return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error=err_msg)
             d_min = env_float("GAMDL_DELAY_MIN_SEC", 2.0)
             d_max = env_float("GAMDL_DELAY_MAX_SEC", 6.0)
             if max(d_min, d_max) > 0:
@@ -1108,7 +1196,6 @@ class GamdlProvider(BaseProvider):
         if not enc_p.is_file():
             return False, "Apple Music session not configured for this user"
         outdir.mkdir(parents=True, exist_ok=True)
-        started_at = time.time()
         stage: Path | None = None
         try:
             with _gamdl_auth_lock(username):
@@ -1116,17 +1203,12 @@ class GamdlProvider(BaseProvider):
                     base_cmd, dest, use_flat_staging = self._base_cmd(
                         auth_tmp, outdir, target_mode=target_mode, folder_name=folder_name
                     )
-                    if use_flat_staging:
-                        stage = Path(tempfile.mkdtemp(prefix=".gamdl_stage_", dir=str(dest)))
-                        run_dir = stage
-                    else:
-                        run_dir = dest
-                    before = {p.resolve() for p in run_dir.rglob("*") if is_valid_audio_file(p)}
-                    before_all = {p.resolve() for p in run_dir.rglob("*") if p.is_file() and not p.is_symlink()}
-                    cmd = base_cmd + ["--output-dir", str(run_dir), url]
+                    # Always isolate downloads inside a private per-job staging dir across ALL modes
+                    stage = Path(tempfile.mkdtemp(prefix=".gamdl_stage_", dir=str(dest)))
+                    cmd = base_cmd + ["--output-dir", str(stage), url]
                     rc, output, timed_out = run_streaming_command(
                         cmd,
-                        cwd=run_dir,
+                        cwd=stage,
                         timeout=env_int("GAMDL_URL_TIMEOUT_SEC", 1800),
                         username=username,
                         job_id=job_id,
@@ -1139,57 +1221,51 @@ class GamdlProvider(BaseProvider):
             if rc != 0:
                 return False, f"rc={rc}"
 
-            if stage is not None:
-                moved = _move_staged_audio_flat(stage, dest)
+            if use_flat_staging:
+                rejected_flat: list[str] = []
+                moved = _move_staged_audio_flat(
+                    stage, dest, cancel_event=cancel_event, username=username, rejected_out=rejected_flat
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "cancelled"
                 if not moved:
-                    return False, "No audio files were downloaded"
+                    return False, ("Downloaded files failed audio stream verification" if rejected_flat else "No audio files were downloaded")
                 if created_files_out is not None:
                     created_files_out.extend(moved)
+                if rejected_flat:
+                    return True, f"partial:{len(moved)}/{len(moved) + len(rejected_flat)}"
                 return True, "ok"
 
-            after = {p.resolve() for p in dest.rglob("*") if is_valid_audio_file(p)}
-            after_all = {p.resolve() for p in dest.rglob("*") if p.is_file() and not p.is_symlink()}
-            new_files = after - before
-            fresh_existing = [p for p in after if p.stat().st_mtime >= started_at - 2.0]
-            if not new_files and not (target_mode != "zip" and fresh_existing):
+            staged_audio = [p for p in sorted(stage.rglob("*")) if is_valid_audio_file(p)]
+            if not staged_audio:
                 return False, "No audio files were downloaded"
-            new_items = (after_all - before_all) | set(fresh_existing)
-            for fp in new_items:
-                ensure_media_permissions(fp)
-            # Ensure Windows-safe filenames/folders on newly created entries only
-            created_dirs: set[Path] = set()
             final_audio_paths: list[Path] = []
-            for fp in sorted(new_items):
-                try:
-                    rel = fp.relative_to(dest)
-                except ValueError:
+            bad_cnt = 0
+            for src in staged_audio:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "cancelled"
+                if src.is_symlink() or not is_valid_audio_file(src):
                     continue
-                cur_fp = fp
-                safe_stem = sanitize_path_component(fp.stem, fallback="track")
-                if safe_stem != fp.stem and not fp.is_symlink() and fp.is_file():
-                    dst = _reserve_unique_destination(fp.parent, safe_stem, fp.suffix)
-                    shutil.move(str(fp), str(dst))
-                    ensure_media_permissions(dst)
-                    cur_fp = dst
-                if is_valid_audio_file(cur_fp):
-                    final_audio_paths.append(cur_fp.resolve())
-                for parent in rel.parents:
-                    if parent != Path("."):
-                        created_dirs.add(dest / parent)
-            for d in sorted(created_dirs, key=lambda x: len(x.parts), reverse=True):
-                if d.is_dir() and not d.is_symlink():
-                    safe_name = sanitize_path_component(d.name, fallback="_")
-                    if safe_name != d.name:
-                        target_d = d.with_name(safe_name)
-                        if not target_d.exists():
-                            with contextlib.suppress(OSError):
-                                d.rename(target_d)
-                                final_audio_paths = [
-                                    (target_d / p.relative_to(d)).resolve() if p.is_relative_to(d) else p
-                                    for p in final_audio_paths
-                                ]
+                ok_v, v_info = verify_audio_file(src, cancel_event=cancel_event)
+                if v_info == "cancelled":
+                    return False, "cancelled"
+                if not ok_v:
+                    bad_cnt += 1
+                    log_msg(f"[gamdl] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
+                    continue
+                rel = src.relative_to(stage)
+                safe_rel_dir = sanitize_relative_dir(rel.parent)
+                safe_stem = sanitize_path_component(src.stem, fallback="track")
+                dst = move_file_unique_atomic(src, dest / safe_rel_dir, safe_stem, src.suffix)
+                ensure_media_permissions(dst)
+                if is_valid_audio_file(dst):
+                    final_audio_paths.append(dst.resolve())
+            if not final_audio_paths:
+                return False, ("Downloaded files failed audio stream verification" if bad_cnt > 0 else "No audio files were downloaded")
             if created_files_out is not None:
                 created_files_out.extend(final_audio_paths)
+            if bad_cnt > 0:
+                return True, f"partial:{len(final_audio_paths)}/{len(final_audio_paths) + bad_cnt}"
             return True, "ok"
         except OSError as exc:
             return False, str(exc)
@@ -1200,18 +1276,41 @@ class GamdlProvider(BaseProvider):
 
 # --- Legacy PTY Auth (kept for backwards compatibility) ---
 
+def _snapshot_gamdl_pty(st: dict | None) -> dict:
+    if not st:
+        return {"active": False, "done": True, "ok": False, "output": ""}
+    return {
+        "active": not bool(st.get("done")),
+        "done": bool(st.get("done")),
+        "ok": bool(st.get("ok")),
+        "output": str(st.get("output") or "")[-3000:],
+    }
+
+
 def start_pty_auth(username: str) -> dict:
+    global _GAMDL_PTY_GEN
+    now = time.monotonic()
     with _GAMDL_LOCK:
-        old_st = _GAMDL_PTY.pop(username, None)
-    if old_st and not old_st.get("done"):
-        with contextlib.suppress(OSError):
-            os.killpg(old_st["proc"].pid, signal.SIGKILL)
+        cur = _GAMDL_PTY.get(username)
+        if cur and not cur.get("done"):
+            return _snapshot_gamdl_pty(cur)
+        if (now - _GAMDL_PTY_LAST.get(username, 0.0)) < 2.0:
+            return {"active": False, "done": True, "ok": False, "output": "Please wait before retrying Apple Music PTY auth."}
+        active_cnt = sum(1 for s in _GAMDL_PTY.values() if not s.get("done"))
+        if active_cnt >= _GAMDL_PTY_MAX:
+            return {"active": False, "done": True, "ok": False, "output": "Too many active Apple Music PTY auth sessions."}
+        _GAMDL_PTY_GEN += 1
+        gen = _GAMDL_PTY_GEN
+        _GAMDL_PTY_LAST[username] = now
+        state = {
+            "_gen": gen, "status": "starting", "proc": None, "fd": -1,
+            "fd_lock": threading.Lock(), "fd_closed": True, "output": "", "done": False, "ok": False,
+        }
+        _GAMDL_PTY[username] = state
 
     tmp_dir = _make_ram_tempdir("dd_gamdl_auth_")
     ap_tmp = tmp_dir / "apple-auth.json"
     enc_p = _enc_auth_path(username)
-
-    # Preserve existing device identity when re-authenticating via legacy PTY too.
     if enc_p.is_file() and enc_p.stat().st_size > 10:
         with _gamdl_auth_lock(username):
             existing = read_encrypted_bytes(enc_p, username=username)
@@ -1231,6 +1330,7 @@ def start_pty_auth(username: str) -> dict:
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
+            env=build_sanitized_subprocess_env({"HOME": str(tmp_dir), "XDG_CONFIG_HOME": str(tmp_dir)}),
             close_fds=True,
             start_new_session=True,
         )
@@ -1242,9 +1342,19 @@ def start_pty_auth(username: str) -> dict:
             with contextlib.suppress(OSError):
                 os.close(slave_fd)
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        return {"active": False, "done": True, "ok": False, "output": f"Failed to start auth process: {exc}"}
+        with _GAMDL_LOCK:
+            if _GAMDL_PTY.get(username) is state and state["_gen"] == gen:
+                state["status"] = "done"
+                state["done"] = True
+                state["output"] = f"Failed to start auth process: {exc}"
+            return _snapshot_gamdl_pty(_GAMDL_PTY.get(username))
     os.close(slave_fd)
-    state = {"proc": proc, "fd": master_fd, "fd_lock": threading.Lock(), "fd_closed": False, "output": "", "done": False, "ok": False}
+
+    with _GAMDL_LOCK:
+        state["proc"] = proc
+        state["fd"] = master_fd
+        state["fd_closed"] = False
+        state["status"] = "active"
 
     def reader() -> None:
         deadline = time.monotonic() + 600
@@ -1253,7 +1363,8 @@ def start_pty_auth(username: str) -> dict:
                 if time.monotonic() >= deadline:
                     with contextlib.suppress(OSError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    state["output"] += "\n[AUTH TIMEOUT]\n"
+                    with _GAMDL_LOCK:
+                        state["output"] = append_bounded_pty_output(state["output"], "\n[AUTH TIMEOUT]\n")
                     break
                 r, _, _ = select.select([master_fd], [], [], 0.5)
                 if r:
@@ -1263,7 +1374,8 @@ def start_pty_auth(username: str) -> dict:
                         break
                     if not chunk:
                         break
-                    state["output"] += chunk
+                    with _GAMDL_LOCK:
+                        state["output"] = append_bounded_pty_output(state["output"], chunk)
                 if proc.poll() is not None:
                     break
         finally:
@@ -1272,18 +1384,23 @@ def start_pty_auth(username: str) -> dict:
                     state["fd_closed"] = True
                     with contextlib.suppress(OSError):
                         os.close(master_fd)
-            if proc.returncode == 0 and ap_tmp.is_file() and ap_tmp.stat().st_size > 10:
+            with _GAMDL_LOCK:
+                is_current = (_GAMDL_PTY.get(username) is state and state["_gen"] == gen)
+                if is_current:
+                    state["status"] = "finishing"
+            if is_current and proc.returncode == 0 and ap_tmp.is_file() and ap_tmp.stat().st_size > 10:
                 new_bytes = ap_tmp.read_bytes()
                 with _gamdl_auth_lock(username):
                     write_encrypted_bytes(enc_p, new_bytes, username=username)
-                state["ok"] = True
+                ok_val = True
             else:
-                state["ok"] = False
-            state["done"] = True
+                ok_val = False
+            with _GAMDL_LOCK:
+                state["ok"] = ok_val
+                state["status"] = "done"
+                state["done"] = True
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    with _GAMDL_LOCK:
-        _GAMDL_PTY[username] = state
     threading.Thread(target=reader, daemon=True).start()
     time.sleep(0.8)
     return get_pty_status(username)
@@ -1305,7 +1422,4 @@ def send_pty_input(username: str, text: str) -> dict:
 
 def get_pty_status(username: str) -> dict:
     with _GAMDL_LOCK:
-        st = _GAMDL_PTY.get(username)
-    if not st:
-        return {"active": False, "done": True, "ok": False, "output": ""}
-    return {"active": not st["done"], "done": st["done"], "ok": st["ok"], "output": st["output"][-3000:]}
+        return _snapshot_gamdl_pty(_GAMDL_PTY.get(username))

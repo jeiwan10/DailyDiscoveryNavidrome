@@ -23,7 +23,7 @@ from discovery_modules.db import (
 from discovery_modules.i18n import tr
 from discovery_modules.logger import log_debug, log_msg
 
-AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
+AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wave", ".alac", ".aiff", ".aif", ".ape", ".wv", ".tta", ".wma", ".mka", ".dsf", ".dff"}
 
 
 def discover_navidrome_libraries() -> list[dict]:
@@ -624,6 +624,31 @@ def get_dir_size_bytes(
     return total
 
 
+def _scan_managed_scope_inodes(
+    discovery_dir: Path,
+    managed_paths: set[str],
+) -> tuple[dict[tuple[int, int], set[str]], dict[tuple[int, int], int], dict[str, tuple[int, int]]]:
+    inode_paths: dict[tuple[int, int], set[str]] = {}
+    inode_size: dict[tuple[int, int], int] = {}
+    path_to_inode: dict[str, tuple[int, int]] = {}
+    if not discovery_dir.exists() or not managed_paths:
+        return inode_paths, inode_size, path_to_inode
+    for root, _, files in os.walk(discovery_dir):
+        for fn in files:
+            fp = Path(root) / fn
+            mpath = normalize_managed_path(fp)
+            if mpath not in managed_paths:
+                continue
+            with contextlib.suppress(OSError):
+                if fp.is_file() and not fp.is_symlink():
+                    st = fp.stat()
+                    ino_key = (int(st.st_dev), int(st.st_ino))
+                    inode_paths.setdefault(ino_key, set()).add(mpath)
+                    inode_size[ino_key] = int(st.st_size)
+                    path_to_inode[mpath] = ino_key
+    return inode_paths, inode_size, path_to_inode
+
+
 def enforce_user_quota(
     username: str,
     discovery_dir: Path,
@@ -644,7 +669,8 @@ def enforce_user_quota(
     limit_bytes = int(quota_gb * (1024 ** 3))
     managed_rows = list_managed_files_fifo(username)
     managed_set = {str(r["file_path"]) for r in managed_rows}
-    cur_bytes = get_dir_size_bytes(discovery_dir, dedup_inodes=True, managed_paths=managed_set)
+    inode_paths, inode_size, path_to_inode = _scan_managed_scope_inodes(discovery_dir, managed_set)
+    cur_bytes = sum(inode_size.values())
     if cur_bytes <= limit_bytes:
         return False
 
@@ -668,23 +694,25 @@ def enforce_user_quota(
             continue
         ok, _ = is_safe_regular_file_inside(fp, discovery_dir, allow_symlink=True)
         if not ok:
-            if not fp.exists() and not fp.is_symlink():
+            if not fp.exists() and not fp.is_symlink() and not dry_run:
                 unregister_managed_file(fp)
             continue
-        if fp.is_symlink():
+        ino_key = path_to_inode.get(mpath)
+        if fp.is_symlink() or ino_key is None:
             size_b = 0
-            st_nlink = 1
         else:
-            st_info = fp.stat()
-            st_nlink = int(st_info.st_nlink)
-            size_b = int(st_info.st_size)
+            size_b = int(inode_size.get(ino_key, 0))
         log_msg(tr("quota_evict", mb=size_b / (1024 * 1024), name=fp.name), user=username)
         if not dry_run:
             fp.unlink(missing_ok=True)
             unregister_managed_file(fp)
             changed = True
-        if st_nlink <= 1:
-            cur_bytes -= size_b
+        if ino_key is not None:
+            refs = inode_paths.get(ino_key)
+            if refs is not None:
+                refs.discard(mpath)
+                if not refs:
+                    cur_bytes = max(0, cur_bytes - size_b)
     return changed
 
 

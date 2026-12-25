@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 import contextlib
+import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -226,6 +229,20 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN pl_local_pct INTEGER;")
         if "weekly_download_missing" not in u_cols:
             conn.execute("ALTER TABLE users ADD COLUMN weekly_download_missing INTEGER NOT NULL DEFAULT 1;")
+        if "user_id" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN user_id TEXT NOT NULL DEFAULT '';")
+        if "auth_version" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1;")
+        if "yamdl_lossy_policy" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN yamdl_lossy_policy TEXT NOT NULL DEFAULT 'auto';")
+        missing_uid_rows = conn.execute("SELECT username FROM users WHERE user_id='' OR user_id IS NULL").fetchall()
+        for mu_r in missing_uid_rows:
+            conn.execute("UPDATE users SET user_id=? WHERE username=?", (uuid.uuid4().hex, mu_r["username"]))
+
+        la_cols = {r["name"] for r in conn.execute("PRAGMA table_info(local_auth)").fetchall()}
+        if la_cols and "auth_version" not in la_cols:
+            conn.execute("ALTER TABLE local_auth ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1;")
+
         us_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_storage)").fetchall()}
         if "nc_occ_profile" not in us_cols:
             conn.execute("ALTER TABLE user_storage ADD COLUMN nc_occ_profile TEXT NOT NULL DEFAULT '';")
@@ -236,6 +253,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_stage TEXT NOT NULL DEFAULT '';")
         if "progress_detail" not in jq_cols:
             conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_detail TEXT NOT NULL DEFAULT '';")
+        if "cancel_requested" not in jq_cols:
+            conn.execute("ALTER TABLE jobs_queue ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;")
         with contextlib.suppress(sqlite3.IntegrityError):
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_lb_warmup_one_active "
@@ -253,10 +272,44 @@ def init_db() -> None:
             "job_id TEXT NOT NULL, "
             "username TEXT NOT NULL, "
             "file_path TEXT NOT NULL, "
+            "dev_id INTEGER NOT NULL DEFAULT 0, "
+            "inode INTEGER NOT NULL DEFAULT 0, "
+            "size_bytes INTEGER NOT NULL DEFAULT 0, "
+            "mtime_ns INTEGER NOT NULL DEFAULT 0, "
+            "sha256_prefix TEXT NOT NULL DEFAULT '', "
             "created_at REAL NOT NULL DEFAULT 0.0, "
             "UNIQUE(job_id, file_path));"
         )
+        jf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(job_files)").fetchall()}
+        if "dev_id" not in jf_cols:
+            conn.execute("ALTER TABLE job_files ADD COLUMN dev_id INTEGER NOT NULL DEFAULT 0;")
+        if "inode" not in jf_cols:
+            conn.execute("ALTER TABLE job_files ADD COLUMN inode INTEGER NOT NULL DEFAULT 0;")
+        if "size_bytes" not in jf_cols:
+            conn.execute("ALTER TABLE job_files ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;")
+        if "mtime_ns" not in jf_cols:
+            conn.execute("ALTER TABLE job_files ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;")
+        if "sha256_prefix" not in jf_cols:
+            conn.execute("ALTER TABLE job_files ADD COLUMN sha256_prefix TEXT NOT NULL DEFAULT '';")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_job_files_job ON job_files(job_id);")
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS revoked_tokens ("
+            "token_hash TEXT PRIMARY KEY, "
+            "expires_at REAL NOT NULL DEFAULT 0.0, "
+            "revoked_at REAL NOT NULL DEFAULT 0.0);"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_revoked_exp ON revoked_tokens(expires_at);")
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS playlist_schedule_batches ("
+            "batch_id TEXT PRIMARY KEY, "
+            "pending_users_json TEXT NOT NULL DEFAULT '[]', "
+            "enqueued_users_json TEXT NOT NULL DEFAULT '[]', "
+            "failed_users_json TEXT NOT NULL DEFAULT '[]', "
+            "started_at REAL NOT NULL DEFAULT 0.0, "
+            "completed_at REAL NOT NULL DEFAULT 0.0);"
+        )
     finally:
         conn.close()
 
@@ -332,13 +385,14 @@ def ensure_user(
             c.execute(
                 """
                 INSERT INTO users(
-                    username, is_admin, sso_enabled, service_active,
+                    username, user_id, auth_version, yamdl_lossy_policy, is_admin, sso_enabled, service_active,
                     lb_user, lb_token_enc, nd_token_enc, nd_salt_enc,
                     quota_gb, provider_priority_json, weekly_playlists_enabled, ui_lang, ui_theme, created_at
-                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, 1, '', '', ?)
+                ) VALUES (?, ?, 1, 'auto', ?, ?, ?, '', '', ?, ?, ?, ?, 1, '', '', ?)
                 """,
                 (
                     username,
+                    uuid.uuid4().hex,
                     1 if is_admin else 0,
                     1 if (sso_enabled or is_admin) else 0,
                     1 if is_admin else 0,
@@ -741,6 +795,7 @@ def enqueue_job_with_limits(
 ) -> tuple[bool, str, int]:
     total_cap = env_int("MAX_QUEUE_TOTAL", 50) if max_total is None else max_total
     user_cap = env_int("MAX_QUEUE_PER_USER", 10) if max_per_user is None else max_per_user
+    pending_cap = env_int("MAX_AWAITING_CONFIRM_PER_USER", 5)
     with db_tx() as conn:
         if total_cap > 0:
             tot_row = conn.execute(
@@ -755,9 +810,62 @@ def enqueue_job_with_limits(
             ).fetchone()
             if usr_row and int(usr_row["c"]) >= user_cap:
                 return False, "user", user_cap
+        if pending_cap > 0 and job_type == "provider_download":
+            pend_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE username=? AND status='awaiting_lossy_confirm'",
+                (username,),
+            ).fetchone()
+            if pend_row and int(pend_row["c"]) >= pending_cap:
+                return False, "user", pending_cap
         conn.execute(
             "INSERT INTO jobs_queue(job_id, username, job_type, payload_json, status, created_at) VALUES(?, ?, ?, ?, 'queued', ?)",
             (job_id, username, job_type, json.dumps(payload, ensure_ascii=False), time.time()),
+        )
+        return True, "", 0
+
+
+def requeue_job_with_limits(
+    job_id: str,
+    payload_updates: dict | None = None,
+    *,
+    expected_status: str = "awaiting_lossy_confirm",
+    max_total: int | None = None,
+    max_per_user: int | None = None,
+) -> tuple[bool, str, int]:
+    """Atomically transitions an existing paused/confirm job back to 'queued' under queue limits."""
+    total_cap = env_int("MAX_QUEUE_TOTAL", 50) if max_total is None else max_total
+    user_cap = env_int("MAX_QUEUE_PER_USER", 10) if max_per_user is None else max_per_user
+    with db_tx() as conn:
+        row = conn.execute(
+            "SELECT username, status, payload_json FROM jobs_queue WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+        if not row:
+            return False, "not_found", 0
+        if str(row["status"]) != expected_status:
+            return False, f"wrong_status:{row['status']}", 0
+        username = str(row["username"])
+        if total_cap > 0:
+            tot_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE status IN ('queued', 'running')"
+            ).fetchone()
+            if tot_row and int(tot_row["c"]) >= total_cap:
+                return False, "total", total_cap
+        if user_cap > 0:
+            usr_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE username=? AND status IN ('queued', 'running')",
+                (username,),
+            ).fetchone()
+            if usr_row and int(usr_row["c"]) >= user_cap:
+                return False, "user", user_cap
+        payload = json.loads(row["payload_json"] or "{}")
+        if payload_updates:
+            payload.update(payload_updates)
+        conn.execute(
+            "UPDATE jobs_queue SET status='queued', cancel_requested=0, payload_json=?, result_json='{}', error='', "
+            "progress_pct=0.0, progress_stage='queued', progress_detail='Confirmed lossy (max available quality)', finished_at=0.0 "
+            "WHERE job_id=?",
+            (json.dumps(payload, ensure_ascii=False), job_id),
         )
         return True, "", 0
 
@@ -943,9 +1051,17 @@ def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None
     terminal = TERMINAL_JOB_STATUSES
     placeholders = ",".join("?" for _ in terminal)
     deleted = 0
+    now = time.time()
     with db_tx() as conn:
+        # Expire stale awaiting_lossy_confirm jobs older than 24h so they cannot accumulate forever
+        confirm_cutoff = now - max(3600, env_int("AWAITING_CONFIRM_TTL_HOURS", 24) * 3600)
+        conn.execute(
+            "UPDATE jobs_queue SET status='expired', finished_at=?, error='Confirmation timed out' "
+            "WHERE status='awaiting_lossy_confirm' AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
+            (now, confirm_cutoff),
+        )
         if hours > 0:
-            cutoff = time.time() - (hours * 3600)
+            cutoff = now - (hours * 3600)
             cur = conn.execute(
                 f"DELETE FROM jobs_queue WHERE status IN ({placeholders}) AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
                 (*terminal, cutoff),
@@ -979,6 +1095,9 @@ def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None
                 (*terminal, keep_max),
             )
             deleted += cur_w2.rowcount or 0
+        # Always prune job_files records whose parent job no longer exists (never deletes music files)
+        conn.execute("DELETE FROM job_files WHERE job_id NOT IN (SELECT job_id FROM jobs_queue)")
+        conn.execute("DELETE FROM revoked_tokens WHERE expires_at > 0 AND expires_at <= ?", (now,))
     return deleted
 
 
@@ -1112,16 +1231,23 @@ def _migrate_plaintext_sessions(admin_user: str, *, force_overwrite: bool = Fals
             cand.unlink(missing_ok=True)
 
 
-def sync_admin_from_env(admin_username: str = "") -> None:
-    """Syncs admin settings from .env into SQLite; verifies storage & OCC before setting dirs_confirmed=1."""
+def sync_admin_from_env(admin_username: str = "", *, only_missing: bool = False) -> None:
+    """Syncs admin settings from .env into SQLite; when only_missing=True, preserves existing DB values."""
     init_db()
     admin_user = admin_username or env_str("ND_USER", "admin")
+    cur_u = get_user(admin_user)
+    nd_tok_val = env_str("ND_TOKEN", "") or None
+    nd_salt_val = env_str("ND_SALT", "") or None
+    if only_missing and cur_u and cur_u.get("nd_token") and cur_u.get("nd_salt"):
+        nd_tok_val = None
+        nd_salt_val = None
+
     ensure_user(
         admin_user,
         is_admin=True,
         sso_enabled=True,
-        nd_token=env_str("ND_TOKEN", "") or None,
-        nd_salt=env_str("ND_SALT", "") or None,
+        nd_token=nd_tok_val,
+        nd_salt=nd_salt_val,
     )
     mr = env_str("MUSIC_ROOT", "/srv/music")
     dd = env_str("DISCOVERY_DIR", "/srv/music/DailyDiscovery")
@@ -1134,47 +1260,53 @@ def sync_admin_from_env(admin_username: str = "") -> None:
     nc_v = env_str("NC_PATH_VARIOUS", "")
     nc_va = env_str("NC_PATH_VARIOUS_ALBUMS", "")
 
-    if nc_cmd:
+    if nc_cmd and (not only_missing or not get_setting("global_nc_occ_cmd", "").strip()):
         set_setting("global_nc_enabled", "1" if nc_en else "0")
         set_setting("global_nc_occ_cmd", nc_cmd)
 
-    from discovery_modules.storage import confirm_and_setup_user_storage
-
-    ok, msg = confirm_and_setup_user_storage(
-        admin_user,
-        music_root=mr,
-        discovery_dir=dd,
-        various_dir=vd,
-        various_albums_dir=vad,
-        nextcloud_enabled=nc_en,
-        nc_occ_profile="",
-        nc_path_music=nc_m,
-        nc_path_discovery=nc_d,
-        nc_path_various=nc_v,
-        nc_path_various_albums=nc_va,
-    )
-    if not ok:
-        log_msg(f"Admin storage verification failed during sync (dirs_confirmed=0): {msg}", level="WARN", user=admin_user)
-        upsert_user_storage(
+    cur_st = get_user_storage(admin_user)
+    if not (only_missing and cur_st.get("dirs_confirmed") and cur_st.get("music_root")):
+        from discovery_modules.storage import confirm_and_setup_user_storage
+        ok, msg = confirm_and_setup_user_storage(
             admin_user,
             music_root=mr,
             discovery_dir=dd,
             various_dir=vd,
             various_albums_dir=vad,
-            nextcloud_enabled=1 if nc_en else 0,
+            nextcloud_enabled=nc_en,
             nc_occ_profile="",
             nc_path_music=nc_m,
             nc_path_discovery=nc_d,
             nc_path_various=nc_v,
             nc_path_various_albums=nc_va,
-            dirs_confirmed=0,
         )
+        if not ok:
+            log_msg(f"Admin storage verification failed during sync (dirs_confirmed=0): {msg}", level="WARN", user=admin_user)
+            upsert_user_storage(
+                admin_user,
+                music_root=mr,
+                discovery_dir=dd,
+                various_dir=vd,
+                various_albums_dir=vad,
+                nextcloud_enabled=1 if nc_en else 0,
+                nc_occ_profile="",
+                nc_path_music=nc_m,
+                nc_path_discovery=nc_d,
+                nc_path_various=nc_v,
+                nc_path_various_albums=nc_va,
+                dirs_confirmed=0,
+            )
+
     if env_str("LISTENBRAINZ_USER"):
-        update_user_profile(
-            admin_user,
-            lb_user=env_str("LISTENBRAINZ_USER"),
-            lb_token=env_str("LISTENBRAINZ_TOKEN") or None,
-        )
+        if not only_missing or not (cur_u and cur_u.get("lb_user")):
+            lb_tok_val = env_str("LISTENBRAINZ_TOKEN") or None
+            if only_missing and cur_u and cur_u.get("lb_token"):
+                lb_tok_val = None
+            update_user_profile(
+                admin_user,
+                lb_user=env_str("LISTENBRAINZ_USER"),
+                lb_token=lb_tok_val,
+            )
 
 
 def migrate_legacy_json_if_needed(
@@ -1426,6 +1558,23 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
     }
 
 
+def _fingerprint_file_nofollow(fp: Path) -> tuple[int, int, int, int, str] | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(fp), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        head = os.read(fd, 65536)
+        prefix_hash = hashlib.sha256(head).hexdigest()
+        return int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), prefix_hash
+    finally:
+        os.close(fd)
+
+
 def record_job_files(job_id: str, username: str, paths: list[Path | str]) -> None:
     if not job_id or not paths:
         return
@@ -1435,14 +1584,22 @@ def record_job_files(job_id: str, username: str, paths: list[Path | str]) -> Non
         if not p:
             continue
         fp = Path(p)
+        if fp.is_symlink():
+            continue
+        ident = _fingerprint_file_nofollow(fp)
+        if ident is None:
+            continue
         mpath = normalize_managed_path(fp)
-        rows.append((job_id, username, mpath, now))
+        dev_id, inode, size_b, mtime_ns, sha_pref = ident
+        rows.append((job_id, username, mpath, dev_id, inode, size_b, mtime_ns, sha_pref, now))
     if not rows:
         return
     with contextlib.suppress(Exception):
         with db_tx() as conn:
             conn.executemany(
-                "INSERT OR IGNORE INTO job_files(job_id, username, file_path, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO job_files"
+                "(job_id, username, file_path, dev_id, inode, size_bytes, mtime_ns, sha256_prefix, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
 
@@ -1473,22 +1630,54 @@ def count_job_files(job_id: str) -> int:
 
 
 def delete_job_files(job_id: str, allowed_roots: list[Path]) -> tuple[int, int]:
-    """Deletes only regular non-symlink files recorded for job_id inside allowed_roots. Returns (deleted, skipped)."""
-    paths = list_job_files(job_id)
-    if not paths:
+    """Deletes ONLY files matching recorded (dev, inode, size, mtime_ns, sha256_prefix) inside allowed_roots."""
+    if not job_id:
+        return 0, 0
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT file_path, dev_id, inode, size_bytes, mtime_ns, sha256_prefix "
+            "FROM job_files WHERE job_id=? ORDER BY id ASC",
+            (job_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
         return 0, 0
     roots = [r.resolve() for r in allowed_roots if r]
     deleted = 0
     skipped = 0
     parent_dirs: set[Path] = set()
-    for p_str in paths:
-        fp = Path(p_str)
+    for r in rows:
+        fp = Path(str(r["file_path"]))
+        rec_ino = int(r["inode"] or 0)
+        if rec_ino <= 0:
+            skipped += 1
+            continue
         try:
-            if fp.is_symlink() or not fp.exists() or not fp.is_file():
+            if fp.is_symlink() or not fp.exists():
                 skipped += 1
                 continue
             rp = fp.resolve(strict=True)
             if not any(rp.is_relative_to(rt) and rp != rt for rt in roots):
+                skipped += 1
+                continue
+            cur_ident = _fingerprint_file_nofollow(rp)
+            if cur_ident is None:
+                skipped += 1
+                continue
+            c_dev, c_ino, c_size, c_mtime_ns, c_sha = cur_ident
+            if (
+                c_dev != int(r["dev_id"] or 0)
+                or c_ino != rec_ino
+                or c_size != int(r["size_bytes"] or 0)
+                or c_mtime_ns != int(r["mtime_ns"] or 0)
+                or (r["sha256_prefix"] and c_sha != str(r["sha256_prefix"]))
+            ):
+                log_msg(
+                    f"[JOB {job_id}] Refused deleting modified/replaced file at {rp}",
+                    level="WARN",
+                )
                 skipped += 1
                 continue
             parent_dirs.add(rp.parent)
@@ -1496,14 +1685,13 @@ def delete_job_files(job_id: str, allowed_roots: list[Path]) -> tuple[int, int]:
             deleted += 1
         except OSError:
             skipped += 1
-    # Remove empty subdirectories created inside allowed roots
     for d in sorted(parent_dirs, key=lambda x: len(x.parts), reverse=True):
         with contextlib.suppress(OSError):
             if d not in roots and any(d.is_relative_to(rt) for rt in roots) and d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
     with contextlib.suppress(Exception):
-        with db_tx() as conn:
-            conn.execute("DELETE FROM job_files WHERE job_id=?", (job_id,))
+        with db_tx() as wconn:
+            wconn.execute("DELETE FROM job_files WHERE job_id=?", (job_id,))
     return deleted, skipped
 
 
@@ -1572,3 +1760,224 @@ def mark_playlist_schedule_run(*, when: float | None = None) -> dict:
         if cur["auto_enabled"]:
             set_setting("playlist_sync_next_run_at", str(next_run), conn=conn)
     return get_playlist_schedule_status()
+
+
+def get_user_identity(username: str) -> dict:
+    """Returns immutable identity and auth_version across both full and downloaders_only modes."""
+    uname = (username or "").strip()
+    if not uname:
+        return {"exists": False, "username": "", "user_id": "", "auth_version": 0, "sso_enabled": False, "is_admin": False}
+    conn = get_conn()
+    try:
+        urow = conn.execute(
+            "SELECT username, user_id, auth_version, is_admin, sso_enabled FROM users WHERE username=?",
+            (uname,),
+        ).fetchone()
+        larow = conn.execute(
+            "SELECT username, is_admin, auth_version FROM local_auth WHERE username=?",
+            (uname,),
+        ).fetchone()
+        if not urow and not larow:
+            return {"exists": False, "username": uname, "user_id": "", "auth_version": 0, "sso_enabled": False, "is_admin": False}
+        uid = str(urow["user_id"] or "") if urow else ""
+        u_av = int(urow["auth_version"] or 1) if urow else 1
+        l_av = int(larow["auth_version"] or 1) if larow else 0
+        return {
+            "exists": True,
+            "username": uname,
+            "user_id": uid,
+            "auth_version": u_av * 100000 + l_av if larow else u_av,
+            "user_auth_version": u_av,
+            "local_auth_version": l_av,
+            "sso_enabled": bool(urow["sso_enabled"]) if urow else False,
+            "is_admin": bool((larow["is_admin"] if larow else None) if larow else (urow["is_admin"] if urow else False)),
+            "has_local_auth": larow is not None,
+        }
+    finally:
+        conn.close()
+
+
+def increment_user_auth_version(username: str, *, conn: sqlite3.Connection | None = None) -> int:
+    uname = (username or "").strip()
+    if not uname:
+        return 0
+    def _run(c: sqlite3.Connection) -> int:
+        c.execute("UPDATE users SET auth_version=COALESCE(auth_version, 1) + 1 WHERE username=?", (uname,))
+        r = c.execute("SELECT auth_version FROM users WHERE username=?", (uname,)).fetchone()
+        return int(r["auth_version"] or 1) if r else 0
+    if conn is not None:
+        return _run(conn)
+    with db_tx() as tx_conn:
+        return _run(tx_conn)
+
+
+def revoke_bearer_token(raw_token: str, expires_at: float = 0.0) -> None:
+    tok = (raw_token or "").strip()
+    if not tok:
+        return
+    now = time.time()
+    exp = float(expires_at) if expires_at and float(expires_at) > now else (now + 86400.0 * 7)
+    thash = hashlib.sha256(tok.encode("utf-8", errors="ignore")).hexdigest()
+    with db_tx() as conn:
+        conn.execute("DELETE FROM revoked_tokens WHERE expires_at > 0 AND expires_at <= ?", (now,))
+        conn.execute(
+            "INSERT OR REPLACE INTO revoked_tokens(token_hash, expires_at, revoked_at) VALUES (?, ?, ?)",
+            (thash, exp, now),
+        )
+
+
+def is_bearer_token_revoked(raw_token: str) -> bool:
+    tok = (raw_token or "").strip()
+    if not tok:
+        return False
+    thash = hashlib.sha256(tok.encode("utf-8", errors="ignore")).hexdigest()
+    now = time.time()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT expires_at FROM revoked_tokens WHERE token_hash=?",
+            (thash,),
+        ).fetchone()
+        if not row:
+            return False
+        exp = float(row["expires_at"] or 0.0)
+        return exp == 0.0 or exp > now
+    finally:
+        conn.close()
+
+
+def mark_job_cancel_requested(job_id: str, *, conn: sqlite3.Connection | None = None) -> None:
+    if not job_id:
+        return
+    if conn is not None:
+        conn.execute("UPDATE jobs_queue SET cancel_requested=1 WHERE job_id=?", (job_id,))
+        return
+    with db_tx() as tx_conn:
+        tx_conn.execute("UPDATE jobs_queue SET cancel_requested=1 WHERE job_id=?", (job_id,))
+
+
+def is_job_cancel_requested(job_id: str) -> bool:
+    if not job_id:
+        return False
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT cancel_requested, status FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
+        if not row:
+            return True
+        return bool(int(row["cancel_requested"] or 0)) or str(row["status"]) == "cancelled"
+    finally:
+        conn.close()
+
+
+def get_active_schedule_batch() -> dict | None:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM playlist_schedule_batches WHERE completed_at=0.0 ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "batch_id": str(row["batch_id"]),
+            "pending_users": json.loads(row["pending_users_json"] or "[]"),
+            "enqueued_users": json.loads(row["enqueued_users_json"] or "[]"),
+            "failed_users": json.loads(row["failed_users_json"] or "[]"),
+            "started_at": float(row["started_at"] or 0.0),
+            "completed_at": float(row["completed_at"] or 0.0),
+        }
+    finally:
+        conn.close()
+
+
+def create_schedule_batch(pending_users: list[str]) -> dict:
+    bid = "sch_" + uuid.uuid4().hex[:12]
+    now = time.time()
+    with db_tx() as conn:
+        conn.execute(
+            "INSERT INTO playlist_schedule_batches"
+            "(batch_id, pending_users_json, enqueued_users_json, failed_users_json, started_at, completed_at) "
+            "VALUES (?, ?, '[]', '[]', ?, 0.0)",
+            (bid, json.dumps(list(pending_users), ensure_ascii=False), now),
+        )
+    return {
+        "batch_id": bid,
+        "pending_users": list(pending_users),
+        "enqueued_users": [],
+        "failed_users": [],
+        "started_at": now,
+        "completed_at": 0.0,
+    }
+
+
+def update_schedule_batch(
+    batch_id: str,
+    *,
+    pending_users: list[str],
+    enqueued_users: list[str],
+    failed_users: list[str],
+    completed: bool = False,
+) -> None:
+    with db_tx() as conn:
+        conn.execute(
+            "UPDATE playlist_schedule_batches "
+            "SET pending_users_json=?, enqueued_users_json=?, failed_users_json=?, completed_at=? "
+            "WHERE batch_id=?",
+            (
+                json.dumps(pending_users, ensure_ascii=False),
+                json.dumps(enqueued_users, ensure_ascii=False),
+                json.dumps(failed_users, ensure_ascii=False),
+                time.time() if completed else 0.0,
+                batch_id,
+            ),
+        )
+
+
+def get_server_zip_limits() -> dict:
+    def _int_s(key: str, default: int, min_v: int, max_v: int) -> int:
+        raw = get_setting(key, "")
+        try:
+            v = int(float(raw)) if raw != "" else default
+        except (TypeError, ValueError):
+            v = default
+        return max(min_v, min(max_v, v))
+
+    def_part = env_int("ZIP_PART_MAX_MB", env_int("ZIP_MAX_MB", 1800))
+    def_job = env_int("ZIP_MAX_JOB_MB", 5000)
+    def_files = env_int("ZIP_MAX_FILES_PER_JOB", 500)
+    def_budget = env_int("ZIP_TOTAL_BUDGET_MB", 10240)
+    def_free = env_int("ZIP_MIN_FREE_MB", 1024)
+
+    return {
+        "zip_part_max_mb": _int_s("zip_part_max_mb", def_part, 50, 50000),
+        "zip_max_job_mb": _int_s("zip_max_job_mb", def_job, 0, 500000),
+        "zip_max_files_per_job": _int_s("zip_max_files_per_job", def_files, 0, 100000),
+        "zip_total_budget_mb": _int_s("zip_total_budget_mb", def_budget, 0, 2000000),
+        "zip_min_free_mb": _int_s("zip_min_free_mb", def_free, 100, 500000),
+    }
+
+
+def set_server_zip_limits(
+    *,
+    zip_part_max_mb: int,
+    zip_max_job_mb: int,
+    zip_max_files_per_job: int,
+    zip_total_budget_mb: int,
+    zip_min_free_mb: int,
+) -> dict:
+    if zip_part_max_mb < 50 or zip_part_max_mb > 50000:
+        raise ValueError("zip_part_max_mb must be between 50 and 50000")
+    if zip_max_job_mb < 0 or zip_max_job_mb > 500000:
+        raise ValueError("zip_max_job_mb must be between 0 and 500000 (0 = unlimited)")
+    if zip_max_files_per_job < 0 or zip_max_files_per_job > 100000:
+        raise ValueError("zip_max_files_per_job must be between 0 and 100000 (0 = unlimited)")
+    if zip_total_budget_mb < 0 or zip_total_budget_mb > 2000000:
+        raise ValueError("zip_total_budget_mb must be between 0 and 2000000 (0 = unlimited)")
+    if zip_min_free_mb < 100 or zip_min_free_mb > 500000:
+        raise ValueError("zip_min_free_mb must be between 100 and 500000")
+    with db_tx() as conn:
+        set_setting("zip_part_max_mb", str(int(zip_part_max_mb)), conn=conn)
+        set_setting("zip_max_job_mb", str(int(zip_max_job_mb)), conn=conn)
+        set_setting("zip_max_files_per_job", str(int(zip_max_files_per_job)), conn=conn)
+        set_setting("zip_total_budget_mb", str(int(zip_total_budget_mb)), conn=conn)
+        set_setting("zip_min_free_mb", str(int(zip_min_free_mb)), conn=conn)
+    return get_server_zip_limits()

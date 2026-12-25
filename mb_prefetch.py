@@ -37,6 +37,34 @@ class TransientMBError(RuntimeError):
 
 
 @contextlib.contextmanager
+def maint_shared_lock():
+    maint_p = Path(env_str("DD_MAINT_LOCK", "/var/lock/daily_discovery_maint.lock"))
+    if not maint_p.is_file():
+        yield True
+        return
+    try:
+        fd = os.open(str(maint_p), os.O_RDONLY)
+    except OSError:
+        yield True
+        return
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            log_msg("Maintenance lock is active; skipping prefetch", level="WARN")
+            yield False
+            return
+        yield True
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+@contextlib.contextmanager
 def managed_lock(lock_path: Path):
     """Persistent flock file — never unlinked while another process holds flock."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,8 +215,8 @@ def main() -> None:
     retry_delay_minutes = env_int("MB_RETRY_DELAY_MINUTES", 15)
 
     prefetch_lock = Path(env_str("MB_PREFETCH_LOCK", str(STATE_DIR / "mb_prefetch.lock")))
-    with managed_lock(prefetch_lock) as ok_lock:
-        if not ok_lock:
+    with maint_shared_lock() as ok_maint, managed_lock(prefetch_lock) as ok_lock:
+        if not ok_maint or not ok_lock:
             return
         migrate_legacy_json_if_needed()
 

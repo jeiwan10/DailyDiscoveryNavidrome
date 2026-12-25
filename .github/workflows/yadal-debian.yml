@@ -13,7 +13,6 @@ concurrency:
   cancel-in-progress: false
 env:
   REV: 683d16b6bd88c45bc3493411ee384a6fc9ea8b72
-  TAG: yadal-683d16b6bd88-r1
 jobs:
   build:
     timeout-minutes: 90
@@ -110,21 +109,27 @@ jobs:
           pattern: yadal-*
           merge-multiple: true
           path: assets
-      - name: Generate SHA256SUMS and publish release
+      - name: Generate SHA256SUMS and publish immutable release
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: assets
         run: |
           set -euo pipefail
           sha256sum yadal-linux-*.tar.gz > SHA256SUMS
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists. Uploading and overwriting assets with --clobber..."
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz SHA256SUMS
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest=true
-          else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --latest=true --title "yadal Linux · ${REV:0:12} · r1" \
-              --notes "Unofficial Debian 12 builds from https://codeberg.org/tomkoid/yadal/commit/$REV. Copyright 2026 Tomkoid. GNU v3 license and third-party notices inside each archive." \
-              yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz SHA256SUMS
-          fi
+          PREFIX="yadal-${REV:0:12}"
+          MAX_R=0
+          while IFS= read -r existing_tag; do
+            if [[ "$existing_tag" =~ ^${PREFIX}-r([0-9]+)$ ]]; then
+              num="${BASH_REMATCH[1]}"
+              if (( num > MAX_R )); then
+                MAX_R="$num"
+              fi
+            fi
+          done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName')
+          NEXT_R=$((MAX_R + 1))
+          NEXT_TAG="${PREFIX}-r${NEXT_R}"
+          echo "Publishing immutable release tag: ${NEXT_TAG}"
+          gh release create "$NEXT_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest=true --title "yadal Linux · ${REV:0:12} · r${NEXT_R}" \
+            --notes "Unofficial Debian 12 builds from https://codeberg.org/tomkoid/yadal/commit/${REV}. Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. Copyright 2026 Tomkoid. GNU v3 license and third-party notices inside each archive." \
+            yadal-linux-amd64.tar.gz yadal-linux-arm64.tar.gz SHA256SUMS

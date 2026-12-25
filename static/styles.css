@@ -118,7 +118,16 @@ legend { padding: 0 4px; color: #003399; font-weight: bold; }
 .notice-fieldset { background: #fff8dc; border-color: #c9a227; color: #5c4700; }
 .btn-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
 .form-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-.form-row label { width: 150px; flex-shrink: 0; }
+.form-row label {
+  width: 150px; flex-shrink: 0;
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 4px;
+}
+.status-meta .help-tip,
+legend .help-tip,
+.form-row label .help-tip {
+  margin-left: 4px;
+  flex-shrink: 0;
+}
 .input-retro, .select-retro {
   flex: 1; width: 100%; min-width: 0; border: 2px solid; border-color: #7a7a7a #ffffff #ffffff #7a7a7a;
   background: #fff; color: #000; padding: 3px 6px; font-size: 11px; outline: none;
@@ -993,11 +1002,11 @@ body.theme-y2k .help-tip { color: #021226; border-color: #ffff00; background: #0
   display: none;
   position: fixed;
   z-index: 3000;
-  max-width: min(320px, calc(100vw - 20px));
-  padding: 9px 12px;
+  max-width: min(360px, calc(100vw - 20px));
+  padding: 10px 14px;
   font-size: 12px;
-  line-height: 1.42;
-  white-space: normal;
+  line-height: 1.45;
+  white-space: pre-line;
   overflow-wrap: anywhere;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
   pointer-events: auto;

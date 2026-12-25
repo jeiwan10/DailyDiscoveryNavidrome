@@ -635,7 +635,7 @@ sudo bash install.sh --check
 # Execute a safe, non-mutating rotation simulation
 sudo bash install.sh --dry-run
 
-# Update to latest GitHub release with automated rollback on failure
+# Update to latest main branch snapshot with automated rollback on failure (add --allow-plaintext-backup if non-interactive)
 sudo bash install.sh --update
 
 # Upgrade a standalone deployment to full Navidrome SSO
@@ -658,3 +658,25 @@ sudo bash install.sh --remove
 - **Cryptographic Checksums (`SHA256SUMS`):** Downloader binaries (`yadal`, `yamdl`) and the optional `yamdl_native` plugin release are verified against published `SHA256SUMS` files before installation.
 - **Cargo Pinned Revisions:** Building `yadal` from source defaults to verified commit `$YADAL_PINNED_REV` (`683d16b6bd88...`) or allows interactive tag/SHA selection, eliminating unpinned supply-chain risks.
 - **Automated Dependency Auditing:** GitHub Actions executes weekly `pip-audit -r requirements.txt` workflows to detect and prevent vulnerable dependencies.
+
+
+---
+
+## 10. Security Hardening & Architecture Addendum (`v1.3.1` plugin / audit fixes)
+
+- **Native Yandex Music Plugin (`yamdl_native` v1.3.1):** Integrated into both `download_track` (automated playlists) and `download_url` (manual UI downloads). `YamdlProvider.is_available()` detects plugin readiness even without the CLI binary. `ffprobe` is strictly required (`probe_ready=True`); both lossless and lossy streams are verified via `ffprobe`. Auxiliary `ffprobe`/`ffmpeg` calls use sanitized environments and cancellable `Popen` process groups. Temporary media staging uses `.yn_stage_*` under `outdir`; only credentials and `encraw` decryption stay strictly in RAM.
+- **Per-User Lossy Policy (`users.yamdl_lossy_policy`):**
+  - `auto` (default): scheduled runs download best available without prompting; manual UI downloads ask **once** on any track index where lossless is unavailable (`resume_from_idx`).
+  - `yes`: never asks; falls back to max available lossy in both scheduled and manual runs.
+  - `no`: never asks; strictly skips tracks without lossless.
+  - API: `POST /api/providers/yamdl/lossy-policy` (`policy=auto|yes|no`).
+- **Server-Wide Download & ZIP Limits (Admin UI):** Stored in SQLite `app_settings` (`POST /api/admin/zip-limits`, exposed in `GET /api/admin/overview`): `zip_part_max_mb` (default `1800`), `zip_max_job_mb` (`5000`, ZIP jobs), `zip_max_files_per_job` (`500`, ZIP jobs), `zip_total_budget_mb` (`10240`, ZIP storage), `zip_min_free_mb` (`1024`, enforced for both ZIP and direct downloads). Enforced prior to download, continuously via a 1s watchdog thread during download, and per-file during `ZIP_STORED` packing.
+- **Database Schema Additions:**
+  - `users`: `user_id` (immutable UUIDv4), `auth_version` (integer), `yamdl_lossy_policy` (`'auto'`).
+  - `local_auth`: `auth_version` (integer, incremented on password/role changes to prevent login-vs-reset races; `hashlib.scrypt` uses explicit `maxmem`).
+  - `jobs_queue`: `cancel_requested` (persistent cooperative cancellation flag checked across all stages and ZIP packing).
+  - `job_files`: `dev_id`, `inode`, `size_bytes`, `mtime_ns`, `sha256_prefix` (verified with `O_NOFOLLOW` before unlink; orphans pruned in `cleanup_old_jobs()`).
+  - `revoked_tokens`: SHA-256 hashes of revoked bearer JWTs until `exp`.
+  - `playlist_schedule_batches`: persistent batch state so full queues do not skip users for an entire interval.
+- **New `.env` Keys:** `DD_MAINT_LOCK`, `ZIP_MAX_JOB_MB`, `ZIP_MAX_FILES_PER_JOB`, `ZIP_TOTAL_BUDGET_MB`, `ZIP_MIN_FREE_MB`, `ZIP_ALLOW_QUERY_TICKET` (`0` default), `AUTH_CACHE_TTL_SEC` (`15` default), `AWAITING_CONFIRM_TTL_HOURS` (`24`), `MAX_AWAITING_CONFIRM_PER_USER` (`5`). Installer allowlist now also preserves `STATE_DIR`, `LOGS_DIR`, and `MB_PREFETCH_LOCK`.
+- **Operations & Releases:** `install.sh --update` clones `main` HEAD (not a GitHub release tag), stops services and acquires exclusive `/var/lock/daily_discovery_maint.lock` before taking the backup snapshot, copies `version.txt` even without `.git`, enforces `yandex-music[crypto]>=3.2.0` and both `SHA256SUMS` entries for `yamdl_native`, and fails closed without a controlling TTY unless `--allow-plaintext-backup` or `BACKUP_ENC_PASS_FILE` is set. `yadal-debian.yml` publishes immutable auto-incremented `-rN` tags without `--clobber`.

@@ -62,7 +62,7 @@ Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'
 
 ### 2.3 Pre-Body ASGI Middleware Guard
 To protect against unauthenticated resource exhaustion and denial-of-service via large multipart uploads, the application's pre-body middleware inspects incoming requests *prior* to parsing by FastAPI/Starlette:
-- **Strict Size Caps:** Enforces an absolute 20 MB ceiling (`Content-Length <= 20971520`). Oversized requests are rejected immediately with `HTTP 413 Payload Too Large`.
+- **Strict Streaming Size Caps:** Enforces a 20 MB ceiling on multipart uploads and 2 MB on regular `/api/` write requests via both `Content-Length` checks and a streaming ASGI `receive` byte counter (covering chunked requests without `Content-Length`). Oversized requests return `HTTP 413 Payload Too Large`.
 - **Pre-Parsing Authentication Check:** On all non-login multipart endpoints (including `/api/providers/gamdl/auth/import` and `/api/lb/warmup/upload`), the client session token or `X-Pairing-Token` is verified *before* the multipart parser buffers file chunks in memory or disk. Invalid tokens result in an immediate `HTTP 401 Unauthorized` without consuming server I/O.
 
 ---
@@ -116,7 +116,7 @@ When launching external downloader binaries (`yadal`, `yamdl`, `gamdl`), the exe
 - **Per-User Encrypted Proxy:** Users can configure personal HTTP, HTTPS, SOCKS5, or SOCKS5h proxies via the UI. Proxy credentials are encrypted at rest in `yamdl_proxy.enc` and masked in logs (`user:pass@host` becomes `***:***@host`).
 - **Runtime `--token` Argument Limitation:** Upstream `yamdl download` accepts tokens only via command-line arguments. While Daily Discovery redacts tokens in logs, the Linux `/proc/<pid>/cmdline` file exposes process arguments to local users under default kernel permissions.
 - **Mitigation Options:**
-  1. Use the optional `DailyDiscoveryNavidrome-yamdl-native` plugin, which executes downloads entirely in server RAM without invoking the `yamdl` CLI binary.
+  1. Use the optional `DailyDiscoveryNavidrome-yamdl-native` plugin (`v1.3.1`), which keeps tokens and `encraw` decryption in Python RAM without invoking the `yamdl` CLI binary (both for `download_track` and `download_url`). Temporary audio staging uses `.yn_stage_*` under `outdir`, and `ffprobe`/`ffmpeg` run with sanitized env.
   2. Multi-user systems can mount `/proc` with `hidepid=2` or `hidepid=invisible`.
 
 ---
@@ -136,7 +136,7 @@ In Standalone mode, Navidrome SSO is disabled, and the application relies on an 
 
 - **Two-Level File Deletion Guard:** The automated feedback engine will only unlink or move files that are located inside the confirmed `discovery_dir` **and** registered in the SQLite `managed_files` table. Unmanaged user files in the same directory are strictly ignored.
 - **Scoped Library Deduplication:** The global library index is scoped per user and `music_root`. Cross-user linking is disabled by default (`DEDUP_CROSS_USER=0`) to ensure users cannot access or deduce files in another user's private library.
-- **Hardlink-Aware Inode Quotas:** Disk quota calculations deduplicate hardlinked files by `(st_dev, st_ino)` and evaluate only managed files, preventing premature eviction of valid media.
+- **Hardlink-Aware Logical Discovery Quotas:** Quota calculations track `(st_dev, st_ino)` strictly within the managed `discovery_dir` scope and decrement usage when the last managed link in that scope is removed (external hardlinks outside `discovery_dir` do not cause extra eviction). Server-wide ZIP budgets (`zip_part_max_mb`, `zip_max_job_mb`, `zip_max_files_per_job`, `zip_total_budget_mb`, `zip_min_free_mb`) are enforced via an active download watchdog and Admin UI.
 - **Multipart ZIP Archives with Graceful Cleanup:** Large downloads are split into parts (`ZIP_PART_MAX_MB=1800`) using `ZIP_STORED` (preventing CPU exhaustion). Download tickets are issued via secure `HttpOnly; SameSite=Strict` cookies rather than query parameters, and completed parts are cleaned up after a 120-second transfer grace period.
 
 ---
@@ -228,7 +228,7 @@ Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'
 
 ### 2.3 Защитный pre-body ASGI Middleware
 Для предотвращения DoS-атак и исчерпания памяти при отправке объёмных форм middleware выполняет валидацию *до* парсинга тела запроса:
-- **Лимит объёма:** Запросы `multipart/form-data` с телом более 20 МБ немедленно отклоняются кодом `HTTP 413 Payload Too Large`.
+- **Потоковый лимит объёма:** Запросы `multipart/form-data` ограничены 20 МБ, прочие `POST`/`PUT`/`PATCH` к `/api/` — 2 МБ через проверку `Content-Length` и потоковый подсчёт фактически принятых байтов ASGI (защищает и от chunked-запросов без `Content-Length`). Превышение отклоняется с `HTTP 413 Payload Too Large`.
 - **Проверка прав до загрузки:** На всех эндпоинтах загрузки файлов и сессий токены авторизации или одноразовые токены сопряжения проверяются *до* того, как файл начнёт записываться в память или временные каталоги. Неавторизованные запросы отсекаются с `HTTP 401 Unauthorized` без нагрузки на диск.
 
 ---
@@ -269,7 +269,7 @@ state/users/u_<sha256(username)[:24]>/
 ### 3.5 Прокси и особенности Яндекс.Музыки
 - **Персональный зашифрованный прокси:** Пользователь может настроить HTTP/SOCKS5 прокси в веб-панели. Данные шифруются в `yamdl_proxy.enc`, а пароли маскируются в логах.
 - **Особенность CLI yamdl:** Бинарник `yamdl` принимает токен через аргумент `--token`. В Linux параметры запущенных процессов видны в `/proc/<pid>/cmdline`.
-- **Решение:** Для максимальной изоляции используйте плагин `yamdl_native` (выполняет скачивание в памяти процесса Python без вызова внешнего CLI) либо смонтируйте `/proc` с параметром `hidepid=2`.
+- **Решение:** Для максимальной изоляции используйте плагин `yamdl_native` v1.3.1 (токены и расшифровка `encraw` выполняются в памяти Python без вызова внешнего CLI; временные медиафайлы `.yn_stage_*` размещаются на диске в `outdir`, а `ffprobe`/`ffmpeg` запускаются с очищенным окружением) либо смонтируйте `/proc` с параметром `hidepid=2`.
 
 ---
 
@@ -287,7 +287,7 @@ state/users/u_<sha256(username)[:24]>/
 
 - **Двухступенчатая защита от удаления:** Ротатор удаляет или перемещает файлы только внутри подтверждённого каталога `discovery_dir` и только если файл зарегистрирован в таблице `managed_files`. Посторонние файлы пользователя никогда не затрагиваются.
 - **Изоляция библиотек дедупликации:** Индекс библиотеки привязан к конкретному пользователю и папке `music_root`. Кросс-пользовательские ссылки по умолчанию отключены (`DEDUP_CROSS_USER=0`).
-- **Учёт квоты по inodes:** Подсчёт занятого места учитывает уникальные `(st_dev, st_ino)` хардлинков и анализирует только управляемые файлы, исключая ложные срабатывания.
+- **Логическая квота `discovery_dir` по inodes:** Квота учитывает уникальные `(st_dev, st_ino)` строго внутри области управляемых файлов `discovery_dir` и уменьшает счётчик при удалении последней управляемой ссылки в этой области (внешние хардлинки в основной библиотеке не вызывают лишнего удаления). Серверные квоты ZIP (`zip_part_max_mb`, `zip_max_job_mb`, `zip_max_files_per_job`, `zip_total_budget_mb`, `zip_min_free_mb`) контролируются watchdog-потоком и задаются в админке.
 - **Многочастные ZIP и cookie-авторизация:** Большие архивы делятся на части по 1.8 ГБ без сжатия (`ZIP_STORED`). Скачивание защищено одноразовыми `HttpOnly; SameSite=Strict` cookie (токены не светятся в URL и логах Nginx), а завершённые архивы удаляются после 120-секундного таймера.
 
 ---
@@ -318,3 +318,16 @@ state/users/u_<sha256(username)[:24]>/
 - `CapabilityBoundingSet=` (полный сброс привилегий ядра Linux).
 - `UMask=0027`.
 - Запись разрешена строго в папки состояния, логов, `/dev/shm` и подтверждённую музыкальную папку.
+
+
+---
+
+## 8. Additional Security Boundaries & Limitations / Дополнительные границы безопасности
+
+- **Origin & `localStorage` Trust Boundary (EN):** Bearer session tokens are stored in browser `localStorage`. Any other web application hosted on the same origin shares this trust boundary; deploy Daily Discovery on a dedicated subdomain/origin when exposing it to the internet. Portal logout revokes Navidrome tokens locally in `revoked_tokens` until JWT `exp`, clears `_AUTH_CACHE` (`AUTH_CACHE_TTL_SEC=15`), deletes pairing tokens, and clears `dd_zip_*` cookies.
+- **Grants & Account Lifecycle (EN):** Pairing tokens and ZIP download grants are bound to immutable `(user_id, auth_version)`. Password resets, role changes, SSO deactivation, or account deletion bump `auth_version` and reject new transfers with those grants. Legacy `?ticket=` ZIP query parameters are disabled by default (`ZIP_ALLOW_QUERY_TICKET=0`).
+- **Single-Worker Process Model (EN):** Run `uvicorn` strictly with `--workers 1`. `dd-worker` holds an exclusive lock (`state/.web_worker.lock`) to prevent duplicate background workers.
+- **Checksum Verification Scope & Remaining Boundaries (EN):** `SHA256SUMS` verification protects against download corruption and transport mismatch, but does not replace upstream source trust. Automated `yadal` Linux builds publish immutable auto-incremented `-rN` release tags without `--clobber`. When `YAMDL_BACKEND="auto"`, a fallback to `yamdl` CLI uses a single `--format flac|mp3` and passes `--token` in `/proc` (set `YAMDL_BACKEND="native"` for strict isolation). In `full` mode, deleting and recreating a Navidrome user with the exact same `username` maps to the prior `users` row. `requirements.txt` uses `>=` lower bounds monitored weekly via `pip-audit`.
+- **Job File Identity Guard (EN):** `job_files` stores `(dev_id, inode, size_bytes, mtime_ns, sha256_prefix)` and verifies files with `O_NOFOLLOW` before unlinking. `gamdl` isolates all download modes in private `.gamdl_stage_*` directories.
+- **Backups & Maintenance Lock (EN):** Without a controlling TTY, `install.sh` refuses to create plaintext backups unless `--allow-plaintext-backup` or `BACKUP_ENC_PASS_FILE` is explicitly provided. Updates and restores hold an exclusive `flock` on `/var/lock/daily_discovery_maint.lock` (shared `LOCK_SH` respected by `daily_discovery.py`, `mb_prefetch.py`, and `dd-worker`).
+- **Дополнительно (RU):** Токен сессии хранится в `localStorage`, поэтому для интернет-доступа рекомендуется отдельный домен/поддомен (origin). Выход из портала отзывает Navidrome JWT в `revoked_tokens`, очищает `_AUTH_CACHE` (`15s`), pairing-токены и `dd_zip_*` cookies. Все grants привязаны к `(user_id, auth_version)`, параметр `?ticket=` для ZIP выключен по умолчанию. Запуск `uvicorn` поддерживается строго с `--workers 1`. Проверка `SHA256SUMS` защищает от порчи/подмены передачи, но не заменяет доверие к upstream-источнику; релизы `yadal` выпускаются с неизменяемыми тегами `-rN` без `--clobber`. При `YAMDL_BACKEND="auto"` аварийный откат к CLI `yamdl` использует единый `--format flac|mp3` и передаёт `--token` в `/proc` (для строгой изоляции используйте `YAMDL_BACKEND="native"`). В режиме `full` удаление и повторное создание пользователя Navidrome с тем же именем привязывается к прежней строке `users`. В `requirements.txt` заданы открытые нижние границы `>=`, контролируемые еженедельной проверкой `pip-audit` в CI.

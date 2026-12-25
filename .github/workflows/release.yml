@@ -1,0 +1,67 @@
+name: Build, Verify and Release Daily Discovery
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install verification dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify Python and Shell syntax
+        run: |
+          python -m py_compile daily_discovery.py mb_prefetch.py web_panel.py discovery_modules/*.py discovery_modules/*/*.py
+          bash -n install.sh
+
+      - name: Package release archives and generate SHA256SUMS
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
+            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v2.1.4")"
+          fi
+          ARCHIVE_BASE="DailyDiscoveryNavidrome-${TAG_NAME}"
+
+          # Cleanly export tracking files using git archive into package directory
+          mkdir -p "$ARCHIVE_BASE"
+          git archive HEAD | tar -x -C "$ARCHIVE_BASE"
+
+          tar -czf "${ARCHIVE_BASE}.tar.gz" "$ARCHIVE_BASE"
+          zip -rq "${ARCHIVE_BASE}.zip" "$ARCHIVE_BASE"
+          rm -rf "$ARCHIVE_BASE"
+
+          sha256sum "${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}.zip" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
+            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v2.1.4")"
+          fi
+          ARCHIVE_BASE="DailyDiscoveryNavidrome-${TAG_NAME}"
+          gh release create "$TAG_NAME" \
+            "${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}.zip" SHA256SUMS \
+            --title "Daily Discovery ${TAG_NAME}" \
+            --generate-notes
