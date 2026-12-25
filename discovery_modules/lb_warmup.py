@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from discovery_modules.config import env_str
-from discovery_modules.db import db_tx, get_conn, get_user, init_db
+from discovery_modules.db import db_tx, get_conn, get_user, init_db, resolve_user_id
 from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import normalize_text, redact_secrets
 
@@ -173,9 +173,14 @@ def fetch_navidrome_favorites(username: str) -> list[dict]:
         ("u", username), ("t", u["nd_token"]), ("s", u["nd_salt"]),
         ("v", "1.16.1"), ("c", "daily_discovery_warmup"), ("f", "json"),
     ])
-    url = f"{nd_url}/rest/getStarred2?{params}"
+    req = urllib.request.Request(
+        f"{nd_url}/rest/getStarred2",
+        data=params.encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
     try:
-        with urllib.request.urlopen(url, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
         raise RuntimeError(f"Navidrome getStarred2 failed: {redact_secrets(str(exc), [u['nd_token'], u['nd_salt']])}")
@@ -316,6 +321,8 @@ def enqueue_warmup_job(username: str, source: str, items: list[dict]) -> dict:
     u = get_user(username)
     if not u or not u.get("lb_token"):
         raise PermissionError("ListenBrainz token is required. Save it in your Profile first.")
+    uid = str(u["user_id"])
+    snap_name = str(u["username"])
     clean = deduplicate_items(items)
     if not clean:
         raise ValueError("No valid 'Artist - Title' tracks found.")
@@ -325,8 +332,8 @@ def enqueue_warmup_job(username: str, source: str, items: list[dict]) -> dict:
     try:
         with db_tx() as tx:
             active = tx.execute(
-                "SELECT job_id FROM lb_warmup_jobs WHERE username=? AND status IN ('queued', 'running') LIMIT 1",
-                (username,),
+                "SELECT job_id FROM lb_warmup_jobs WHERE user_id=? AND status IN ('queued', 'running') LIMIT 1",
+                (uid,),
             ).fetchone()
             if active:
                 raise RuntimeError(f"A ListenBrainz warm-up job is already active ({active['job_id']}).")
@@ -337,10 +344,10 @@ def enqueue_warmup_job(username: str, source: str, items: list[dict]) -> dict:
                 raise RuntimeError(f"ListenBrainz warm-up queue is full (limit: {MAX_WARMUP_QUEUE_TOTAL}).")
             tx.execute(
                 """
-                INSERT INTO lb_warmup_jobs(job_id, username, source, status, total_items, created_at)
-                VALUES (?, ?, ?, 'queued', ?, ?)
+                INSERT INTO lb_warmup_jobs(job_id, user_id, username, source, status, total_items, created_at)
+                VALUES (?, ?, ?, ?, 'queued', ?, ?)
                 """,
-                (job_id, username, src_clean, len(clean), now),
+                (job_id, uid, snap_name, src_clean, len(clean), now),
             )
             tx.executemany(
                 """
@@ -370,6 +377,7 @@ def _format_job_row(r) -> dict:
     pct = round((proc / total) * 100.0, 1) if total > 0 else (100.0 if r["status"] == "done" else 0.0)
     return {
         "job_id": str(r["job_id"]),
+        "user_id": str(r["user_id"]),
         "username": str(r["username"]),
         "job_type": "lb_warmup",
         "source": str(r["source"]),
@@ -393,9 +401,12 @@ def list_warmup_jobs(username: str | None = None, limit: int = 15) -> list[dict]
     conn = get_conn()
     try:
         if username:
+            uid = resolve_user_id(username, conn=conn)
+            if not uid:
+                return []
             rows = conn.execute(
-                "SELECT * FROM lb_warmup_jobs WHERE username=? ORDER BY created_at DESC LIMIT ?",
-                (username, limit),
+                "SELECT * FROM lb_warmup_jobs WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+                (uid, limit),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -409,10 +420,11 @@ def list_warmup_jobs(username: str | None = None, limit: int = 15) -> list[dict]
 
 def cancel_warmup_job(job_id: str, username: str, *, is_admin: bool = False) -> bool:
     with db_tx() as conn:
-        row = conn.execute("SELECT username, status FROM lb_warmup_jobs WHERE job_id=?", (job_id,)).fetchone()
+        uid = resolve_user_id(username, conn=conn)
+        row = conn.execute("SELECT user_id, status FROM lb_warmup_jobs WHERE job_id=?", (job_id,)).fetchone()
         if not row:
             return False
-        if str(row["username"]) != username and not is_admin:
+        if (not uid or str(row["user_id"]) != uid) and not is_admin:
             raise PermissionError("Cannot cancel another user's warm-up job.")
         if row["status"] not in ("queued", "running"):
             return False
@@ -520,9 +532,10 @@ def _warmup_loop() -> None:
                 continue
 
             job_id = str(job["job_id"])
+            job_uid = str(job["user_id"])
             username = str(job["username"])
             try:
-                u = get_user(username)
+                u = get_user(job_uid)
                 lb_token = (u.get("lb_token") or "") if u else ""
                 if not lb_token:
                     with db_tx() as tx:
@@ -562,6 +575,9 @@ def _warmup_loop() -> None:
                         payload_items.append({"listened_at": max(1, base_ts - ts_cursor * 240), "track_metadata": meta})
                         ids.append(int(r["id"]))
 
+                    if _is_cancelled(job_id):
+                        log_msg(f"[LB-WARMUP {job_id}] Cancelled before submitting batch", user=username)
+                        break
                     ok, wait_sec, err_msg = _submit_lb_batch(lb_token, payload_items)
                     last_label = f"{rows[-1]['artist']} - {rows[-1]['title']}"[:120]
                     placeholders = ",".join("?" for _ in ids)
@@ -601,12 +617,18 @@ def _warmup_loop() -> None:
                         final_st = "partial_error"
                     else:
                         final_st = "done"
+                    updated = 0
                     with db_tx() as tx:
-                        tx.execute(
-                            "UPDATE lb_warmup_jobs SET status=?, finished_at=?, error=CASE WHEN ?='' THEN error ELSE ? END WHERE job_id=?",
+                        cur = tx.execute(
+                            "UPDATE lb_warmup_jobs SET status=?, finished_at=?, error=CASE WHEN ?='' THEN error ELSE ? END "
+                            "WHERE job_id=? AND status='running'",
                             (final_st, time.time(), fatal_err, fatal_err, job_id),
                         )
-                    log_msg(f"[LB-WARMUP {job_id}] Finished ({final_st}, ok={sub_cnt}, failed={fail_cnt})", user=username)
+                        updated = int(cur.rowcount or 0)
+                    if updated:
+                        log_msg(f"[LB-WARMUP {job_id}] Finished ({final_st}, ok={sub_cnt}, failed={fail_cnt})", user=username)
+                    else:
+                        log_msg(f"[LB-WARMUP {job_id}] Cancelled before final status write (submitted={sub_cnt})", user=username)
             except Exception as job_exc:
                 safe_msg = redact_secrets(str(job_exc))[:180]
                 log_msg(f"[LB-WARMUP {job_id}] Job error: {safe_msg}", level="ERROR", user=username)

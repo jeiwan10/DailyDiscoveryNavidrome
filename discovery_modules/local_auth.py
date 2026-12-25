@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Local authentication & standalone mode helpers (scrypt + SHA-256 opaque sessions)."""
+"""Local authentication & standalone mode helpers (v3 user_id PK/FK, scrypt + SHA-256 sessions)."""
 import base64
 import contextlib
 import hashlib
 import hmac
 import re
 import secrets
+import shutil
 import time
 from pathlib import Path
 
@@ -15,12 +16,13 @@ from discovery_modules.db import (
     ensure_user,
     get_conn,
     get_user_storage,
+    resolve_user_id,
     upsert_user_storage,
 )
 from discovery_modules.security import (
-    get_user_state_dir,
-    read_encrypted_bytes,
-    write_encrypted_bytes,
+    get_user_state_dir_by_id,
+    read_encrypted_bytes_v3,
+    write_encrypted_bytes_v3,
 )
 
 SCRYPT_N = max(16384, min(262144, env_int("LOCAL_SCRYPT_N", 32768)))
@@ -61,12 +63,6 @@ def validate_password_strength(password: str) -> tuple[bool, str]:
 def _scrypt_maxmem(n: int, r: int, p: int) -> int:
     needed = 128 * max(1, int(n)) * max(1, int(r)) * max(1, int(p))
     return max(64 * 1024 * 1024, min(256 * 1024 * 1024, needed * 2))
-
-
-def _ensure_local_auth_version_col(conn) -> None:
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(local_auth)").fetchall()}
-    if "auth_version" not in cols:
-        conn.execute("ALTER TABLE local_auth ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1;")
 
 
 def hash_password(password: str) -> str:
@@ -141,8 +137,7 @@ def upsert_local_user(
         raise ValueError(err_u)
     now = time.time()
     with db_tx() as conn:
-        _ensure_local_auth_version_col(conn)
-        row = conn.execute("SELECT * FROM local_auth WHERE username=?", (u,)).fetchone()
+        row = conn.execute("SELECT * FROM local_auth WHERE username=? COLLATE NOCASE", (u,)).fetchone()
         if not row:
             if single_admin_mode:
                 cnt_row = conn.execute("SELECT COUNT(*) AS c FROM local_auth").fetchone()
@@ -157,15 +152,17 @@ def upsert_local_user(
             pw_hash = hash_password(password)
             adm_int = 1 if is_admin else 0
             mc_int = 1 if must_change else 0
+            u_row = ensure_user(u, is_admin=bool(adm_int), sso_enabled=True, conn=conn)
+            uid = str(u_row["user_id"])
             conn.execute(
                 """
-                INSERT INTO local_auth(username, password_hash, is_admin, must_change, auth_version, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO local_auth(user_id, username, password_hash, is_admin, must_change, auth_version, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (u, pw_hash, adm_int, mc_int, now, now),
+                (uid, u, pw_hash, adm_int, mc_int, now, now),
             )
-            ensure_user(u, is_admin=bool(adm_int), sso_enabled=True, conn=conn)
         else:
+            uid = str(row["user_id"])
             revoke_sessions = False
             updates = ["updated_at=?"]
             params: list[object] = [now]
@@ -179,8 +176,8 @@ def upsert_local_user(
             if is_admin is not None:
                 if not is_admin and int(row["is_admin"]) == 1:
                     other_adm = conn.execute(
-                        "SELECT COUNT(*) AS c FROM local_auth WHERE is_admin=1 AND username != ?",
-                        (u,),
+                        "SELECT COUNT(*) AS c FROM local_auth WHERE is_admin=1 AND user_id != ?",
+                        (uid,),
                     ).fetchone()
                     if not other_adm or int(other_adm["c"]) == 0:
                         raise ValueError("Cannot demote the last local administrator account.")
@@ -193,21 +190,23 @@ def upsert_local_user(
                 params.append(1 if must_change else 0)
             if revoke_sessions:
                 updates.append("auth_version=auth_version+1")
-            params.append(u)
-            conn.execute(f"UPDATE local_auth SET {', '.join(updates)} WHERE username=?", params)
+            params.append(uid)
+            conn.execute(f"UPDATE local_auth SET {', '.join(updates)} WHERE user_id=?", params)
             if revoke_sessions:
-                conn.execute("DELETE FROM local_sessions WHERE username=?", (u,))
-            ensure_user(u, is_admin=is_admin, sso_enabled=True, conn=conn)
+                conn.execute("DELETE FROM local_sessions WHERE user_id=?", (uid,))
+            ensure_user(u, user_id=uid, is_admin=is_admin, sso_enabled=True, conn=conn)
 
 
 def list_local_users() -> list[dict]:
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT username, is_admin, must_change, created_at, updated_at FROM local_auth ORDER BY is_admin DESC, username ASC"
+            "SELECT user_id, username, is_admin, must_change, created_at, updated_at "
+            "FROM local_auth ORDER BY is_admin DESC, username ASC"
         ).fetchall()
         return [
             {
+                "user_id": str(r["user_id"]),
                 "username": str(r["username"]),
                 "is_admin": bool(r["is_admin"]),
                 "must_change": bool(r["must_change"]),
@@ -231,29 +230,34 @@ def get_primary_local_admin() -> str:
         conn.close()
 
 
-def delete_local_user(username: str, *, purge_data: bool = False) -> bool:
-    import shutil
-    u = username.strip()
+def delete_local_user(identifier: str, *, purge_data: bool = False) -> bool:
+    conn = get_conn()
+    try:
+        uid = resolve_user_id(identifier, conn=conn)
+    finally:
+        conn.close()
+    if not uid:
+        return False
     with db_tx() as conn:
-        row = conn.execute("SELECT is_admin FROM local_auth WHERE username=?", (u,)).fetchone()
+        row = conn.execute("SELECT is_admin FROM local_auth WHERE user_id=?", (uid,)).fetchone()
         if not row:
             return False
         if int(row["is_admin"]) == 1:
             other_adm = conn.execute(
-                "SELECT COUNT(*) AS c FROM local_auth WHERE is_admin=1 AND username != ?",
-                (u,),
+                "SELECT COUNT(*) AS c FROM local_auth WHERE is_admin=1 AND user_id != ?",
+                (uid,),
             ).fetchone()
             if not other_adm or int(other_adm["c"]) == 0:
                 raise ValueError("Cannot delete the last local administrator account.")
-        conn.execute("DELETE FROM local_sessions WHERE username=?", (u,))
-        cur = conn.execute("DELETE FROM local_auth WHERE username=?", (u,))
+        conn.execute("DELETE FROM local_sessions WHERE user_id=?", (uid,))
+        cur = conn.execute("DELETE FROM local_auth WHERE user_id=?", (uid,))
         if purge_data:
-            conn.execute("DELETE FROM jobs_queue WHERE username=?", (u,))
-            conn.execute("DELETE FROM lb_warmup_jobs WHERE username=?", (u,))
-            conn.execute("DELETE FROM users WHERE username=?", (u,))
+            conn.execute("DELETE FROM jobs_queue WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM lb_warmup_jobs WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM users WHERE user_id=?", (uid,))
     if purge_data:
         with contextlib.suppress(OSError):
-            udir = get_user_state_dir(u)
+            udir = get_user_state_dir_by_id(uid)
             if udir.is_dir():
                 shutil.rmtree(udir, ignore_errors=True)
     return bool(cur.rowcount)
@@ -265,7 +269,7 @@ def authenticate_local_user(username: str, password: str) -> dict | None:
         return None
     conn = get_conn()
     try:
-        row = conn.execute("SELECT * FROM local_auth WHERE username=?", (u,)).fetchone()
+        row = conn.execute("SELECT * FROM local_auth WHERE username=? COLLATE NOCASE", (u,)).fetchone()
     finally:
         conn.close()
     if not row:
@@ -278,21 +282,20 @@ def authenticate_local_user(username: str, password: str) -> dict | None:
         with contextlib.suppress(Exception):
             with db_tx() as wconn:
                 wconn.execute(
-                    "UPDATE local_auth SET password_hash=?, updated_at=? WHERE username=?",
-                    (hash_password(password), time.time(), str(row["username"])),
+                    "UPDATE local_auth SET password_hash=?, updated_at=? WHERE user_id=?",
+                    (hash_password(password), time.time(), str(row["user_id"])),
                 )
-    row_keys = row.keys() if hasattr(row, "keys") else ()
-    av = int(row["auth_version"]) if "auth_version" in row_keys and row["auth_version"] is not None else 1
     return {
+        "user_id": str(row["user_id"]),
         "username": str(row["username"]),
         "is_admin": bool(row["is_admin"]),
         "must_change": bool(row["must_change"]),
-        "auth_version": av,
+        "auth_version": int(row["auth_version"] or 1),
     }
 
 
 def create_local_session(
-    username: str,
+    identifier: str,
     user_agent: str = "",
     *,
     expected_auth_version: int | None = None,
@@ -304,18 +307,20 @@ def create_local_session(
     tok_hash = _hash_token(raw_token)
     ua = (user_agent or "")[:200]
     with db_tx() as conn:
-        _ensure_local_auth_version_col(conn)
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            raise PermissionError("Local account not found.")
         if expected_auth_version is not None:
-            arow = conn.execute("SELECT auth_version FROM local_auth WHERE username=?", (username,)).fetchone()
+            arow = conn.execute("SELECT auth_version FROM local_auth WHERE user_id=?", (uid,)).fetchone()
             if not arow or int(arow["auth_version"] or 1) != int(expected_auth_version):
                 raise PermissionError("Credentials were updated during sign-in; please retry.")
         conn.execute("DELETE FROM local_sessions WHERE expires_at <= ?", (now,))
         conn.execute(
             """
-            INSERT INTO local_sessions(token_hash, username, created_at, expires_at, last_seen_at, user_agent)
+            INSERT INTO local_sessions(token_hash, user_id, created_at, expires_at, last_seen_at, user_agent)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (tok_hash, username, now, exp, now, ua),
+            (tok_hash, uid, now, exp, now, ua),
         )
     return raw_token, exp
 
@@ -330,9 +335,9 @@ def verify_local_session(raw_token: str) -> dict | None:
     try:
         row = conn.execute(
             """
-            SELECT s.username, s.expires_at, s.last_seen_at, a.is_admin, a.must_change
+            SELECT s.user_id, s.expires_at, s.last_seen_at, a.username, a.is_admin, a.must_change
             FROM local_sessions s
-            JOIN local_auth a ON a.username = s.username
+            JOIN local_auth a ON a.user_id = s.user_id
             WHERE s.token_hash=? AND s.expires_at > ?
             """,
             (tok_hash, now),
@@ -346,6 +351,7 @@ def verify_local_session(raw_token: str) -> dict | None:
             with db_tx() as wconn:
                 wconn.execute("UPDATE local_sessions SET last_seen_at=? WHERE token_hash=?", (now, tok_hash))
     return {
+        "user_id": str(row["user_id"]),
         "username": str(row["username"]),
         "is_admin": bool(row["is_admin"]),
         "must_change": bool(row["must_change"]),
@@ -361,17 +367,20 @@ def revoke_local_session(raw_token: str) -> None:
         conn.execute("DELETE FROM local_sessions WHERE token_hash=?", (_hash_token(tok),))
 
 
-def revoke_all_local_sessions(username: str | None = None, *, except_token: str = "") -> None:
+def revoke_all_local_sessions(identifier: str | None = None, *, except_token: str = "") -> None:
     keep_hash = _hash_token(except_token) if except_token else ""
     with db_tx() as conn:
-        if username:
+        if identifier:
+            uid = resolve_user_id(identifier, conn=conn)
+            if not uid:
+                return
             if keep_hash:
                 conn.execute(
-                    "DELETE FROM local_sessions WHERE username=? AND token_hash != ?",
-                    (username, keep_hash),
+                    "DELETE FROM local_sessions WHERE user_id=? AND token_hash != ?",
+                    (uid, keep_hash),
                 )
             else:
-                conn.execute("DELETE FROM local_sessions WHERE username=?", (username,))
+                conn.execute("DELETE FROM local_sessions WHERE user_id=?", (uid,))
         else:
             conn.execute("DELETE FROM local_sessions")
 
@@ -383,22 +392,21 @@ def disable_local_auth() -> None:
         conn.execute("DELETE FROM local_auth")
 
 
-def migrate_user_identity(old_username: str, new_username: str) -> dict:
-    """
-    Copies storage configuration, UI preferences, and re-encrypts per-user
-    downloader sessions from old_username (HKDF salt=old) to new_username (HKDF salt=new).
-    Does NOT delete old files/rows so rollback remains possible.
-    """
-    old_u = (old_username or "").strip()
+def migrate_user_identity(old_identifier: str, new_username: str) -> dict:
+    old_id = resolve_user_id(old_identifier)
     new_u = (new_username or "").strip()
-    if not old_u or not new_u or old_u == new_u:
-        return {"migrated": False, "reason": "same_or_empty_user", "files": []}
+    if not old_id or not new_u:
+        return {"migrated": False, "reason": "missing_user", "files": []}
 
-    old_st = get_user_storage(old_u)
-    ensure_user(new_u, is_admin=True, sso_enabled=True)
+    new_id = resolve_user_id(new_u)
+    if not new_id or new_id == old_id:
+        ensure_user(new_u, user_id=old_id, is_admin=True, sso_enabled=True)
+        return {"migrated": True, "old_user_id": old_id, "new_user_id": old_id, "files": []}
+
+    old_st = get_user_storage(old_id)
     if old_st:
         upsert_user_storage(
-            new_u,
+            new_id,
             music_root=old_st.get("music_root", ""),
             discovery_dir=old_st.get("discovery_dir", ""),
             various_dir=old_st.get("various_dir", ""),
@@ -412,11 +420,10 @@ def migrate_user_identity(old_username: str, new_username: str) -> dict:
             nc_path_various_albums=old_st.get("nc_path_various_albums", ""),
             dirs_confirmed=int(old_st.get("dirs_confirmed") or 0),
         )
-
     with db_tx() as conn:
         old_row = conn.execute(
-            "SELECT ui_lang, ui_theme, quota_gb, provider_priority_json FROM users WHERE username=?",
-            (old_u,),
+            "SELECT ui_lang, ui_theme, quota_gb, provider_priority_json FROM users WHERE user_id=?",
+            (old_id,),
         ).fetchone()
         if old_row:
             conn.execute(
@@ -426,29 +433,26 @@ def migrate_user_identity(old_username: str, new_username: str) -> dict:
                     ui_theme=CASE WHEN ui_theme='' THEN ? ELSE ui_theme END,
                     quota_gb=?,
                     provider_priority_json=?
-                WHERE username=?
+                WHERE user_id=?
                 """,
                 (
                     str(old_row["ui_lang"] or ""),
                     str(old_row["ui_theme"] or ""),
                     float(old_row["quota_gb"] if old_row["quota_gb"] is not None else 5.0),
                     str(old_row["provider_priority_json"] or '["yadal","yamdl","gamdl"]'),
-                    new_u,
+                    new_id,
                 ),
             )
-
-    old_dir: Path = get_user_state_dir(old_u)
-    new_dir: Path = get_user_state_dir(new_u)
+    old_dir: Path = get_user_state_dir_by_id(old_id)
+    new_dir: Path = get_user_state_dir_by_id(new_id)
     migrated_files: list[str] = []
-    for fname in ("yadal_session.enc", "yamdl_token.enc", "gamdl_auth.enc"):
+    for fname in ("yadal_session.enc", "yamdl_token.enc", "yamdl_proxy.enc", "gamdl_auth.enc"):
         src = old_dir / fname
         if not src.is_file():
             continue
-        plain = read_encrypted_bytes(src, username=old_u)
+        plain = read_encrypted_bytes_v3(src, user_id=old_id)
         if not plain:
             continue
-        dst = new_dir / fname
-        write_encrypted_bytes(dst, plain, username=new_u)
+        write_encrypted_bytes_v3(new_dir / fname, plain, user_id=new_id)
         migrated_files.append(fname)
-
-    return {"migrated": True, "old_user": old_u, "new_user": new_u, "files": migrated_files}
+    return {"migrated": True, "old_user_id": old_id, "new_user_id": new_id, "files": migrated_files}

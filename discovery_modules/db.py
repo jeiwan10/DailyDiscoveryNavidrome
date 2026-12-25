@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import contextlib
+import errno
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -16,16 +18,53 @@ from discovery_modules.config import DB_FILE, SCRIPT_DIR, STATE_DIR, env_float, 
 from discovery_modules.logger import log_msg
 from discovery_modules.security import (
     decrypt_secret,
+    decrypt_user_secret,
     encrypt_secret,
-    get_user_state_dir,
-    legacy_safe_username,
-    write_encrypted_bytes,
+    encrypt_user_secret,
+    ensure_master_key_sentinel,
+    get_user_state_dir_by_id,
+    is_valid_user_id,
+    write_encrypted_bytes_v3,
 )
 
+SCHEMA_VERSION = 3
+_UNSET = object()
 
-def get_conn() -> sqlite3.Connection:
-    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_FILE), timeout=30.0, isolation_level=None)
+OK_TERMINAL_JOB_STATUSES = (
+    "done",
+    "downloaded",
+    "done_no_tracks",
+    "skipped_lock_busy",
+    "skipped_busy",
+)
+
+ERR_TERMINAL_JOB_STATUSES = (
+    "error",
+    "partial_error",
+    "done_partial_error",
+    "done_scan_failed",
+    "awaiting_lossy_confirm",
+    "cancelled",
+    "expired",
+    "interrupted",
+)
+
+TERMINAL_JOB_STATUSES = OK_TERMINAL_JOB_STATUSES + ERR_TERMINAL_JOB_STATUSES
+
+
+class LegacySchemaError(RuntimeError):
+    """Raised when a pre-v3 username-keyed database is opened without running migrate_v3."""
+
+
+def get_nd_instance_key(navidrome_url: str = "") -> str:
+    url = (navidrome_url or env_str("NAVIDROME_URL", "http://127.0.0.1:4533")).strip().rstrip("/").lower()
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+
+
+def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
+    target = Path(db_path) if db_path is not None else DB_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -34,8 +73,8 @@ def get_conn() -> sqlite3.Connection:
 
 
 @contextlib.contextmanager
-def db_tx() -> Iterator[sqlite3.Connection]:
-    conn = get_conn()
+def db_tx(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    conn = get_conn(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE;")
         yield conn
@@ -48,268 +87,307 @@ def db_tx() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def detect_db_schema_version(db_path: Path | None = None) -> int:
+    target = Path(db_path) if db_path is not None else DB_FILE
+    if not target.is_file() or target.stat().st_size == 0:
+        return 0
+    conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=5.0)
+    try:
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if not tables:
+            return 0
+        if "app_settings" in tables:
+            row = conn.execute("SELECT value FROM app_settings WHERE key='schema_version'").fetchone()
+            if row and str(row[0]).strip().isdigit():
+                return int(str(row[0]).strip())
+        if "users" in tables:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            pk_cols = [str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall() if int(r[5] or 0) > 0]
+            if pk_cols == ["user_id"]:
+                return 3
+            if "username" in cols:
+                return 2
+        return 1
+    finally:
+        conn.close()
+
+
+def is_legacy_v2_db(db_path: Path | None = None) -> bool:
+    ver = detect_db_schema_version(db_path)
+    return 0 < ver < SCHEMA_VERSION
+
+
+def create_v3_schema(conn: sqlite3.Connection) -> None:
+    """Single source of truth for schema_version = 3 DDL (used by init_db and migrate_v3)."""
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            user_id TEXT PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            nd_instance_key TEXT NOT NULL DEFAULT '',
+            nd_external_id TEXT NOT NULL DEFAULT '',
+            auth_version INTEGER NOT NULL DEFAULT 1,
+            is_admin INTEGER NOT NULL DEFAULT 0,
+            sso_enabled INTEGER NOT NULL DEFAULT 0,
+            sso_explicitly_blocked INTEGER NOT NULL DEFAULT 0,
+            service_active INTEGER NOT NULL DEFAULT 1,
+            lb_user TEXT NOT NULL DEFAULT '',
+            lb_token_enc TEXT NOT NULL DEFAULT '',
+            nd_token_enc TEXT NOT NULL DEFAULT '',
+            nd_salt_enc TEXT NOT NULL DEFAULT '',
+            quota_gb REAL NOT NULL DEFAULT 5.0,
+            provider_priority_json TEXT NOT NULL DEFAULT '["yadal","yamdl","gamdl"]',
+            weekly_playlists_enabled INTEGER NOT NULL DEFAULT 1,
+            weekly_download_missing INTEGER NOT NULL DEFAULT 1,
+            yamdl_lossy_policy TEXT NOT NULL DEFAULT 'auto',
+            ui_lang TEXT NOT NULL DEFAULT '',
+            ui_theme TEXT NOT NULL DEFAULT '',
+            pl_total_tracks INTEGER,
+            pl_max_per_artist INTEGER,
+            pl_local_pct INTEGER,
+            last_run_at REAL NOT NULL DEFAULT 0.0,
+            last_run_status TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_nd_identity
+            ON users(nd_instance_key, nd_external_id)
+            WHERE nd_instance_key != '' AND nd_external_id != '';
+
+        CREATE TABLE IF NOT EXISTS user_storage (
+            user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+            music_root TEXT NOT NULL DEFAULT '',
+            discovery_dir TEXT NOT NULL DEFAULT '',
+            various_dir TEXT NOT NULL DEFAULT '',
+            various_albums_dir TEXT NOT NULL DEFAULT '',
+            nextcloud_enabled INTEGER NOT NULL DEFAULT 0,
+            nc_occ_cmd TEXT NOT NULL DEFAULT '',
+            nc_occ_profile TEXT NOT NULL DEFAULT '',
+            nc_path_music TEXT NOT NULL DEFAULT '',
+            nc_path_discovery TEXT NOT NULL DEFAULT '',
+            nc_path_various TEXT NOT NULL DEFAULT '',
+            nc_path_various_albums TEXT NOT NULL DEFAULT '',
+            dirs_confirmed INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0.0
+        );
+
+        CREATE TABLE IF NOT EXISTS mb_cache (
+            mbid TEXT PRIMARY KEY,
+            artist TEXT NOT NULL,
+            title TEXT NOT NULL,
+            isrcs_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL DEFAULT 0.0
+        );
+
+        CREATE TABLE IF NOT EXISTS apple_isrc_cache (
+            isrc TEXT NOT NULL,
+            storefront TEXT NOT NULL DEFAULT '',
+            song_id TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL,
+            artist TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            album TEXT NOT NULL DEFAULT '',
+            audio_traits_json TEXT NOT NULL DEFAULT '[]',
+            release_date TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL DEFAULT 0.0,
+            expires_at REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (isrc, storefront)
+        );
+        CREATE INDEX IF NOT EXISTS idx_apple_isrc_exp ON apple_isrc_cache(expires_at);
+
+        CREATE TABLE IF NOT EXISTS mb_retry_queue (
+            mbid TEXT PRIMARY KEY,
+            retry_after REAL NOT NULL DEFAULT 0.0,
+            retry_streak INTEGER NOT NULL DEFAULT 0,
+            added_at REAL NOT NULL DEFAULT 0.0
+        );
+
+        CREATE TABLE IF NOT EXISTS playlist_state (
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            slot_name TEXT NOT NULL,
+            playlist_id TEXT NOT NULL DEFAULT '',
+            last_updated REAL NOT NULL DEFAULT 0.0,
+            track_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, slot_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS blacklist (
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            norm TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT 'not_in_catalog',
+            expires_at REAL NOT NULL DEFAULT 0.0,
+            created_at REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (user_id, norm)
+        );
+
+        CREATE TABLE IF NOT EXISTS managed_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            file_path TEXT NOT NULL UNIQUE,
+            target_path TEXT NOT NULL DEFAULT '',
+            norm TEXT NOT NULL DEFAULT '',
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            source_provider TEXT NOT NULL DEFAULT '',
+            dev_id INTEGER NOT NULL DEFAULT 0,
+            inode INTEGER NOT NULL DEFAULT 0,
+            mtime_ns INTEGER NOT NULL DEFAULT 0,
+            sha256_prefix TEXT NOT NULL DEFAULT '',
+            symlink_target TEXT NOT NULL DEFAULT '',
+            generation INTEGER NOT NULL DEFAULT 1,
+            identity_status TEXT NOT NULL DEFAULT 'verified',
+            created_at REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE INDEX IF NOT EXISTS idx_managed_user ON managed_files(user_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS global_library_index (
+            norm TEXT NOT NULL,
+            artist_norm TEXT NOT NULL DEFAULT '',
+            file_path TEXT NOT NULL PRIMARY KEY,
+            dev_id INTEGER NOT NULL DEFAULT 0,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0.0,
+            user_id TEXT NOT NULL DEFAULT '',
+            music_root TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_global_norm ON global_library_index(norm);
+        CREATE INDEX IF NOT EXISTS idx_global_user_norm ON global_library_index(user_id, norm);
+
+        CREATE TABLE IF NOT EXISTS jobs_queue (
+            job_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT '',
+            username TEXT NOT NULL DEFAULT '',
+            job_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'queued',
+            created_at REAL NOT NULL DEFAULT 0.0,
+            started_at REAL NOT NULL DEFAULT 0.0,
+            finished_at REAL NOT NULL DEFAULT 0.0,
+            result_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT NOT NULL DEFAULT '',
+            progress_pct REAL NOT NULL DEFAULT 0.0,
+            progress_stage TEXT NOT NULL DEFAULT '',
+            progress_detail TEXT NOT NULL DEFAULT '',
+            cancel_requested INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs_queue(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs_queue(user_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS job_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            user_id TEXT NOT NULL DEFAULT '',
+            file_path TEXT NOT NULL,
+            dev_id INTEGER NOT NULL DEFAULT 0,
+            inode INTEGER NOT NULL DEFAULT 0,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            mtime_ns INTEGER NOT NULL DEFAULT 0,
+            sha256_prefix TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'present',
+            created_at REAL NOT NULL DEFAULT 0.0,
+            UNIQUE(job_id, file_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_job_files_job ON job_files(job_id);
+
+        CREATE TABLE IF NOT EXISTS local_auth (
+            user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            is_admin INTEGER NOT NULL DEFAULT 0,
+            must_change INTEGER NOT NULL DEFAULT 0,
+            auth_version INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL DEFAULT 0.0,
+            updated_at REAL NOT NULL DEFAULT 0.0
+        );
+
+        CREATE TABLE IF NOT EXISTS local_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES local_auth(user_id) ON DELETE CASCADE,
+            created_at REAL NOT NULL DEFAULT 0.0,
+            expires_at REAL NOT NULL DEFAULT 0.0,
+            last_seen_at REAL NOT NULL DEFAULT 0.0,
+            user_agent TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_local_sess_exp ON local_sessions(expires_at);
+
+        CREATE TABLE IF NOT EXISTS lb_warmup_jobs (
+            job_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT '',
+            username TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'text',
+            status TEXT NOT NULL DEFAULT 'queued',
+            total_items INTEGER NOT NULL DEFAULT 0,
+            processed_items INTEGER NOT NULL DEFAULT 0,
+            submitted_items INTEGER NOT NULL DEFAULT 0,
+            skipped_items INTEGER NOT NULL DEFAULT 0,
+            failed_items INTEGER NOT NULL DEFAULT 0,
+            current_item TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL DEFAULT 0.0,
+            started_at REAL NOT NULL DEFAULT 0.0,
+            finished_at REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE INDEX IF NOT EXISTS idx_lb_warmup_status ON lb_warmup_jobs(status, created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_lb_warmup_one_active
+            ON lb_warmup_jobs(user_id)
+            WHERE status IN ('queued', 'running');
+
+        CREATE TABLE IF NOT EXISTS lb_warmup_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL REFERENCES lb_warmup_jobs(job_id) ON DELETE CASCADE,
+            artist TEXT NOT NULL,
+            title TEXT NOT NULL,
+            album TEXT NOT NULL DEFAULT '',
+            dedup_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_lb_warmup_item_dedup ON lb_warmup_items(job_id, dedup_key);
+        CREATE INDEX IF NOT EXISTS idx_lb_warmup_item_status ON lb_warmup_items(job_id, status);
+
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            token_hash TEXT PRIMARY KEY,
+            expires_at REAL NOT NULL DEFAULT 0.0,
+            revoked_at REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE INDEX IF NOT EXISTS idx_revoked_exp ON revoked_tokens(expires_at);
+
+        CREATE TABLE IF NOT EXISTS playlist_schedule_batches (
+            batch_id TEXT PRIMARY KEY,
+            pending_users_json TEXT NOT NULL DEFAULT '[]',
+            enqueued_users_json TEXT NOT NULL DEFAULT '[]',
+            failed_users_json TEXT NOT NULL DEFAULT '[]',
+            started_at REAL NOT NULL DEFAULT 0.0,
+            completed_at REAL NOT NULL DEFAULT 0.0
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO app_settings(key, value) VALUES('schema_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(SCHEMA_VERSION),),
+    )
+
+
 def init_db() -> None:
+    if is_legacy_v2_db():
+        raise LegacySchemaError(
+            "Legacy v2 database detected! Run 'python -m discovery_modules.migrate_v3 --migrate' "
+            "before starting Daily Discovery v3."
+        )
     conn = get_conn()
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY,
-                is_admin INTEGER NOT NULL DEFAULT 0,
-                sso_enabled INTEGER NOT NULL DEFAULT 0,
-                service_active INTEGER NOT NULL DEFAULT 1,
-                lb_user TEXT NOT NULL DEFAULT '',
-                lb_token_enc TEXT NOT NULL DEFAULT '',
-                nd_token_enc TEXT NOT NULL DEFAULT '',
-                nd_salt_enc TEXT NOT NULL DEFAULT '',
-                quota_gb REAL NOT NULL DEFAULT 5.0,
-                provider_priority_json TEXT NOT NULL DEFAULT '["yadal","yamdl","gamdl"]',
-                weekly_playlists_enabled INTEGER NOT NULL DEFAULT 1,
-                ui_lang TEXT NOT NULL DEFAULT '',
-                ui_theme TEXT NOT NULL DEFAULT '',
-                last_run_at REAL NOT NULL DEFAULT 0.0,
-                last_run_status TEXT NOT NULL DEFAULT '',
-                created_at REAL NOT NULL DEFAULT 0.0
-            );
-
-            CREATE TABLE IF NOT EXISTS user_storage (
-                username TEXT PRIMARY KEY REFERENCES users(username) ON DELETE CASCADE,
-                music_root TEXT NOT NULL DEFAULT '',
-                discovery_dir TEXT NOT NULL DEFAULT '',
-                various_dir TEXT NOT NULL DEFAULT '',
-                various_albums_dir TEXT NOT NULL DEFAULT '',
-                nextcloud_enabled INTEGER NOT NULL DEFAULT 0,
-                nc_occ_cmd TEXT NOT NULL DEFAULT '',
-                nc_occ_profile TEXT NOT NULL DEFAULT '',
-                nc_path_music TEXT NOT NULL DEFAULT '',
-                nc_path_discovery TEXT NOT NULL DEFAULT '',
-                nc_path_various TEXT NOT NULL DEFAULT '',
-                nc_path_various_albums TEXT NOT NULL DEFAULT '',
-                dirs_confirmed INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL DEFAULT 0.0
-            );
-
-            CREATE TABLE IF NOT EXISTS mb_cache (
-                mbid TEXT PRIMARY KEY,
-                artist TEXT NOT NULL,
-                title TEXT NOT NULL,
-                isrcs_json TEXT NOT NULL DEFAULT '[]',
-                updated_at REAL NOT NULL DEFAULT 0.0
-            );
-
-            CREATE TABLE IF NOT EXISTS mb_retry_queue (
-                mbid TEXT PRIMARY KEY,
-                retry_after REAL NOT NULL DEFAULT 0.0,
-                retry_streak INTEGER NOT NULL DEFAULT 0,
-                added_at REAL NOT NULL DEFAULT 0.0
-            );
-
-            CREATE TABLE IF NOT EXISTS playlist_state (
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                slot_name TEXT NOT NULL,
-                playlist_id TEXT NOT NULL DEFAULT '',
-                last_updated REAL NOT NULL DEFAULT 0.0,
-                track_count INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (username, slot_name)
-            );
-
-            CREATE TABLE IF NOT EXISTS blacklist (
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                norm TEXT NOT NULL,
-                created_at REAL NOT NULL DEFAULT 0.0,
-                PRIMARY KEY (username, norm)
-            );
-
-            CREATE TABLE IF NOT EXISTS managed_files (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                file_path TEXT NOT NULL UNIQUE,
-                target_path TEXT NOT NULL DEFAULT '',
-                norm TEXT NOT NULL DEFAULT '',
-                size_bytes INTEGER NOT NULL DEFAULT 0,
-                source_provider TEXT NOT NULL DEFAULT '',
-                created_at REAL NOT NULL DEFAULT 0.0
-            );
-            CREATE INDEX IF NOT EXISTS idx_managed_user ON managed_files(username, created_at);
-
-            CREATE TABLE IF NOT EXISTS global_library_index (
-                norm TEXT NOT NULL,
-                artist_norm TEXT NOT NULL DEFAULT '',
-                file_path TEXT NOT NULL PRIMARY KEY,
-                dev_id INTEGER NOT NULL DEFAULT 0,
-                size_bytes INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL DEFAULT 0.0
-            );
-            CREATE INDEX IF NOT EXISTS idx_global_norm ON global_library_index(norm);
-
-            CREATE TABLE IF NOT EXISTS jobs_queue (
-                job_id TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                job_type TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status TEXT NOT NULL DEFAULT 'queued',
-                created_at REAL NOT NULL DEFAULT 0.0,
-                started_at REAL NOT NULL DEFAULT 0.0,
-                finished_at REAL NOT NULL DEFAULT 0.0,
-                result_json TEXT NOT NULL DEFAULT '{}',
-                error TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs_queue(status, created_at);
-
-            CREATE TABLE IF NOT EXISTS local_auth (
-                username TEXT PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                is_admin INTEGER NOT NULL DEFAULT 0,
-                must_change INTEGER NOT NULL DEFAULT 0,
-                created_at REAL NOT NULL DEFAULT 0.0,
-                updated_at REAL NOT NULL DEFAULT 0.0
-            );
-
-            CREATE TABLE IF NOT EXISTS local_sessions (
-                token_hash TEXT PRIMARY KEY,
-                username TEXT NOT NULL REFERENCES local_auth(username) ON DELETE CASCADE,
-                created_at REAL NOT NULL DEFAULT 0.0,
-                expires_at REAL NOT NULL DEFAULT 0.0,
-                last_seen_at REAL NOT NULL DEFAULT 0.0,
-                user_agent TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_local_sess_exp ON local_sessions(expires_at);
-
-            CREATE TABLE IF NOT EXISTS lb_warmup_jobs (
-                job_id TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'text',
-                status TEXT NOT NULL DEFAULT 'queued',
-                total_items INTEGER NOT NULL DEFAULT 0,
-                processed_items INTEGER NOT NULL DEFAULT 0,
-                submitted_items INTEGER NOT NULL DEFAULT 0,
-                skipped_items INTEGER NOT NULL DEFAULT 0,
-                failed_items INTEGER NOT NULL DEFAULT 0,
-                current_item TEXT NOT NULL DEFAULT '',
-                error TEXT NOT NULL DEFAULT '',
-                created_at REAL NOT NULL DEFAULT 0.0,
-                started_at REAL NOT NULL DEFAULT 0.0,
-                finished_at REAL NOT NULL DEFAULT 0.0
-            );
-            CREATE INDEX IF NOT EXISTS idx_lb_warmup_status ON lb_warmup_jobs(status, created_at);
-
-            CREATE TABLE IF NOT EXISTS lb_warmup_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL REFERENCES lb_warmup_jobs(job_id) ON DELETE CASCADE,
-                artist TEXT NOT NULL,
-                title TEXT NOT NULL,
-                album TEXT NOT NULL DEFAULT '',
-                dedup_key TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at REAL NOT NULL DEFAULT 0.0
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_lb_warmup_item_dedup ON lb_warmup_items(job_id, dedup_key);
-            CREATE INDEX IF NOT EXISTS idx_lb_warmup_item_status ON lb_warmup_items(job_id, status);
-            """
-        )
-        mf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(managed_files)").fetchall()}
-        if "target_path" not in mf_cols:
-            conn.execute("ALTER TABLE managed_files ADD COLUMN target_path TEXT NOT NULL DEFAULT '';")
-        u_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-        if "ui_lang" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN ui_lang TEXT NOT NULL DEFAULT '';")
-        if "ui_theme" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN ui_theme TEXT NOT NULL DEFAULT '';")
-        if "pl_total_tracks" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN pl_total_tracks INTEGER;")
-        if "pl_max_per_artist" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN pl_max_per_artist INTEGER;")
-        if "pl_local_pct" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN pl_local_pct INTEGER;")
-        if "weekly_download_missing" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN weekly_download_missing INTEGER NOT NULL DEFAULT 1;")
-        if "user_id" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN user_id TEXT NOT NULL DEFAULT '';")
-        if "auth_version" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1;")
-        if "yamdl_lossy_policy" not in u_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN yamdl_lossy_policy TEXT NOT NULL DEFAULT 'auto';")
-        missing_uid_rows = conn.execute("SELECT username FROM users WHERE user_id='' OR user_id IS NULL").fetchall()
-        for mu_r in missing_uid_rows:
-            conn.execute("UPDATE users SET user_id=? WHERE username=?", (uuid.uuid4().hex, mu_r["username"]))
-
-        la_cols = {r["name"] for r in conn.execute("PRAGMA table_info(local_auth)").fetchall()}
-        if la_cols and "auth_version" not in la_cols:
-            conn.execute("ALTER TABLE local_auth ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1;")
-
-        us_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_storage)").fetchall()}
-        if "nc_occ_profile" not in us_cols:
-            conn.execute("ALTER TABLE user_storage ADD COLUMN nc_occ_profile TEXT NOT NULL DEFAULT '';")
-        jq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs_queue)").fetchall()}
-        if "progress_pct" not in jq_cols:
-            conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_pct REAL NOT NULL DEFAULT 0.0;")
-        if "progress_stage" not in jq_cols:
-            conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_stage TEXT NOT NULL DEFAULT '';")
-        if "progress_detail" not in jq_cols:
-            conn.execute("ALTER TABLE jobs_queue ADD COLUMN progress_detail TEXT NOT NULL DEFAULT '';")
-        if "cancel_requested" not in jq_cols:
-            conn.execute("ALTER TABLE jobs_queue ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;")
-        with contextlib.suppress(sqlite3.IntegrityError):
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_lb_warmup_one_active "
-                "ON lb_warmup_jobs(username) WHERE status IN ('queued', 'running');"
-            )
-        gli_cols = {r["name"] for r in conn.execute("PRAGMA table_info(global_library_index)").fetchall()}
-        if "username" not in gli_cols:
-            conn.execute("ALTER TABLE global_library_index ADD COLUMN username TEXT NOT NULL DEFAULT '';")
-        if "music_root" not in gli_cols:
-            conn.execute("ALTER TABLE global_library_index ADD COLUMN music_root TEXT NOT NULL DEFAULT '';")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_global_user_norm ON global_library_index(username, norm);")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS job_files ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "job_id TEXT NOT NULL, "
-            "username TEXT NOT NULL, "
-            "file_path TEXT NOT NULL, "
-            "dev_id INTEGER NOT NULL DEFAULT 0, "
-            "inode INTEGER NOT NULL DEFAULT 0, "
-            "size_bytes INTEGER NOT NULL DEFAULT 0, "
-            "mtime_ns INTEGER NOT NULL DEFAULT 0, "
-            "sha256_prefix TEXT NOT NULL DEFAULT '', "
-            "created_at REAL NOT NULL DEFAULT 0.0, "
-            "UNIQUE(job_id, file_path));"
-        )
-        jf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(job_files)").fetchall()}
-        if "dev_id" not in jf_cols:
-            conn.execute("ALTER TABLE job_files ADD COLUMN dev_id INTEGER NOT NULL DEFAULT 0;")
-        if "inode" not in jf_cols:
-            conn.execute("ALTER TABLE job_files ADD COLUMN inode INTEGER NOT NULL DEFAULT 0;")
-        if "size_bytes" not in jf_cols:
-            conn.execute("ALTER TABLE job_files ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;")
-        if "mtime_ns" not in jf_cols:
-            conn.execute("ALTER TABLE job_files ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;")
-        if "sha256_prefix" not in jf_cols:
-            conn.execute("ALTER TABLE job_files ADD COLUMN sha256_prefix TEXT NOT NULL DEFAULT '';")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_job_files_job ON job_files(job_id);")
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS revoked_tokens ("
-            "token_hash TEXT PRIMARY KEY, "
-            "expires_at REAL NOT NULL DEFAULT 0.0, "
-            "revoked_at REAL NOT NULL DEFAULT 0.0);"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_revoked_exp ON revoked_tokens(expires_at);")
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS playlist_schedule_batches ("
-            "batch_id TEXT PRIMARY KEY, "
-            "pending_users_json TEXT NOT NULL DEFAULT '[]', "
-            "enqueued_users_json TEXT NOT NULL DEFAULT '[]', "
-            "failed_users_json TEXT NOT NULL DEFAULT '[]', "
-            "started_at REAL NOT NULL DEFAULT 0.0, "
-            "completed_at REAL NOT NULL DEFAULT 0.0);"
-        )
+        create_v3_schema(conn)
+        with contextlib.suppress(Exception):
+            ensure_master_key_sentinel(conn)
     finally:
         conn.close()
 
@@ -336,7 +414,6 @@ def set_setting(key: str, value: str, *, conn: sqlite3.Connection | None = None)
 
 
 def get_system_nd_creds() -> tuple[str, str, str]:
-    """Returns (nd_user, nd_token, nd_salt) from SQLite app_settings, falling back to .env."""
     sys_u = get_setting("system_nd_user", "").strip()
     sys_t_enc = get_setting("system_nd_token_enc", "").strip()
     sys_s_enc = get_setting("system_nd_salt_enc", "").strip()
@@ -349,7 +426,6 @@ def get_system_nd_creds() -> tuple[str, str, str]:
 
 
 def set_system_nd_creds(nd_user: str, nd_token: str, nd_salt: str, *, only_if_unset_or_same: bool = False) -> bool:
-    """Stores system Subsonic scan credentials encrypted in SQLite app_settings."""
     u = (nd_user or "").strip()
     if not (u and nd_token and nd_salt):
         return False
@@ -365,101 +441,259 @@ def set_system_nd_creds(nd_user: str, nd_token: str, nd_salt: str, *, only_if_un
     return True
 
 
+def _decrypt_user_row(row: sqlite3.Row | dict) -> dict:
+    d = dict(row)
+    uid = str(d.get("user_id") or "")
+    uname = str(d.get("username") or "")
+    d["lb_token"] = decrypt_user_secret(d.get("lb_token_enc") or "", uid, legacy_username=uname)
+    d["nd_token"] = decrypt_user_secret(d.get("nd_token_enc") or "", uid, legacy_username=uname)
+    d["nd_salt"] = decrypt_user_secret(d.get("nd_salt_enc") or "", uid, legacy_username=uname)
+    d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
+    d["ui_lang"] = (d.get("ui_lang") or "").strip()
+    d["ui_theme"] = (d.get("ui_theme") or "").strip()
+    d["sso_explicitly_blocked"] = bool(d.get("sso_explicitly_blocked", 0))
+    d["weekly_download_missing"] = bool(d.get("weekly_download_missing", 1))
+    try:
+        parsed_prio = json.loads(d.get("provider_priority_json") or '["yadal","yamdl","gamdl"]')
+        d["provider_priority"] = parsed_prio if isinstance(parsed_prio, list) else ["yadal", "yamdl", "gamdl"]
+    except Exception:
+        d["provider_priority"] = ["yadal", "yamdl", "gamdl"]
+    return d
+
+
+def resolve_user_id(identifier: str, *, conn: sqlite3.Connection | None = None) -> str:
+    """Resolves either a 32-hex user_id or a username (COLLATE NOCASE) to canonical user_id."""
+    val = str(identifier or "").strip()
+    if not val:
+        return ""
+    own = conn is None
+    c = get_conn() if own else conn
+    try:
+        if is_valid_user_id(val.lower()):
+            row = c.execute("SELECT user_id FROM users WHERE user_id=?", (val.lower(),)).fetchone()
+            if row:
+                return str(row["user_id"])
+        row = c.execute("SELECT user_id FROM users WHERE username=? COLLATE NOCASE", (val,)).fetchone()
+        return str(row["user_id"]) if row else ""
+    finally:
+        if own:
+            c.close()
+
+
+def get_user_by_id(user_id: str) -> dict | None:
+    uid = str(user_id or "").strip().lower()
+    if not is_valid_user_id(uid):
+        return None
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
+        return _decrypt_user_row(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_user_by_username(username: str) -> dict | None:
+    uname = str(username or "").strip()
+    if not uname:
+        return None
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE", (uname,)).fetchone()
+        return _decrypt_user_row(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_user_by_nd_identity(nd_instance_key: str, nd_external_id: str) -> dict | None:
+    inst = str(nd_instance_key or "").strip()
+    ext = str(nd_external_id or "").strip()
+    if not (inst and ext):
+        return None
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM users WHERE nd_instance_key=? AND nd_external_id=?",
+            (inst, ext),
+        ).fetchone()
+        return _decrypt_user_row(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_user(identifier: str) -> dict | None:
+    """Fetches user by canonical user_id or username."""
+    val = str(identifier or "").strip()
+    if not val:
+        return None
+    if is_valid_user_id(val.lower()):
+        res = get_user_by_id(val.lower())
+        if res is not None:
+            return res
+    return get_user_by_username(val)
+
+
 def ensure_user(
     username: str,
     *,
+    user_id: str | None = None,
+    nd_instance_key: str = "",
+    nd_external_id: str = "",
+    allow_legacy_bind: bool = False,
     is_admin: bool | None = None,
     sso_enabled: bool | None = None,
+    sso_explicitly_blocked: bool | None = None,
     nd_token: str | None = None,
     nd_salt: str | None = None,
     clear_nd_creds: bool = False,
     conn: sqlite3.Connection | None = None,
 ) -> dict:
+    """
+    Creates or updates a v3 user anchored by immutable user_id and (nd_instance_key, nd_external_id).
+    - Raises PermissionError('external_identity_mismatch') if username collides with another external ID.
+    - Raises ValueError('username_conflict') if a rename collides with an existing different user.
+    - Automatically increments auth_version on role change or SSO disable (W02).
+    """
     now = time.time()
+    uname_in = str(username or "").strip()
+    inst_in = str(nd_instance_key or "").strip()
+    ext_in = str(nd_external_id or "").strip()
+    uid_in = str(user_id or "").strip().lower()
+    if uid_in and not is_valid_user_id(uid_in):
+        raise ValueError(f"Invalid user_id: {user_id!r}")
     default_quota = env_float("DEFAULT_USER_QUOTA_GB", 5.0)
-    default_prio = json.dumps([p.strip() for p in env_str("PROVIDER_PRIORITY", "yadal,yamdl,gamdl").split(",") if p.strip()])
+    default_prio = json.dumps(
+        [p.strip() for p in env_str("PROVIDER_PRIORITY", "yadal,yamdl,gamdl").split(",") if p.strip()]
+    )
 
     def _run(c: sqlite3.Connection) -> dict:
-        row = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-        if not row:
+        row = None
+        if inst_in and ext_in:
+            row = c.execute(
+                "SELECT * FROM users WHERE nd_instance_key=? AND nd_external_id=?",
+                (inst_in, ext_in),
+            ).fetchone()
+        if row is None and uid_in:
+            row = c.execute("SELECT * FROM users WHERE user_id=?", (uid_in,)).fetchone()
+        if row is None and uname_in:
+            cand = c.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE", (uname_in,)).fetchone()
+            if cand is not None:
+                cand_ext = str(cand["nd_external_id"] or "").strip()
+                cand_inst = str(cand["nd_instance_key"] or "").strip()
+                if inst_in and ext_in:
+                    if cand_ext and (cand_ext != ext_in or (cand_inst and cand_inst != inst_in)):
+                        raise PermissionError("external_identity_mismatch")
+                    if not cand_ext and not allow_legacy_bind:
+                        raise PermissionError("unverified_legacy_binding")
+                row = cand
+
+        if row is None:
+            new_uid = uid_in or uuid.uuid4().hex
+            if not uname_in:
+                raise ValueError("username is required when creating a user")
             c.execute(
                 """
                 INSERT INTO users(
-                    username, user_id, auth_version, yamdl_lossy_policy, is_admin, sso_enabled, service_active,
+                    user_id, username, nd_instance_key, nd_external_id, auth_version,
+                    is_admin, sso_enabled, sso_explicitly_blocked, service_active,
                     lb_user, lb_token_enc, nd_token_enc, nd_salt_enc,
-                    quota_gb, provider_priority_json, weekly_playlists_enabled, ui_lang, ui_theme, created_at
-                ) VALUES (?, ?, 1, 'auto', ?, ?, ?, '', '', ?, ?, ?, ?, 1, '', '', ?)
+                    quota_gb, provider_priority_json, weekly_playlists_enabled,
+                    weekly_download_missing, yamdl_lossy_policy, ui_lang, ui_theme, created_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, '', '', ?, ?, ?, ?, 1, 1, 'auto', '', '', ?)
                 """,
                 (
-                    username,
-                    uuid.uuid4().hex,
+                    new_uid,
+                    uname_in,
+                    inst_in,
+                    ext_in,
                     1 if is_admin else 0,
                     1 if (sso_enabled or is_admin) else 0,
+                    1 if sso_explicitly_blocked else 0,
                     1 if is_admin else 0,
-                    encrypt_secret(nd_token or "", username),
-                    encrypt_secret(nd_salt or "", username),
+                    encrypt_user_secret(nd_token or "", new_uid),
+                    encrypt_user_secret(nd_salt or "", new_uid),
                     default_quota,
                     default_prio,
                     now,
                 ),
             )
             c.execute(
-                "INSERT OR IGNORE INTO user_storage(username, updated_at) VALUES (?, ?)",
-                (username, now),
+                "INSERT OR IGNORE INTO user_storage(user_id, updated_at) VALUES (?, ?)",
+                (new_uid, now),
             )
+            return dict(c.execute("SELECT * FROM users WHERE user_id=?", (new_uid,)).fetchone())
+
+        uid = str(row["user_id"])
+        updates: list[str] = []
+        params: list[object] = []
+        bump_av = False
+
+        if uname_in and uname_in != str(row["username"]):
+            conflict = c.execute(
+                "SELECT user_id FROM users WHERE username=? COLLATE NOCASE AND user_id != ?",
+                (uname_in, uid),
+            ).fetchone()
+            if conflict is not None:
+                raise ValueError(f"username_conflict: '{uname_in}' is already bound to another user_id")
+            updates.append("username=?")
+            params.append(uname_in)
+            # Keep mirrored display username in local_auth/jobs if needed
+            c.execute("UPDATE local_auth SET username=? WHERE user_id=?", (uname_in, uid))
+
+        if inst_in and ext_in:
+            cur_ext = str(row["nd_external_id"] or "").strip()
+            cur_inst = str(row["nd_instance_key"] or "").strip()
+            if cur_ext and (cur_ext != ext_in or (cur_inst and cur_inst != inst_in)):
+                raise PermissionError("external_identity_mismatch")
+            if not cur_ext:
+                updates.append("nd_instance_key=?")
+                params.append(inst_in)
+                updates.append("nd_external_id=?")
+                params.append(ext_in)
+
+        if is_admin is not None:
+            if int(bool(is_admin)) != int(row["is_admin"] or 0):
+                bump_av = True
+            updates.append("is_admin=?")
+            params.append(1 if is_admin else 0)
+
+        if sso_enabled is not None:
+            new_sso = 1 if sso_enabled else 0
+            if int(row["sso_enabled"] or 0) == 1 and new_sso == 0:
+                bump_av = True
+            updates.append("sso_enabled=?")
+            params.append(new_sso)
+
+        if sso_explicitly_blocked is not None:
+            new_blk = 1 if sso_explicitly_blocked else 0
+            if new_blk == 1 and int(row["sso_explicitly_blocked"] or 0) == 0:
+                bump_av = True
+            updates.append("sso_explicitly_blocked=?")
+            params.append(new_blk)
+
+        if clear_nd_creds:
+            updates.append("nd_token_enc=''")
+            updates.append("nd_salt_enc=''")
         else:
-            updates: list[str] = []
-            params: list[object] = []
-            if is_admin is not None:
-                updates.append("is_admin=?")
-                params.append(1 if is_admin else 0)
-            if sso_enabled is not None:
-                updates.append("sso_enabled=?")
-                params.append(1 if sso_enabled else 0)
-            if clear_nd_creds:
+            if nd_token is not None:
                 updates.append("nd_token_enc=?")
-                params.append("")
+                params.append(encrypt_user_secret(nd_token, uid))
+            if nd_salt is not None:
                 updates.append("nd_salt_enc=?")
-                params.append("")
-            else:
-                if nd_token is not None:
-                    updates.append("nd_token_enc=?")
-                    params.append(encrypt_secret(nd_token, username))
-                if nd_salt is not None:
-                    updates.append("nd_salt_enc=?")
-                    params.append(encrypt_secret(nd_salt, username))
-            if updates:
-                params.append(username)
-                c.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
-        row = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-        return dict(row)
+                params.append(encrypt_user_secret(nd_salt, uid))
+
+        if bump_av:
+            updates.append("auth_version=COALESCE(auth_version, 1) + 1")
+
+        if updates:
+            params.append(uid)
+            c.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id=?", params)
+        c.execute("INSERT OR IGNORE INTO user_storage(user_id, updated_at) VALUES (?, ?)", (uid, now))
+        return dict(c.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone())
 
     if conn is not None:
         return _run(conn)
     with db_tx() as tx_conn:
         return _run(tx_conn)
-
-
-def get_user(username: str) -> dict | None:
-    conn = get_conn()
-    try:
-        row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-        if not row:
-            return None
-        d = dict(row)
-        d["lb_token"] = decrypt_secret(d.get("lb_token_enc") or "", username)
-        d["nd_token"] = decrypt_secret(d.get("nd_token_enc") or "", username)
-        d["nd_salt"] = decrypt_secret(d.get("nd_salt_enc") or "", username)
-        d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
-        d["ui_lang"] = (d.get("ui_lang") or "").strip()
-        d["ui_theme"] = (d.get("ui_theme") or "").strip()
-        with contextlib.suppress(Exception):
-            d["provider_priority"] = json.loads(d.get("provider_priority_json") or '["yadal","yamdl","gamdl"]')
-        if not isinstance(d.get("provider_priority"), list):
-            d["provider_priority"] = ["yadal", "yamdl", "gamdl"]
-        return d
-    finally:
-        conn.close()
 
 
 def list_users() -> list[dict]:
@@ -472,17 +706,16 @@ def list_users() -> list[dict]:
             d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
             d["ui_lang"] = (d.get("ui_lang") or "").strip()
             d["ui_theme"] = (d.get("ui_theme") or "").strip()
+            d["sso_explicitly_blocked"] = bool(d.get("sso_explicitly_blocked", 0))
+            d["weekly_download_missing"] = bool(d.get("weekly_download_missing", 1))
             out.append(d)
         return out
     finally:
         conn.close()
 
 
-_UNSET = object()
-
-
 def update_user_profile(
-    username: str,
+    identifier: str,
     *,
     service_active: bool | None = None,
     lb_user: str | None = None,
@@ -492,6 +725,8 @@ def update_user_profile(
     weekly_download_missing: bool | None = None,
     quota_gb: float | None = None,
     sso_enabled: bool | None = None,
+    sso_explicitly_blocked: bool | None = None,
+    yamdl_lossy_policy: str | None = None,
     ui_lang: str | None = None,
     ui_theme: str | None = None,
     last_run_at: float | None = None,
@@ -501,73 +736,99 @@ def update_user_profile(
     pl_local_pct: object = _UNSET,
     conn: sqlite3.Connection | None = None,
 ) -> None:
-    updates: list[str] = []
-    params: list[object] = []
-    if service_active is not None:
-        updates.append("service_active=?")
-        params.append(1 if service_active else 0)
-    if lb_user is not None:
-        updates.append("lb_user=?")
-        params.append(lb_user.strip())
-    if lb_token is not None:
-        updates.append("lb_token_enc=?")
-        params.append(encrypt_secret(lb_token.strip(), username))
-    if provider_priority is not None:
-        updates.append("provider_priority_json=?")
-        params.append(json.dumps(provider_priority))
-    if weekly_playlists_enabled is not None:
-        updates.append("weekly_playlists_enabled=?")
-        params.append(1 if weekly_playlists_enabled else 0)
-    if weekly_download_missing is not None:
-        updates.append("weekly_download_missing=?")
-        params.append(1 if weekly_download_missing else 0)
-    if quota_gb is not None:
-        updates.append("quota_gb=?")
-        params.append(float(quota_gb))
-    if sso_enabled is not None:
-        updates.append("sso_enabled=?")
-        params.append(1 if sso_enabled else 0)
-    if ui_lang is not None:
-        updates.append("ui_lang=?")
-        params.append(ui_lang.strip().lower())
-    if ui_theme is not None:
-        updates.append("ui_theme=?")
-        params.append(ui_theme.strip().lower())
-    if last_run_at is not None:
-        updates.append("last_run_at=?")
-        params.append(float(last_run_at))
-    if last_run_status is not None:
-        updates.append("last_run_status=?")
-        params.append(last_run_status)
-    if pl_total_tracks is not _UNSET:
-        updates.append("pl_total_tracks=?")
-        params.append(None if pl_total_tracks is None else int(pl_total_tracks))
-    if pl_max_per_artist is not _UNSET:
-        updates.append("pl_max_per_artist=?")
-        params.append(None if pl_max_per_artist is None else int(pl_max_per_artist))
-    if pl_local_pct is not _UNSET:
-        updates.append("pl_local_pct=?")
-        params.append(None if pl_local_pct is None else int(pl_local_pct))
-    if not updates:
-        return
-    params.append(username)
+    def _run(c: sqlite3.Connection) -> None:
+        uid = resolve_user_id(identifier, conn=c)
+        if not uid:
+            return
+        updates: list[str] = []
+        params: list[object] = []
+        bump_av = False
+        if service_active is not None:
+            updates.append("service_active=?")
+            params.append(1 if service_active else 0)
+        if lb_user is not None:
+            updates.append("lb_user=?")
+            params.append(lb_user.strip())
+        if lb_token is not None:
+            updates.append("lb_token_enc=?")
+            params.append(encrypt_user_secret(lb_token.strip(), uid))
+        if provider_priority is not None:
+            updates.append("provider_priority_json=?")
+            params.append(json.dumps(provider_priority))
+        if weekly_playlists_enabled is not None:
+            updates.append("weekly_playlists_enabled=?")
+            params.append(1 if weekly_playlists_enabled else 0)
+        if weekly_download_missing is not None:
+            updates.append("weekly_download_missing=?")
+            params.append(1 if weekly_download_missing else 0)
+        if quota_gb is not None:
+            updates.append("quota_gb=?")
+            params.append(float(quota_gb))
+        if sso_enabled is not None:
+            cur_row = c.execute("SELECT sso_enabled FROM users WHERE user_id=?", (uid,)).fetchone()
+            if cur_row and int(cur_row["sso_enabled"] or 0) == 1 and not sso_enabled:
+                bump_av = True
+            updates.append("sso_enabled=?")
+            params.append(1 if sso_enabled else 0)
+        if sso_explicitly_blocked is not None:
+            if sso_explicitly_blocked:
+                bump_av = True
+            updates.append("sso_explicitly_blocked=?")
+            params.append(1 if sso_explicitly_blocked else 0)
+        if yamdl_lossy_policy is not None:
+            val_p = str(yamdl_lossy_policy).strip().lower()
+            if val_p not in ("auto", "yes", "no"):
+                raise ValueError("yamdl_lossy_policy must be 'auto', 'yes', or 'no'")
+            updates.append("yamdl_lossy_policy=?")
+            params.append(val_p)
+        if ui_lang is not None:
+            updates.append("ui_lang=?")
+            params.append(ui_lang.strip().lower())
+        if ui_theme is not None:
+            updates.append("ui_theme=?")
+            params.append(ui_theme.strip().lower())
+        if last_run_at is not None:
+            updates.append("last_run_at=?")
+            params.append(float(last_run_at))
+        if last_run_status is not None:
+            updates.append("last_run_status=?")
+            params.append(last_run_status)
+        if pl_total_tracks is not _UNSET:
+            updates.append("pl_total_tracks=?")
+            params.append(None if pl_total_tracks is None else int(pl_total_tracks))
+        if pl_max_per_artist is not _UNSET:
+            updates.append("pl_max_per_artist=?")
+            params.append(None if pl_max_per_artist is None else int(pl_max_per_artist))
+        if pl_local_pct is not _UNSET:
+            updates.append("pl_local_pct=?")
+            params.append(None if pl_local_pct is None else int(pl_local_pct))
+        if bump_av:
+            updates.append("auth_version=COALESCE(auth_version, 1) + 1")
+        if not updates:
+            return
+        params.append(uid)
+        c.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id=?", params)
+
     if conn is not None:
-        conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
+        _run(conn)
         return
     with db_tx() as tx_conn:
-        tx_conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE username=?", params)
+        _run(tx_conn)
 
 
-def get_user_storage(username: str) -> dict:
+def get_user_storage(identifier: str) -> dict:
     conn = get_conn()
     try:
-        row = conn.execute("SELECT * FROM user_storage WHERE username=?", (username,)).fetchone()
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return {}
+        row = conn.execute("SELECT * FROM user_storage WHERE user_id=?", (uid,)).fetchone()
         return dict(row) if row else {}
     finally:
         conn.close()
 
 
-def upsert_user_storage(username: str, *, conn: sqlite3.Connection | None = None, **fields: object) -> None:
+def upsert_user_storage(identifier: str, *, conn: sqlite3.Connection | None = None, **fields: object) -> None:
     allowed = {
         "music_root", "discovery_dir", "various_dir", "various_albums_dir",
         "nextcloud_enabled", "nc_occ_cmd", "nc_occ_profile", "nc_path_music", "nc_path_discovery",
@@ -575,19 +836,26 @@ def upsert_user_storage(username: str, *, conn: sqlite3.Connection | None = None
     }
     clean = {k: v for k, v in fields.items() if k in allowed}
     clean["updated_at"] = time.time()
-    cols = ["username"] + list(clean.keys())
-    vals = [username] + list(clean.values())
-    placeholders = ", ".join(["?"] * len(cols))
-    updates = ", ".join(f"{k}=excluded.{k}" for k in clean)
-    sql = (
-        f"INSERT INTO user_storage({', '.join(cols)}) VALUES({placeholders}) "
-        f"ON CONFLICT(username) DO UPDATE SET {updates}"
-    )
+
+    def _run(c: sqlite3.Connection) -> None:
+        uid = resolve_user_id(identifier, conn=c)
+        if not uid:
+            return
+        cols = ["user_id"] + list(clean.keys())
+        vals = [uid] + list(clean.values())
+        placeholders = ", ".join(["?"] * len(cols))
+        updates = ", ".join(f"{k}=excluded.{k}" for k in clean)
+        c.execute(
+            f"INSERT INTO user_storage({', '.join(cols)}) VALUES({placeholders}) "
+            f"ON CONFLICT(user_id) DO UPDATE SET {updates}",
+            vals,
+        )
+
     if conn is not None:
-        conn.execute(sql, vals)
+        _run(conn)
         return
     with db_tx() as tx_conn:
-        tx_conn.execute(sql, vals)
+        _run(tx_conn)
 
 
 def get_mb_cache_bulk(mbids: list[str]) -> dict[str, dict]:
@@ -665,17 +933,20 @@ def set_mb_retry_queue(mbids: list[str], retry_after: float = 0.0, retry_streak:
             )
 
 
-def get_playlist_state(username: str) -> dict[str, dict]:
+def get_playlist_state(identifier: str) -> dict[str, dict]:
     conn = get_conn()
     try:
-        rows = conn.execute("SELECT * FROM playlist_state WHERE username=?", (username,)).fetchall()
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return {}
+        rows = conn.execute("SELECT * FROM playlist_state WHERE user_id=?", (uid,)).fetchall()
         return {r["slot_name"]: dict(r) for r in rows}
     finally:
         conn.close()
 
 
 def upsert_playlist_state(
-    username: str,
+    identifier: str,
     slot_name: str,
     playlist_id: str,
     track_count: int,
@@ -684,40 +955,106 @@ def upsert_playlist_state(
 ) -> None:
     ts = time.time() if last_updated is None else float(last_updated)
     with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return
         conn.execute(
-            "INSERT INTO playlist_state(username, slot_name, playlist_id, last_updated, track_count) VALUES(?, ?, ?, ?, ?) "
-            "ON CONFLICT(username, slot_name) DO UPDATE SET playlist_id=excluded.playlist_id, last_updated=excluded.last_updated, track_count=excluded.track_count",
-            (username, slot_name, playlist_id, ts, track_count),
+            "INSERT INTO playlist_state(user_id, slot_name, playlist_id, last_updated, track_count) VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, slot_name) DO UPDATE SET playlist_id=excluded.playlist_id, last_updated=excluded.last_updated, track_count=excluded.track_count",
+            (uid, slot_name, playlist_id, ts, track_count),
         )
 
 
-def get_blacklist(username: str) -> set[str]:
+def get_blacklist(identifier: str, *, include_expired: bool = False) -> set[str]:
     conn = get_conn()
     try:
-        rows = conn.execute("SELECT norm FROM blacklist WHERE username=?", (username,)).fetchall()
-        return {r["norm"] for r in rows}
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return set()
+        if include_expired:
+            rows = conn.execute("SELECT norm FROM blacklist WHERE user_id=?", (uid,)).fetchall()
+        else:
+            now = time.time()
+            rows = conn.execute(
+                "SELECT norm FROM blacklist WHERE user_id=? AND (expires_at=0.0 OR expires_at > ?)",
+                (uid, now),
+            ).fetchall()
+        return {str(r["norm"]) for r in rows}
     finally:
         conn.close()
 
 
-def add_blacklist(username: str, norms: set[str]) -> None:
+def add_blacklist(
+    identifier: str,
+    norms: set[str],
+    *,
+    reason: str = "not_in_catalog",
+    ttl_days: int | None = None,
+) -> None:
     if not norms:
         return
     now = time.time()
+    eff_days = env_int("BLACKLIST_TTL_DAYS", 30) if ttl_days is None else int(ttl_days)
+    exp = (now + eff_days * 86400.0) if eff_days > 0 else 0.0
     with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return
         conn.executemany(
-            "INSERT OR IGNORE INTO blacklist(username, norm, created_at) VALUES (?, ?, ?)",
-            [(username, n, now) for n in norms if n],
+            "INSERT INTO blacklist(user_id, norm, reason, expires_at, created_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, norm) DO UPDATE SET reason=excluded.reason, expires_at=excluded.expires_at",
+            [(uid, n, reason, exp, now) for n in norms if n],
         )
 
 
+def clear_blacklist_by_reason(identifier: str, reason: str) -> int:
+    with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return 0
+        cur = conn.execute("DELETE FROM blacklist WHERE user_id=? AND reason=?", (uid, reason))
+        return int(cur.rowcount or 0)
+
+
 def normalize_managed_path(file_path: Path) -> str:
-    """Normalizes parent directory without dereferencing a final symlink."""
     return str(file_path.parent.resolve() / file_path.name)
 
 
+def fingerprint_file_nofollow(fp: Path) -> tuple[int, int, int, int, str, str] | None:
+    """
+    Returns (dev_id, inode, size_bytes, mtime_ns, sha256_prefix, symlink_target)
+    without following a final symlink. Returns None if missing or unsupported special file.
+    """
+    try:
+        lst = os.lstat(str(fp))
+    except OSError:
+        return None
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            target = os.readlink(str(fp))
+        except OSError:
+            return None
+        return int(lst.st_dev), int(lst.st_ino), int(lst.st_size), int(lst.st_mtime_ns), "", target
+    if not stat.S_ISREG(lst.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(fp), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        head = os.read(fd, 65536)
+        prefix_hash = hashlib.sha256(head).hexdigest()
+        return int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), prefix_hash, ""
+    finally:
+        os.close(fd)
+
+
 def register_managed_file(
-    username: str,
+    identifier: str,
     file_path: Path,
     norm: str,
     provider: str,
@@ -725,45 +1062,91 @@ def register_managed_file(
     target_path: str = "",
 ) -> None:
     mpath = normalize_managed_path(file_path)
-    size = file_path.stat().st_size if (file_path.exists() and not file_path.is_symlink()) else 0
+    ident = fingerprint_file_nofollow(file_path)
+    if ident is None:
+        dev_id = inode = size = mtime_ns = 0
+        sha_pref = sym_tgt = ""
+        id_status = "legacy_unverified"
+    else:
+        dev_id, inode, size, mtime_ns, sha_pref, sym_tgt = ident
+        id_status = "verified"
+    now = time.time()
     with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return
         existing = conn.execute(
-            "SELECT username FROM managed_files WHERE file_path=?",
+            "SELECT user_id, generation FROM managed_files WHERE file_path=?",
             (mpath,),
         ).fetchone()
-        if existing and str(existing["username"]) != username:
+        if existing and str(existing["user_id"]) != uid:
             log_msg(
-                f"Blocked managed_files owner reassignment for '{mpath}' (existing={existing['username']}, requested={username})",
+                f"Blocked managed_files owner reassignment for '{mpath}' "
+                f"(existing={existing['user_id']}, requested={uid})",
                 level="WARN",
-                user=username,
+                user=uid,
             )
             return
+        next_gen = (int(existing["generation"] or 1) + 1) if existing else 1
         conn.execute(
-            "INSERT INTO managed_files(username, file_path, target_path, norm, size_bytes, source_provider, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(file_path) DO UPDATE SET target_path=excluded.target_path, norm=excluded.norm, size_bytes=excluded.size_bytes",
-            (username, mpath, target_path, norm, size, provider, time.time()),
+            """
+            INSERT INTO managed_files(
+                user_id, file_path, target_path, norm, size_bytes, source_provider,
+                dev_id, inode, mtime_ns, sha256_prefix, symlink_target, generation, identity_status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_path) DO UPDATE SET
+                target_path=excluded.target_path,
+                norm=excluded.norm,
+                size_bytes=excluded.size_bytes,
+                source_provider=excluded.source_provider,
+                dev_id=excluded.dev_id,
+                inode=excluded.inode,
+                mtime_ns=excluded.mtime_ns,
+                sha256_prefix=excluded.sha256_prefix,
+                symlink_target=excluded.symlink_target,
+                generation=excluded.generation,
+                identity_status=excluded.identity_status,
+                created_at=excluded.created_at
+            """,
+            (uid, mpath, target_path or sym_tgt, norm, size, provider, dev_id, inode, mtime_ns, sha_pref, sym_tgt, next_gen, id_status, now),
         )
 
 
-def is_managed_file(username: str, file_path: Path) -> bool:
+def get_managed_file(identifier: str, file_path: Path) -> dict | None:
     mpath = normalize_managed_path(file_path)
     conn = get_conn()
     try:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return None
         row = conn.execute(
-            "SELECT 1 FROM managed_files WHERE username=? AND file_path=?",
-            (username, mpath),
+            "SELECT * FROM managed_files WHERE user_id=? AND file_path=?",
+            (uid, mpath),
         ).fetchone()
-        return row is not None
+        return dict(row) if row else None
     finally:
         conn.close()
 
 
-def list_managed_files_fifo(username: str) -> list[dict]:
+def is_managed_file(identifier: str, file_path: Path) -> bool:
+    return get_managed_file(identifier, file_path) is not None
+
+
+def mark_managed_file_status(file_path: Path, status: str) -> None:
+    mpath = normalize_managed_path(file_path)
+    with db_tx() as conn:
+        conn.execute("UPDATE managed_files SET identity_status=? WHERE file_path=?", (status, mpath))
+
+
+def list_managed_files_fifo(identifier: str) -> list[dict]:
     conn = get_conn()
     try:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return []
         rows = conn.execute(
-            "SELECT * FROM managed_files WHERE username=? ORDER BY created_at ASC",
-            (username,),
+            "SELECT * FROM managed_files WHERE user_id=? ORDER BY created_at ASC",
+            (uid,),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -776,20 +1159,27 @@ def unregister_managed_file(file_path: Path) -> None:
         conn.execute("DELETE FROM managed_files WHERE file_path=?", (mpath,))
 
 
-def enqueue_job(job_id: str, username: str, job_type: str, payload: dict) -> None:
+def enqueue_job(job_id: str, identifier: str, job_type: str, payload: dict, *, username: str = "") -> None:
     with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            raise ValueError(f"Unknown user for enqueue_job: {identifier!r}")
+        urow = conn.execute("SELECT username FROM users WHERE user_id=?", (uid,)).fetchone()
+        snap_name = username or (str(urow["username"]) if urow else "")
         conn.execute(
-            "INSERT INTO jobs_queue(job_id, username, job_type, payload_json, status, created_at) VALUES(?, ?, ?, ?, 'queued', ?)",
-            (job_id, username, job_type, json.dumps(payload, ensure_ascii=False), time.time()),
+            "INSERT INTO jobs_queue(job_id, user_id, username, job_type, payload_json, status, created_at) "
+            "VALUES(?, ?, ?, ?, ?, 'queued', ?)",
+            (job_id, uid, snap_name, job_type, json.dumps(payload, ensure_ascii=False), time.time()),
         )
 
 
 def enqueue_job_with_limits(
     job_id: str,
-    username: str,
+    identifier: str,
     job_type: str,
     payload: dict,
     *,
+    username: str = "",
     max_total: int | None = None,
     max_per_user: int | None = None,
 ) -> tuple[bool, str, int]:
@@ -797,6 +1187,11 @@ def enqueue_job_with_limits(
     user_cap = env_int("MAX_QUEUE_PER_USER", 10) if max_per_user is None else max_per_user
     pending_cap = env_int("MAX_AWAITING_CONFIRM_PER_USER", 5)
     with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            return False, "user", 0
+        urow = conn.execute("SELECT username FROM users WHERE user_id=?", (uid,)).fetchone()
+        snap_name = username or (str(urow["username"]) if urow else "")
         if total_cap > 0:
             tot_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM jobs_queue WHERE status IN ('queued', 'running')"
@@ -805,21 +1200,22 @@ def enqueue_job_with_limits(
                 return False, "total", total_cap
         if user_cap > 0:
             usr_row = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs_queue WHERE username=? AND status IN ('queued', 'running')",
-                (username,),
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE user_id=? AND status IN ('queued', 'running')",
+                (uid,),
             ).fetchone()
             if usr_row and int(usr_row["c"]) >= user_cap:
                 return False, "user", user_cap
         if pending_cap > 0 and job_type == "provider_download":
             pend_row = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs_queue WHERE username=? AND status='awaiting_lossy_confirm'",
-                (username,),
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE user_id=? AND status='awaiting_lossy_confirm'",
+                (uid,),
             ).fetchone()
             if pend_row and int(pend_row["c"]) >= pending_cap:
                 return False, "user", pending_cap
         conn.execute(
-            "INSERT INTO jobs_queue(job_id, username, job_type, payload_json, status, created_at) VALUES(?, ?, ?, ?, 'queued', ?)",
-            (job_id, username, job_type, json.dumps(payload, ensure_ascii=False), time.time()),
+            "INSERT INTO jobs_queue(job_id, user_id, username, job_type, payload_json, status, created_at) "
+            "VALUES(?, ?, ?, ?, ?, 'queued', ?)",
+            (job_id, uid, snap_name, job_type, json.dumps(payload, ensure_ascii=False), time.time()),
         )
         return True, "", 0
 
@@ -832,19 +1228,18 @@ def requeue_job_with_limits(
     max_total: int | None = None,
     max_per_user: int | None = None,
 ) -> tuple[bool, str, int]:
-    """Atomically transitions an existing paused/confirm job back to 'queued' under queue limits."""
     total_cap = env_int("MAX_QUEUE_TOTAL", 50) if max_total is None else max_total
     user_cap = env_int("MAX_QUEUE_PER_USER", 10) if max_per_user is None else max_per_user
     with db_tx() as conn:
         row = conn.execute(
-            "SELECT username, status, payload_json FROM jobs_queue WHERE job_id=?",
+            "SELECT user_id, status, payload_json FROM jobs_queue WHERE job_id=?",
             (job_id,),
         ).fetchone()
         if not row:
             return False, "not_found", 0
         if str(row["status"]) != expected_status:
             return False, f"wrong_status:{row['status']}", 0
-        username = str(row["username"])
+        uid = str(row["user_id"])
         if total_cap > 0:
             tot_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM jobs_queue WHERE status IN ('queued', 'running')"
@@ -853,8 +1248,8 @@ def requeue_job_with_limits(
                 return False, "total", total_cap
         if user_cap > 0:
             usr_row = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs_queue WHERE username=? AND status IN ('queued', 'running')",
-                (username,),
+                "SELECT COUNT(*) AS c FROM jobs_queue WHERE user_id=? AND status IN ('queued', 'running')",
+                (uid,),
             ).fetchone()
             if usr_row and int(usr_row["c"]) >= user_cap:
                 return False, "user", user_cap
@@ -879,13 +1274,16 @@ def get_job(job_id: str) -> dict | None:
         conn.close()
 
 
-def list_jobs(username: str | None = None, limit: int = 30) -> list[dict]:
+def list_jobs(identifier: str | None = None, limit: int = 30) -> list[dict]:
     conn = get_conn()
     try:
-        if username:
+        if identifier:
+            uid = resolve_user_id(identifier, conn=conn)
+            if not uid:
+                return []
             rows = conn.execute(
-                "SELECT * FROM jobs_queue WHERE username=? ORDER BY created_at DESC LIMIT ?",
-                (username, limit),
+                "SELECT * FROM jobs_queue WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+                (uid, limit),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -893,6 +1291,22 @@ def list_jobs(username: str | None = None, limit: int = 30) -> list[dict]:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def list_active_zip_job_ids_for_user(user_id: str) -> list[str]:
+    uid = str(user_id or "").strip().lower()
+    if not is_valid_user_id(uid):
+        return []
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT job_id FROM jobs_queue WHERE user_id=? AND job_type='provider_download' "
+            "AND status IN ('ready', 'downloading', 'queued', 'running')",
+            (uid,),
+        ).fetchall()
+        return [str(r["job_id"]) for r in rows]
     finally:
         conn.close()
 
@@ -991,6 +1405,7 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
                         if not pt.get("expired"):
                             pt["expired"] = True
                             pt.pop("ticket", None)
+                            pt.pop("in_flight", None)
                             changed = True
                     else:
                         alive_count += 1
@@ -1028,48 +1443,71 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
                     )
 
 
-TERMINAL_JOB_STATUSES = (
-    "done",
-    "done_scan_failed",
-    "done_partial_error",
-    "done_no_tracks",
-    "skipped_lock_busy",
-    "skipped_busy",
-    "partial_error",
-    "error",
-    "awaiting_lossy_confirm",
-    "cancelled",
-    "expired",
-    "downloaded",
-    "interrupted",
-)
+def get_jobs_retention_settings() -> dict:
+    def _days(key: str, default: int) -> int:
+        raw = get_setting(key, "")
+        try:
+            v = int(float(raw)) if raw != "" else default
+        except (TypeError, ValueError):
+            v = default
+        return max(10, min(3650, v))
+
+    return {
+        "ok_days": _days("jobs_retention_ok_days", 30),
+        "err_days": _days("jobs_retention_err_days", 60),
+        "min_days": 10,
+        "max_days": 3650,
+        "max_history": env_int("JOBS_MAX_HISTORY", 500),
+    }
+
+
+def set_jobs_retention_settings(*, ok_days: int, err_days: int) -> dict:
+    if ok_days < 10 or ok_days > 3650:
+        raise ValueError("ok_days must be between 10 and 3650")
+    if err_days < 10 or err_days > 3650:
+        raise ValueError("err_days must be between 10 and 3650")
+    with db_tx() as conn:
+        set_setting("jobs_retention_ok_days", str(int(ok_days)), conn=conn)
+        set_setting("jobs_retention_err_days", str(int(err_days)), conn=conn)
+    return get_jobs_retention_settings()
 
 
 def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None = None) -> int:
-    hours = env_int("JOBS_RETENTION_HOURS", 168) if retention_hours is None else retention_hours
     keep_max = env_int("JOBS_MAX_HISTORY", 500) if max_history is None else max_history
     terminal = TERMINAL_JOB_STATUSES
     placeholders = ",".join("?" for _ in terminal)
     deleted = 0
     now = time.time()
+
+    if retention_hours is None:
+        ret = get_jobs_retention_settings()
+        buckets = (
+            (OK_TERMINAL_JOB_STATUSES, ret["ok_days"] * 86400.0),
+            (ERR_TERMINAL_JOB_STATUSES, ret["err_days"] * 86400.0),
+        )
+    else:
+        buckets = ((terminal, retention_hours * 3600.0),) if retention_hours > 0 else ()
+
     with db_tx() as conn:
-        # Expire stale awaiting_lossy_confirm jobs older than 24h so they cannot accumulate forever
         confirm_cutoff = now - max(3600, env_int("AWAITING_CONFIRM_TTL_HOURS", 24) * 3600)
         conn.execute(
             "UPDATE jobs_queue SET status='expired', finished_at=?, error='Confirmation timed out' "
             "WHERE status='awaiting_lossy_confirm' AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
             (now, confirm_cutoff),
         )
-        if hours > 0:
-            cutoff = now - (hours * 3600)
+        for st_tuple, age_sec in buckets:
+            if age_sec <= 0 or not st_tuple:
+                continue
+            cutoff = now - age_sec
+            ph = ",".join("?" for _ in st_tuple)
             cur = conn.execute(
-                f"DELETE FROM jobs_queue WHERE status IN ({placeholders}) AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
-                (*terminal, cutoff),
+                f"DELETE FROM jobs_queue WHERE status IN ({ph}) AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
+                (*st_tuple, cutoff),
             )
             deleted += cur.rowcount or 0
             cur_w = conn.execute(
-                f"DELETE FROM lb_warmup_jobs WHERE status IN ({placeholders}) AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
-                (*terminal, cutoff),
+                f"DELETE FROM lb_warmup_jobs WHERE status IN ({ph}) AND COALESCE(NULLIF(finished_at, 0), created_at) < ?",
+                (*st_tuple, cutoff),
             )
             deleted += cur_w.rowcount or 0
         if keep_max > 0:
@@ -1095,160 +1533,30 @@ def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None
                 (*terminal, keep_max),
             )
             deleted += cur_w2.rowcount or 0
-        # Always prune job_files records whose parent job no longer exists (never deletes music files)
         conn.execute("DELETE FROM job_files WHERE job_id NOT IN (SELECT job_id FROM jobs_queue)")
         conn.execute("DELETE FROM revoked_tokens WHERE expires_at > 0 AND expires_at <= ?", (now,))
+        conn.execute("DELETE FROM blacklist WHERE expires_at > 0 AND expires_at <= ?", (now,))
+        conn.execute("DELETE FROM apple_isrc_cache WHERE expires_at > 0 AND expires_at <= ?", (now,))
     return deleted
 
 
-def _repair_and_parse_json(raw_text: str, expected: str) -> tuple[Any, str]:
-    """
-    Attempts strict JSON parse first, then best-effort structural repair.
-    expected: 'mb_cache' | 'blacklist' | 'dict'
-    Returns (data, status) where status in ('ok', 'repaired', 'corrupted').
-    """
-    stripped = raw_text.strip()
-    if not stripped:
-        return ({} if expected != "blacklist" else []), "ok"
-
-    try:
-        parsed = json.loads(stripped)
-        if expected == "blacklist" and isinstance(parsed, list):
-            return parsed, "ok"
-        if expected != "blacklist" and isinstance(parsed, dict):
-            return parsed, "ok"
-    except Exception:
-        pass
-
-    # 1. Try decoding leading valid JSON object/list (handles trailing garbage)
-    dec = json.JSONDecoder()
-    for start_ch in ("{" if expected != "blacklist" else "["):
-        idx = stripped.find(start_ch)
-        if idx != -1:
-            with contextlib.suppress(Exception):
-                obj, _ = dec.raw_decode(stripped[idx:])
-                if (expected == "blacklist" and isinstance(obj, list)) or (expected != "blacklist" and isinstance(obj, dict)):
-                    return obj, "repaired"
-
-    # 2. Recover individual entries from truncated/corrupted JSON
-    if expected == "mb_cache":
-        recovered: dict[str, dict] = {}
-        key_pat = re.compile(r'"([0-9a-fA-F-]{8,64})"\s*:\s*\{')
-        for m in key_pat.finditer(stripped):
-            mbid = m.group(1)
-            obj_start = m.end() - 1
-            with contextlib.suppress(Exception):
-                val, _ = dec.raw_decode(stripped[obj_start:])
-                if isinstance(val, dict) and val.get("artist") and val.get("title"):
-                    recovered[mbid] = val
-        if recovered:
-            return recovered, "repaired"
-
-    elif expected == "blacklist":
-        recovered_list: list[str] = []
-        pos = stripped.find("[")
-        if pos == -1:
-            pos = 0
-        for m in re.finditer(r'"((?:\\.|[^"\\])*)"', stripped[pos:]):
-            with contextlib.suppress(Exception):
-                s_val = json.loads(f'"{m.group(1)}"')
-                if isinstance(s_val, str) and s_val.strip():
-                    recovered_list.append(s_val.strip())
-        if recovered_list:
-            return recovered_list, "repaired"
-
-    elif expected == "dict":
-        # Try closing open braces from truncated end
-        open_idx = stripped.find("{")
-        if open_idx != -1:
-            chunk = stripped[open_idx:]
-            for cut in range(len(chunk), 1, -1):
-                if chunk[cut - 1] in ("}", "]", '"', "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"):
-                    for suffix in ("}", "}}", '"}', '"]}'):
-                        with contextlib.suppress(Exception):
-                            cand = json.loads(chunk[:cut].rstrip(", \r\n\t") + suffix)
-                            if isinstance(cand, dict) and cand:
-                                return cand, "repaired"
-                if len(chunk) - cut > 4096:
-                    break
-
-    return None, "corrupted"
-
-
-def _migrate_plaintext_sessions(admin_user: str, *, force_overwrite: bool = False) -> None:
-    """Encrypts legacy plaintext session.json / apple-auth.json and deletes plaintext copies."""
-    for u in list_users():
-        uname = u["username"]
-        udir = get_user_state_dir(uname)
-        old_dir = STATE_DIR / "users" / legacy_safe_username(uname)
-        if old_dir.is_dir() and old_dir.resolve() != udir.resolve() and legacy_safe_username(uname) != "default":
-            for sub in ("yadal/session.json", "gamdl/apple-auth.json", "yamdl_token.enc"):
-                src = old_dir / sub
-                if src.is_file():
-                    dst = udir / sub
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    if force_overwrite or not dst.exists():
-                        shutil.move(str(src), str(dst))
-
-        plain_yadal = udir / "yadal" / "session.json"
-        enc_yadal = udir / "yadal_session.enc"
-        if plain_yadal.is_file():
-            data = plain_yadal.read_bytes()
-            if data.strip() and (force_overwrite or not enc_yadal.exists()):
-                write_encrypted_bytes(enc_yadal, data, username=uname)
-            plain_yadal.unlink(missing_ok=True)
-
-        plain_gamdl = udir / "gamdl" / "apple-auth.json"
-        enc_gamdl = udir / "gamdl_auth.enc"
-        if plain_gamdl.is_file():
-            data = plain_gamdl.read_bytes()
-            if data.strip() and (force_overwrite or not enc_gamdl.exists()):
-                write_encrypted_bytes(enc_gamdl, data, username=uname)
-            plain_gamdl.unlink(missing_ok=True)
-
-    admin_enc = get_user_state_dir(admin_user) / "yadal_session.enc"
-    cands = [
-        Path(env_str("YADAL_SINGLE_CONFIG_HOME", str(SCRIPT_DIR / "config_single"))) / "yadal" / "session.json",
-        Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / "session.json",
-        Path(env_str("YADAL_CONFIG_DIR", str(SCRIPT_DIR / "config" / "yadal"))) / ".local" / "share" / "yadal" / "session.json",
-        SCRIPT_DIR / "config_album" / "yadal" / "session.json",
-    ]
-    best_cand: Path | None = None
-    best_mtime = -1.0
-    for cand in cands:
-        if cand.is_file() and cand.stat().st_size > 10:
-            mt = cand.stat().st_mtime
-            if mt > best_mtime:
-                best_mtime = mt
-                best_cand = cand
-
-    if best_cand is not None:
-        data = best_cand.read_bytes()
-        if data.strip() and (force_overwrite or not admin_enc.exists()):
-            write_encrypted_bytes(admin_enc, data, username=admin_user)
-    for cand in cands:
-        if cand.is_file():
-            cand.unlink(missing_ok=True)
-
-
 def sync_admin_from_env(admin_username: str = "", *, only_missing: bool = False) -> None:
-    """Syncs admin settings from .env into SQLite; when only_missing=True, preserves existing DB values."""
     init_db()
     admin_user = admin_username or env_str("ND_USER", "admin")
-    cur_u = get_user(admin_user)
+    cur_u = get_user_by_username(admin_user)
     nd_tok_val = env_str("ND_TOKEN", "") or None
     nd_salt_val = env_str("ND_SALT", "") or None
     if only_missing and cur_u and cur_u.get("nd_token") and cur_u.get("nd_salt"):
         nd_tok_val = None
         nd_salt_val = None
-
-    ensure_user(
+    row = ensure_user(
         admin_user,
         is_admin=True,
         sso_enabled=True,
         nd_token=nd_tok_val,
         nd_salt=nd_salt_val,
     )
+    uid = str(row["user_id"])
     mr = env_str("MUSIC_ROOT", "/srv/music")
     dd = env_str("DISCOVERY_DIR", "/srv/music/DailyDiscovery")
     vd = env_str("VARIOUS_DIR", "/srv/music/Various")
@@ -1259,54 +1567,33 @@ def sync_admin_from_env(admin_username: str = "", *, only_missing: bool = False)
     nc_d = env_str("NC_PATH_DISCOVERY", "")
     nc_v = env_str("NC_PATH_VARIOUS", "")
     nc_va = env_str("NC_PATH_VARIOUS_ALBUMS", "")
-
     if nc_cmd and (not only_missing or not get_setting("global_nc_occ_cmd", "").strip()):
         set_setting("global_nc_enabled", "1" if nc_en else "0")
         set_setting("global_nc_occ_cmd", nc_cmd)
-
-    cur_st = get_user_storage(admin_user)
+    cur_st = get_user_storage(uid)
     if not (only_missing and cur_st.get("dirs_confirmed") and cur_st.get("music_root")):
         from discovery_modules.storage import confirm_and_setup_user_storage
         ok, msg = confirm_and_setup_user_storage(
-            admin_user,
-            music_root=mr,
-            discovery_dir=dd,
-            various_dir=vd,
-            various_albums_dir=vad,
-            nextcloud_enabled=nc_en,
-            nc_occ_profile="",
-            nc_path_music=nc_m,
-            nc_path_discovery=nc_d,
-            nc_path_various=nc_v,
-            nc_path_various_albums=nc_va,
+            uid,
+            music_root=mr, discovery_dir=dd, various_dir=vd, various_albums_dir=vad,
+            nextcloud_enabled=nc_en, nc_occ_profile="",
+            nc_path_music=nc_m, nc_path_discovery=nc_d,
+            nc_path_various=nc_v, nc_path_various_albums=nc_va,
         )
         if not ok:
             log_msg(f"Admin storage verification failed during sync (dirs_confirmed=0): {msg}", level="WARN", user=admin_user)
             upsert_user_storage(
-                admin_user,
-                music_root=mr,
-                discovery_dir=dd,
-                various_dir=vd,
-                various_albums_dir=vad,
-                nextcloud_enabled=1 if nc_en else 0,
-                nc_occ_profile="",
-                nc_path_music=nc_m,
-                nc_path_discovery=nc_d,
-                nc_path_various=nc_v,
-                nc_path_various_albums=nc_va,
-                dirs_confirmed=0,
+                uid, music_root=mr, discovery_dir=dd, various_dir=vd, various_albums_dir=vad,
+                nextcloud_enabled=1 if nc_en else 0, nc_occ_profile="",
+                nc_path_music=nc_m, nc_path_discovery=nc_d,
+                nc_path_various=nc_v, nc_path_various_albums=nc_va, dirs_confirmed=0,
             )
-
     if env_str("LISTENBRAINZ_USER"):
         if not only_missing or not (cur_u and cur_u.get("lb_user")):
             lb_tok_val = env_str("LISTENBRAINZ_TOKEN") or None
             if only_missing and cur_u and cur_u.get("lb_token"):
                 lb_tok_val = None
-            update_user_profile(
-                admin_user,
-                lb_user=env_str("LISTENBRAINZ_USER"),
-                lb_token=lb_tok_val,
-            )
+            update_user_profile(uid, lb_user=env_str("LISTENBRAINZ_USER"), lb_token=lb_tok_val)
 
 
 def migrate_legacy_json_if_needed(
@@ -1315,127 +1602,16 @@ def migrate_legacy_json_if_needed(
     force_session_overwrite: bool = False,
     on_corrupted: str = "keep",
 ) -> dict:
-    """
-    Migrates legacy JSON caches into SQLite.
-    on_corrupted:
-      - 'keep': logs ERROR, keeps corrupted file intact, leaves legacy_migrated unset.
-      - 'reset': moves unrecoverable files to *.corrupted.bak so caches rebuild cleanly, marks legacy_migrated=1.
-    """
+    """In v3, initializes schema_version=3 (failing closed on unmigrated v2 DB) and ensures sentinel."""
     init_db()
-    admin_user = admin_username or env_str("ND_USER", "admin")
-    report = {"repaired": [], "corrupted": [], "migrated": []}
-
     if get_setting("legacy_migrated") != "1":
-        ensure_user(
-            admin_user,
-            is_admin=True,
-            sso_enabled=True,
-            nd_token=env_str("ND_TOKEN", "") or None,
-            nd_salt=env_str("ND_SALT", "") or None,
-        )
-        storage = get_user_storage(admin_user)
-        if not storage.get("music_root"):
-            sync_admin_from_env(admin_user)
-
-        all_clean = True
-
-        def _load_legacy(path: Path, expected: str) -> tuple[Any, str]:
-            if not path.exists():
-                return None, "missing"
-            try:
-                raw_text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                log_msg(f"Failed to read legacy file {path}: {exc}", level="ERROR")
-                return None, "corrupted"
-            data, st = _repair_and_parse_json(raw_text, expected)
-            if st == "repaired":
-                log_msg(f"Recovered corrupted legacy JSON automatically: {path.name}", level="WARN")
-                report["repaired"].append(str(path))
-            elif st == "corrupted":
-                log_msg(f"Legacy JSON file is corrupted and could not be repaired: {path}", level="ERROR")
-                report["corrupted"].append(str(path))
-            return data, st
-
-        mb_cache_path = Path(os.getenv("MB_CACHE_FILE") or str(STATE_DIR / "mb_cache.json"))
-        data, st = _load_legacy(mb_cache_path, "mb_cache")
-        if st in ("ok", "repaired"):
-            if isinstance(data, dict):
-                put_mb_cache_entries({str(k): v for k, v in data.items() if isinstance(v, dict)})
-            mb_cache_path.rename(mb_cache_path.with_suffix(".json.migrated.bak"))
-            report["migrated"].append(str(mb_cache_path))
-        elif st == "corrupted":
-            if on_corrupted == "reset":
-                mb_cache_path.rename(mb_cache_path.with_suffix(".json.corrupted.bak"))
-            else:
-                all_clean = False
-
-        queue_path = Path(os.getenv("RETRY_QUEUE_FILE") or str(STATE_DIR / "mb_retry_queue.json"))
-        data, st = _load_legacy(queue_path, "dict")
-        if st in ("ok", "repaired"):
-            if isinstance(data, dict) and data.get("mbids"):
-                set_mb_retry_queue(
-                    [str(x) for x in data["mbids"] if x],
-                    retry_after=float(data.get("retry_after", 0.0)),
-                    retry_streak=int(data.get("retry_streak", 0)),
-                )
-            queue_path.rename(queue_path.with_suffix(".json.migrated.bak"))
-            report["migrated"].append(str(queue_path))
-        elif st == "corrupted":
-            if on_corrupted == "reset":
-                queue_path.rename(queue_path.with_suffix(".json.corrupted.bak"))
-            else:
-                all_clean = False
-
-        state_path = Path(os.getenv("STATE_FILE") or str(STATE_DIR / "discovery_state.json"))
-        data, st = _load_legacy(state_path, "dict")
-        if st in ("ok", "repaired"):
-            if isinstance(data, dict):
-                for slot, info in (data.get("playlists") or {}).items():
-                    if isinstance(info, dict):
-                        upsert_playlist_state(
-                            admin_user,
-                            str(slot),
-                            str(info.get("id") or ""),
-                            int(info.get("count") or 0),
-                        )
-                if "session_index" in data:
-                    set_setting(f"yadal_session_idx:{admin_user}", str(int(data["session_index"])))
-            state_path.rename(state_path.with_suffix(".json.migrated.bak"))
-            report["migrated"].append(str(state_path))
-        elif st == "corrupted":
-            if on_corrupted == "reset":
-                state_path.rename(state_path.with_suffix(".json.corrupted.bak"))
-            else:
-                all_clean = False
-
-        bl_path = Path(os.getenv("BLACKLIST_FILE") or str(STATE_DIR / "discovery_blacklist.json"))
-        data, st = _load_legacy(bl_path, "blacklist")
-        if st in ("ok", "repaired"):
-            if isinstance(data, list):
-                add_blacklist(admin_user, {str(x) for x in data if x})
-            bl_path.rename(bl_path.with_suffix(".json.migrated.bak"))
-            report["migrated"].append(str(bl_path))
-        elif st == "corrupted":
-            if on_corrupted == "reset":
-                bl_path.rename(bl_path.with_suffix(".json.corrupted.bak"))
-            else:
-                all_clean = False
-
-        if all_clean:
-            set_setting("legacy_migrated", "1")
-    else:
-        ensure_user(admin_user, is_admin=True, sso_enabled=True)
-
-    _migrate_plaintext_sessions(admin_user, force_overwrite=force_session_overwrite)
-    return report
+        set_setting("legacy_migrated", "1")
+    with contextlib.suppress(Exception):
+        ensure_master_key_sentinel()
+    return {"repaired": [], "corrupted": [], "migrated": []}
 
 
-def update_job_progress(
-    job_id: str,
-    pct: float,
-    stage: str = "",
-    detail: str = "",
-) -> None:
+def update_job_progress(job_id: str, pct: float, stage: str = "", detail: str = "") -> None:
     if not job_id:
         return
     clamped = max(0.0, min(100.0, float(pct)))
@@ -1447,17 +1623,19 @@ def update_job_progress(
             )
 
 
-def set_storage_progress(username: str, payload: dict) -> None:
-    if not username:
+def set_storage_progress(identifier: str, payload: dict) -> None:
+    uid = resolve_user_id(identifier)
+    if not uid:
         return
     with contextlib.suppress(Exception):
-        set_setting(f"storage_progress:{username}", json.dumps(payload, ensure_ascii=False))
+        set_setting(f"storage_progress:{uid}", json.dumps(payload, ensure_ascii=False))
 
 
-def get_storage_progress(username: str) -> dict:
-    if not username:
+def get_storage_progress(identifier: str) -> dict:
+    uid = resolve_user_id(identifier)
+    if not uid:
         return {"status": "idle", "step": "", "percent": 0, "detail": "", "completed": []}
-    raw = get_setting(f"storage_progress:{username}", "")
+    raw = get_setting(f"storage_progress:{uid}", "")
     if raw:
         with contextlib.suppress(Exception):
             data = json.loads(raw)
@@ -1508,6 +1686,7 @@ def set_global_playlist_limits(*, max_total: int, max_per_artist: int, max_rec_p
 
 
 def resolve_effective_playlist_params(user_row: dict | None) -> dict:
+    """Exact integer arithmetic (G03): rec_count is ALWAYS <= floor(eff_total * max_rec_pct / 100)."""
     limits = get_global_playlist_limits()
     ur = user_row or {}
 
@@ -1526,7 +1705,9 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
     else:
         eff_artist = saved_artist
 
-    local_count = max(0, min(eff_total, round(eff_total * eff_local / 100.0)))
+    max_rec_count = (eff_total * int(limits["max_rec_pct"])) // 100
+    min_local_count = eff_total - max_rec_count
+    local_count = max(min_local_count, min(eff_total, (eff_total * eff_local + 99) // 100))
     rec_count = eff_total - local_count
 
     c_tot = eff_total != saved_total
@@ -1547,6 +1728,8 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
             "rec_pct": 100 - eff_local,
             "local_count": local_count,
             "rec_count": rec_count,
+            "min_local_count": min_local_count,
+            "max_rec_count": max_rec_count,
         },
         "limits": limits,
         "clamped": {
@@ -1558,25 +1741,11 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
     }
 
 
-def _fingerprint_file_nofollow(fp: Path) -> tuple[int, int, int, int, str] | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(fp), flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        head = os.read(fd, 65536)
-        prefix_hash = hashlib.sha256(head).hexdigest()
-        return int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), prefix_hash
-    finally:
-        os.close(fd)
-
-
-def record_job_files(job_id: str, username: str, paths: list[Path | str]) -> None:
+def record_job_files(job_id: str, identifier: str, paths: list[Path | str]) -> None:
     if not job_id or not paths:
+        return
+    uid = resolve_user_id(identifier)
+    if not uid:
         return
     now = time.time()
     rows = []
@@ -1586,20 +1755,22 @@ def record_job_files(job_id: str, username: str, paths: list[Path | str]) -> Non
         fp = Path(p)
         if fp.is_symlink():
             continue
-        ident = _fingerprint_file_nofollow(fp)
+        ident = fingerprint_file_nofollow(fp)
         if ident is None:
             continue
+        dev_id, inode, size_b, mtime_ns, sha_pref, sym_tgt = ident
+        if sym_tgt:
+            continue
         mpath = normalize_managed_path(fp)
-        dev_id, inode, size_b, mtime_ns, sha_pref = ident
-        rows.append((job_id, username, mpath, dev_id, inode, size_b, mtime_ns, sha_pref, now))
+        rows.append((job_id, uid, mpath, dev_id, inode, size_b, mtime_ns, sha_pref, "present", now))
     if not rows:
         return
     with contextlib.suppress(Exception):
         with db_tx() as conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO job_files"
-                "(job_id, username, file_path, dev_id, inode, size_bytes, mtime_ns, sha256_prefix, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(job_id, user_id, file_path, dev_id, inode, size_bytes, mtime_ns, sha256_prefix, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
 
@@ -1618,85 +1789,149 @@ def list_job_files(job_id: str) -> list[str]:
         conn.close()
 
 
-def count_job_files(job_id: str) -> int:
+def count_job_files(job_id: str, *, include_conflicts: bool = False) -> int:
     if not job_id:
         return 0
     conn = get_conn()
     try:
-        row = conn.execute("SELECT COUNT(*) AS c FROM job_files WHERE job_id=?", (job_id,)).fetchone()
+        if include_conflicts:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM job_files WHERE job_id=? AND status != 'deleted'",
+                (job_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM job_files WHERE job_id=? AND status='present'",
+                (job_id,),
+            ).fetchone()
         return int(row["c"]) if row else 0
     finally:
         conn.close()
 
 
-def delete_job_files(job_id: str, allowed_roots: list[Path]) -> tuple[int, int]:
-    """Deletes ONLY files matching recorded (dev, inode, size, mtime_ns, sha256_prefix) inside allowed_roots."""
+def delete_job_files_detailed(job_id: str, allowed_roots: list[Path]) -> dict[str, int]:
+    """
+    F04: Verifies identity with dir_fd + O_NOFOLLOW before unlinking.
+    Preserves conflict / io_error rows in job_files with updated status; removes only deleted/missing rows.
+    """
+    stats = {"deleted": 0, "missing": 0, "conflict": 0, "io_error": 0, "skipped": 0}
     if not job_id:
-        return 0, 0
+        return stats
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT file_path, dev_id, inode, size_bytes, mtime_ns, sha256_prefix "
+            "SELECT id, file_path, dev_id, inode, size_bytes, mtime_ns, sha256_prefix, status "
             "FROM job_files WHERE job_id=? ORDER BY id ASC",
             (job_id,),
         ).fetchall()
     finally:
         conn.close()
     if not rows:
-        return 0, 0
+        return stats
     roots = [r.resolve() for r in allowed_roots if r]
-    deleted = 0
-    skipped = 0
+    ids_to_delete: list[int] = []
+    status_updates: list[tuple[str, int]] = []
     parent_dirs: set[Path] = set()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
     for r in rows:
+        row_id = int(r["id"])
         fp = Path(str(r["file_path"]))
         rec_ino = int(r["inode"] or 0)
+        if str(r["status"] or "") == "conflict":
+            stats["conflict"] += 1
+            stats["skipped"] += 1
+            continue
         if rec_ino <= 0:
-            skipped += 1
+            stats["conflict"] += 1
+            stats["skipped"] += 1
+            status_updates.append(("conflict", row_id))
             continue
         try:
-            if fp.is_symlink() or not fp.exists():
-                skipped += 1
+            if not fp.parent.is_dir():
+                stats["missing"] += 1
+                ids_to_delete.append(row_id)
                 continue
-            rp = fp.resolve(strict=True)
-            if not any(rp.is_relative_to(rt) and rp != rt for rt in roots):
-                skipped += 1
+            parent_rp = fp.parent.resolve(strict=True)
+            if not any((parent_rp == rt or parent_rp.is_relative_to(rt)) for rt in roots):
+                stats["conflict"] += 1
+                stats["skipped"] += 1
+                status_updates.append(("conflict", row_id))
                 continue
-            cur_ident = _fingerprint_file_nofollow(rp)
-            if cur_ident is None:
-                skipped += 1
-                continue
-            c_dev, c_ino, c_size, c_mtime_ns, c_sha = cur_ident
-            if (
-                c_dev != int(r["dev_id"] or 0)
-                or c_ino != rec_ino
-                or c_size != int(r["size_bytes"] or 0)
-                or c_mtime_ns != int(r["mtime_ns"] or 0)
-                or (r["sha256_prefix"] and c_sha != str(r["sha256_prefix"]))
-            ):
-                log_msg(
-                    f"[JOB {job_id}] Refused deleting modified/replaced file at {rp}",
-                    level="WARN",
-                )
-                skipped += 1
-                continue
-            parent_dirs.add(rp.parent)
-            rp.unlink()
-            deleted += 1
+            p_fd = os.open(str(parent_rp), dir_flags)
+            try:
+                f_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    fd = os.open(fp.name, f_flags, dir_fd=p_fd)
+                except FileNotFoundError:
+                    stats["missing"] += 1
+                    ids_to_delete.append(row_id)
+                    continue
+                except OSError as oexc:
+                    if oexc.errno == errno.ELOOP:
+                        stats["conflict"] += 1
+                        stats["skipped"] += 1
+                        status_updates.append(("conflict", row_id))
+                    else:
+                        stats["io_error"] += 1
+                        stats["skipped"] += 1
+                        status_updates.append(("io_error", row_id))
+                    continue
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        stats["conflict"] += 1
+                        stats["skipped"] += 1
+                        status_updates.append(("conflict", row_id))
+                        continue
+                    head = os.read(fd, 65536)
+                    c_sha = hashlib.sha256(head).hexdigest()
+                    if (
+                        int(st.st_dev) != int(r["dev_id"] or 0)
+                        or int(st.st_ino) != rec_ino
+                        or int(st.st_size) != int(r["size_bytes"] or 0)
+                        or int(st.st_mtime_ns) != int(r["mtime_ns"] or 0)
+                        or (r["sha256_prefix"] and c_sha != str(r["sha256_prefix"]))
+                    ):
+                        log_msg(f"[JOB {job_id}] Refused deleting modified/replaced file at {fp}", level="WARN")
+                        stats["conflict"] += 1
+                        stats["skipped"] += 1
+                        status_updates.append(("conflict", row_id))
+                        continue
+                finally:
+                    os.close(fd)
+                os.unlink(fp.name, dir_fd=p_fd)
+                parent_dirs.add(parent_rp)
+                stats["deleted"] += 1
+                ids_to_delete.append(row_id)
+            finally:
+                os.close(p_fd)
         except OSError:
-            skipped += 1
+            stats["io_error"] += 1
+            stats["skipped"] += 1
+            status_updates.append(("io_error", row_id))
+
     for d in sorted(parent_dirs, key=lambda x: len(x.parts), reverse=True):
         with contextlib.suppress(OSError):
             if d not in roots and any(d.is_relative_to(rt) for rt in roots) and d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
+
     with contextlib.suppress(Exception):
         with db_tx() as wconn:
-            wconn.execute("DELETE FROM job_files WHERE job_id=?", (job_id,))
-    return deleted, skipped
+            if ids_to_delete:
+                ph = ",".join("?" for _ in ids_to_delete)
+                wconn.execute(f"DELETE FROM job_files WHERE id IN ({ph})", ids_to_delete)
+            if status_updates:
+                wconn.executemany("UPDATE job_files SET status=? WHERE id=?", status_updates)
+    return stats
+
+
+def delete_job_files(job_id: str, allowed_roots: list[Path]) -> tuple[int, int]:
+    st = delete_job_files_detailed(job_id, allowed_roots)
+    return st["deleted"], st["skipped"]
 
 
 def get_playlist_schedule_status() -> dict:
-    import random
     def _num(key: str, default: float) -> float:
         raw = get_setting(key, "")
         try:
@@ -1728,7 +1963,6 @@ def get_playlist_schedule_status() -> dict:
 
 
 def set_playlist_schedule_settings(*, auto_enabled: bool, interval_days: int, jitter_hours: int) -> dict:
-    import random
     if interval_days < 1 or interval_days > 30:
         raise ValueError("interval_days must be between 1 and 30")
     if jitter_hours < 0 or jitter_hours > 48:
@@ -1748,7 +1982,6 @@ def set_playlist_schedule_settings(*, auto_enabled: bool, interval_days: int, ji
 
 
 def mark_playlist_schedule_run(*, when: float | None = None) -> dict:
-    import random
     ts = float(when) if when is not None else time.time()
     cur = get_playlist_schedule_status()
     interval_days = int(cur["interval_days"])
@@ -1762,49 +1995,54 @@ def mark_playlist_schedule_run(*, when: float | None = None) -> dict:
     return get_playlist_schedule_status()
 
 
-def get_user_identity(username: str) -> dict:
-    """Returns immutable identity and auth_version across both full and downloaders_only modes."""
-    uname = (username or "").strip()
-    if not uname:
-        return {"exists": False, "username": "", "user_id": "", "auth_version": 0, "sso_enabled": False, "is_admin": False}
+def get_user_identity(identifier: str) -> dict:
+    val = str(identifier or "").strip()
+    if not val:
+        return {
+            "exists": False, "username": "", "user_id": "", "nd_instance_key": "",
+            "nd_external_id": "", "auth_version": 0, "sso_enabled": False,
+            "sso_explicitly_blocked": False, "is_admin": False, "has_local_auth": False,
+        }
     conn = get_conn()
     try:
-        urow = conn.execute(
-            "SELECT username, user_id, auth_version, is_admin, sso_enabled FROM users WHERE username=?",
-            (uname,),
-        ).fetchone()
-        larow = conn.execute(
-            "SELECT username, is_admin, auth_version FROM local_auth WHERE username=?",
-            (uname,),
-        ).fetchone()
+        uid = resolve_user_id(val, conn=conn)
+        urow = conn.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone() if uid else None
+        larow = conn.execute("SELECT * FROM local_auth WHERE user_id=?", (uid,)).fetchone() if uid else None
         if not urow and not larow:
-            return {"exists": False, "username": uname, "user_id": "", "auth_version": 0, "sso_enabled": False, "is_admin": False}
-        uid = str(urow["user_id"] or "") if urow else ""
+            return {
+                "exists": False, "username": val, "user_id": "", "nd_instance_key": "",
+                "nd_external_id": "", "auth_version": 0, "sso_enabled": False,
+                "sso_explicitly_blocked": False, "is_admin": False, "has_local_auth": False,
+            }
         u_av = int(urow["auth_version"] or 1) if urow else 1
         l_av = int(larow["auth_version"] or 1) if larow else 0
         return {
             "exists": True,
-            "username": uname,
-            "user_id": uid,
+            "username": str(urow["username"] if urow else larow["username"]),
+            "user_id": str(urow["user_id"] if urow else larow["user_id"]),
+            "nd_instance_key": str(urow["nd_instance_key"] or "") if urow else "",
+            "nd_external_id": str(urow["nd_external_id"] or "") if urow else "",
             "auth_version": u_av * 100000 + l_av if larow else u_av,
             "user_auth_version": u_av,
             "local_auth_version": l_av,
             "sso_enabled": bool(urow["sso_enabled"]) if urow else False,
-            "is_admin": bool((larow["is_admin"] if larow else None) if larow else (urow["is_admin"] if urow else False)),
+            "sso_explicitly_blocked": bool(urow["sso_explicitly_blocked"]) if urow else False,
+            "is_admin": bool(larow["is_admin"] if larow else (urow["is_admin"] if urow else False)),
             "has_local_auth": larow is not None,
         }
     finally:
         conn.close()
 
 
-def increment_user_auth_version(username: str, *, conn: sqlite3.Connection | None = None) -> int:
-    uname = (username or "").strip()
-    if not uname:
-        return 0
+def increment_user_auth_version(identifier: str, *, conn: sqlite3.Connection | None = None) -> int:
     def _run(c: sqlite3.Connection) -> int:
-        c.execute("UPDATE users SET auth_version=COALESCE(auth_version, 1) + 1 WHERE username=?", (uname,))
-        r = c.execute("SELECT auth_version FROM users WHERE username=?", (uname,)).fetchone()
+        uid = resolve_user_id(identifier, conn=c)
+        if not uid:
+            return 0
+        c.execute("UPDATE users SET auth_version=COALESCE(auth_version, 1) + 1 WHERE user_id=?", (uid,))
+        r = c.execute("SELECT auth_version FROM users WHERE user_id=?", (uid,)).fetchone()
         return int(r["auth_version"] or 1) if r else 0
+
     if conn is not None:
         return _run(conn)
     with db_tx() as tx_conn:
@@ -1812,11 +2050,17 @@ def increment_user_auth_version(username: str, *, conn: sqlite3.Connection | Non
 
 
 def revoke_bearer_token(raw_token: str, expires_at: float = 0.0) -> None:
+    """W03: caps attacker-controlled JWT exp to server REVOKED_TOKEN_MAX_DAYS."""
     tok = (raw_token or "").strip()
     if not tok:
         return
     now = time.time()
-    exp = float(expires_at) if expires_at and float(expires_at) > now else (now + 86400.0 * 7)
+    max_ttl = max(3600.0, float(env_int("REVOKED_TOKEN_MAX_DAYS", 7)) * 86400.0)
+    try:
+        cand_exp = float(expires_at) if expires_at else 0.0
+    except (TypeError, ValueError):
+        cand_exp = 0.0
+    exp = min(cand_exp, now + max_ttl) if cand_exp > now else (now + max_ttl)
     thash = hashlib.sha256(tok.encode("utf-8", errors="ignore")).hexdigest()
     with db_tx() as conn:
         conn.execute("DELETE FROM revoked_tokens WHERE expires_at > 0 AND expires_at <= ?", (now,))
@@ -1981,3 +2225,112 @@ def set_server_zip_limits(
         set_setting("zip_total_budget_mb", str(int(zip_total_budget_mb)), conn=conn)
         set_setting("zip_min_free_mb", str(int(zip_min_free_mb)), conn=conn)
     return get_server_zip_limits()
+# ==========================================================================
+# Global Apple Music ISRC -> Song URL Cache (shared per storefront)
+# ==========================================================================
+
+def get_apple_isrc_cache(isrc: str, storefront: str = "") -> dict | None:
+    code = str(isrc or "").strip().upper()
+    sf = str(storefront or "").strip().lower()
+    if not code:
+        return None
+    now = time.time()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT isrc, storefront, song_id, url, artist, title, album, audio_traits_json, release_date, updated_at, expires_at "
+            "FROM apple_isrc_cache WHERE isrc=? AND storefront=? AND (expires_at=0.0 OR expires_at > ?)",
+            (code, sf, now),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "isrc": str(row["isrc"]),
+            "storefront": str(row["storefront"]),
+            "song_id": str(row["song_id"]),
+            "url": str(row["url"]),
+            "artist": str(row["artist"]),
+            "title": str(row["title"]),
+            "album": str(row["album"]),
+            "audio_traits": json.loads(row["audio_traits_json"] or "[]"),
+            "release_date": str(row["release_date"]),
+            "updated_at": float(row["updated_at"] or 0.0),
+            "expires_at": float(row["expires_at"] or 0.0),
+        }
+    finally:
+        conn.close()
+
+
+def put_apple_isrc_cache(
+    isrc: str,
+    storefront: str,
+    *,
+    song_id: str,
+    url: str,
+    artist: str = "",
+    title: str = "",
+    album: str = "",
+    audio_traits: list[str] | None = None,
+    release_date: str = "",
+    ttl_days: int | None = None,
+) -> None:
+    code = str(isrc or "").strip().upper()
+    sf = str(storefront or "").strip().lower()
+    clean_url = str(url or "").strip()
+    if not code or not clean_url:
+        return
+    now = time.time()
+    eff_days = env_int("APPLE_ISRC_CACHE_TTL_DAYS", 90) if ttl_days is None else int(ttl_days)
+    exp = (now + eff_days * 86400.0) if eff_days > 0 else 0.0
+    with db_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO apple_isrc_cache(
+                isrc, storefront, song_id, url, artist, title, album,
+                audio_traits_json, release_date, updated_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(isrc, storefront) DO UPDATE SET
+                song_id=excluded.song_id,
+                url=excluded.url,
+                artist=excluded.artist,
+                title=excluded.title,
+                album=excluded.album,
+                audio_traits_json=excluded.audio_traits_json,
+                release_date=excluded.release_date,
+                updated_at=excluded.updated_at,
+                expires_at=excluded.expires_at
+            """,
+            (
+                code,
+                sf,
+                str(song_id or ""),
+                clean_url,
+                str(artist or "")[:200],
+                str(title or "")[:200],
+                str(album or "")[:200],
+                json.dumps(list(audio_traits or []), ensure_ascii=False),
+                str(release_date or "")[:32],
+                now,
+                exp,
+            ),
+        )
+
+
+def delete_apple_isrc_cache(isrc: str, storefront: str = "") -> None:
+    code = str(isrc or "").strip().upper()
+    sf = str(storefront or "").strip().lower()
+    if not code:
+        return
+    with db_tx() as conn:
+        conn.execute("DELETE FROM apple_isrc_cache WHERE isrc=? AND storefront=?", (code, sf))
+
+
+def count_apple_isrc_cache() -> int:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT COUNT(*) AS c FROM apple_isrc_cache").fetchone()
+        return int(row["c"]) if row else 0
+    except Exception:
+        return 0
+    finally:
+        conn.close()

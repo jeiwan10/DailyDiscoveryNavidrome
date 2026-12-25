@@ -29,7 +29,7 @@ from discovery_modules.db import (
 from discovery_modules.i18n import tr
 from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_debug, log_msg
-from discovery_modules.security import decrypt_secret
+from discovery_modules.security import decrypt_user_secret
 
 
 class TransientMBError(RuntimeError):
@@ -268,7 +268,7 @@ def main() -> None:
         lb_pairs: list[tuple[str, str, str]] = []
         for u in list_users():
             if u.get("service_active") and u.get("lb_user"):
-                lb_pairs.append((u["username"], u["lb_user"], decrypt_secret(u.get("lb_token_enc") or "", u["username"])))
+                lb_pairs.append((u["username"], u["lb_user"], decrypt_user_secret(u.get("lb_token_enc") or "", u["user_id"], legacy_username=u["username"])))
         if not lb_pairs and env_str("LISTENBRAINZ_USER"):
             lb_pairs.append(("", env_str("LISTENBRAINZ_USER"), env_str("LISTENBRAINZ_TOKEN")))
 

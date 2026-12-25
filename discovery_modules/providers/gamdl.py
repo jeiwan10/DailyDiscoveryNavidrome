@@ -25,7 +25,13 @@ from urllib.parse import urlencode, urlsplit
 import random
 from discovery_modules.config import SCRIPT_DIR, env_float, env_int, env_str
 from discovery_modules.logger import log_msg
-from discovery_modules.db import get_user_identity
+from discovery_modules.db import (
+    delete_apple_isrc_cache,
+    get_apple_isrc_cache,
+    get_user_identity,
+    put_apple_isrc_cache,
+    resolve_user_id,
+)
 from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
@@ -44,10 +50,10 @@ from discovery_modules.providers.base import (
 )
 from discovery_modules.security import (
     create_ephemeral_dir,
-    ephemeral_decrypted_file,
-    get_user_state_dir,
-    read_encrypted_bytes,
-    write_encrypted_bytes,
+    ephemeral_decrypted_file_v3,
+    get_user_state_dir_by_id,
+    read_encrypted_bytes_v3,
+    write_encrypted_bytes_v3,
 )
 
 MAX_AUTH_STATE_BYTES = 16 * 1024 * 1024  # Matches gamdl's _MAX_STATE_SIZE.
@@ -71,8 +77,15 @@ _PAIRING_TOKENS: dict[str, dict] = {}
 _PAIRING_LOCK = threading.Lock()
 
 
-def _enc_auth_path(username: str) -> Path:
-    return get_user_state_dir(username) / "gamdl_auth.enc"
+def _require_uid(identifier: str) -> str:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        raise ValueError(f"Unknown user identity: {identifier!r}")
+    return uid
+
+
+def _enc_auth_path(identifier: str) -> Path:
+    return get_user_state_dir_by_id(_require_uid(identifier)) / "gamdl_auth.enc"
 
 
 def _gamdl_bin() -> str:
@@ -85,7 +98,8 @@ def _gamdl_bin() -> str:
 @contextlib.contextmanager
 def _gamdl_auth_lock(username: str, timeout_sec: float = 0.0) -> Iterator[None]:
     """Serialize read/modify/write-back of gamdl_auth.enc across cron and web worker."""
-    lock_path = get_user_state_dir(username) / ".gamdl_auth.lock"
+    uid = _require_uid(username)
+    lock_path = get_user_state_dir_by_id(uid) / ".gamdl_auth.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fh = lock_path.open("a+", encoding="utf-8")
     acquired = False
@@ -247,17 +261,18 @@ def _extract_storefront_from_raw(raw_bytes: bytes) -> str:
 
 def get_user_gamdl_storefront(username: str, requested_storefront: str = "") -> str:
     from discovery_modules.db import get_setting, set_setting
+    uid = resolve_user_id(username) if username else ""
     req = (requested_storefront or "").strip().lower()
     if req and req != "auto":
         if re.fullmatch(r"[a-z]{2}", req):
-            if username:
-                set_setting(f"gamdl_storefront_manual:{username}", req)
+            if uid:
+                set_setting(f"gamdl_storefront_manual:{uid}", req)
             return req
-    if username:
-        manual = get_setting(f"gamdl_storefront_manual:{username}", "").strip().lower()
+    if uid:
+        manual = get_setting(f"gamdl_storefront_manual:{uid}", "").strip().lower()
         if manual and re.fullmatch(r"[a-z]{2}", manual):
             return manual
-        detected = get_setting(f"gamdl_storefront:{username}", "").strip().lower()
+        detected = get_setting(f"gamdl_storefront:{uid}", "").strip().lower()
         if detected and re.fullmatch(r"[a-z]{2}", detected):
             return detected
     env_sf = env_str("GAMDL_STOREFRONT", "").strip().lower()
@@ -301,15 +316,28 @@ def _relaxed_query_variants(q: str) -> list[str]:
         relaxed.append(" ".join(words[:-1]))
     return [r for r in relaxed if r.strip()]
 
-def import_auth_snapshot(username: str, raw_bytes: bytes) -> dict:
-    """Validate offline and store apple-auth.json encrypted in state/users/<user>/."""
+def import_auth_snapshot(
+    username: str,
+    raw_bytes: bytes,
+    *,
+    expected_user_id: str = "",
+    expected_auth_version: int | None = None,
+) -> dict:
+    """Validate offline and store apple-auth.json encrypted in state/users/id_<uid>/."""
     ok, msg, meta = validate_auth_snapshot(raw_bytes)
     if not ok:
         return {"ok": False, "error": msg}
-    enc_p = _enc_auth_path(username)
+    uid = _require_uid(username)
+    if expected_user_id and uid != expected_user_id:
+        return {"ok": False, "error": "Identity changed during import."}
+    enc_p = get_user_state_dir_by_id(uid) / "gamdl_auth.enc"
     try:
-        with _gamdl_auth_lock(username, timeout_sec=5.0):
-            write_encrypted_bytes(enc_p, raw_bytes, username=username)
+        with _gamdl_auth_lock(uid, timeout_sec=5.0):
+            if expected_auth_version is not None:
+                cur_ident = get_user_identity(uid)
+                if not cur_ident.get("exists") or int(cur_ident.get("auth_version") or 0) != int(expected_auth_version):
+                    return {"ok": False, "error": "Account permissions changed during import."}
+            write_encrypted_bytes_v3(enc_p, raw_bytes, user_id=uid)
     except TimeoutError:
         return {
             "ok": False,
@@ -319,7 +347,7 @@ def import_auth_snapshot(username: str, raw_bytes: bytes) -> dict:
     sf_extracted = _extract_storefront_from_raw(raw_bytes)
     if sf_extracted:
         from discovery_modules.db import set_setting
-        set_setting(f"gamdl_storefront:{username}", sf_extracted)
+        set_setting(f"gamdl_storefront:{uid}", sf_extracted)
     log_msg("[gamdl] Imported and encrypted apple-auth.json snapshot", user=username)
     return {
         "ok": True,
@@ -350,7 +378,11 @@ def _safe_gamdl_error(exc: BaseException) -> str:
 
 def verify_auth_snapshot(username: str) -> dict:
     """Reopen the saved encrypted session without prompting to confirm Store/AMP health."""
-    enc_p = _enc_auth_path(username)
+    uid = resolve_user_id(username)
+    if not uid:
+        return {"ok": False, "error": "No saved Apple Music session."}
+    username = uid
+    enc_p = get_user_state_dir_by_id(uid) / "gamdl_auth.enc"
     if not enc_p.is_file() or enc_p.stat().st_size <= 10:
         return {"ok": False, "error": "No saved Apple Music session."}
     try:
@@ -368,7 +400,7 @@ def verify_auth_snapshot(username: str) -> dict:
 
     try:
         with _gamdl_auth_lock(username):
-            with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=True) as auth_tmp:
+            with ephemeral_decrypted_file_v3(enc_p, _require_uid(username), "apple-auth.json", write_back=True) as auth_tmp:
                 res = asyncio.run(_check(auth_tmp))
         if res.get("storefront"):
             from discovery_modules.db import set_setting
@@ -392,23 +424,26 @@ def _prune_pairing_tokens_locked(now: float) -> None:
         _PAIRING_TOKENS.pop(h, None)
 
 
-def create_pairing_token(username: str, import_url: str) -> dict:
-    ident = get_user_identity(username)
+def create_pairing_token(identifier: str, import_url: str) -> dict:
+    ident = get_user_identity(identifier)
     if not ident.get("exists"):
         raise RuntimeError("Account does not exist")
+    uid = str(ident["user_id"])
     raw_token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
     now = time.time()
     exp = now + PAIRING_TOKEN_TTL_SEC
     with _PAIRING_LOCK:
         _prune_pairing_tokens_locked(now)
-        for h in [k for k, v in _PAIRING_TOKENS.items() if v.get("username") == username]:
+        for h in [k for k, v in _PAIRING_TOKENS.items() if v.get("user_id") == uid]:
             _PAIRING_TOKENS.pop(h, None)
         _PAIRING_TOKENS[digest] = {
-            "username": username,
-            "user_id": ident.get("user_id") or "",
+            "username": str(ident["username"]),
+            "user_id": uid,
             "auth_version": int(ident.get("auth_version") or 1),
             "exp": exp,
+            "in_flight": False,
+            "reserved_until": 0.0,
         }
     cmd = (
         f'(d="$(mktemp -d)" && trap \'rm -rf "$d"\' EXIT && '
@@ -426,23 +461,28 @@ def create_pairing_token(username: str, import_url: str) -> dict:
     }
 
 
-def revoke_pairing_tokens(username: str | None = None) -> int:
+def revoke_pairing_tokens(identifier: str | None = None) -> int:
     with _PAIRING_LOCK:
-        if username is None:
+        if identifier is None:
             cnt = len(_PAIRING_TOKENS)
             _PAIRING_TOKENS.clear()
             return cnt
-        victims = [k for k, v in _PAIRING_TOKENS.items() if v.get("username") == username]
+        uid = resolve_user_id(identifier)
+        victims = [
+            k for k, v in _PAIRING_TOKENS.items()
+            if (uid and v.get("user_id") == uid) or v.get("username") == identifier
+        ]
         for k in victims:
             _PAIRING_TOKENS.pop(k, None)
         return len(victims)
 
 
-def consume_pairing_token(raw_token: str) -> str | None:
+def reserve_pairing_token(raw_token: str, *, reserve_ttl_sec: float = 90.0) -> tuple[dict | None, str]:
+    """W05: Atomically validates & reserves pairing token BEFORE multipart parsing."""
     from discovery_modules.local_auth import is_downloaders_only
     tok = (raw_token or "").strip()
     if not tok or len(tok) > 256:
-        return None
+        return None, "missing_or_invalid"
     digest = hashlib.sha256(tok.encode("ascii", errors="ignore")).hexdigest()
     now = time.time()
     with _PAIRING_LOCK:
@@ -453,25 +493,54 @@ def consume_pairing_token(raw_token: str) -> str | None:
                 matched_key = k
                 break
         if matched_key is None:
-            return None
-        info = _PAIRING_TOKENS.pop(matched_key)
+            return None, "not_found"
+        info = _PAIRING_TOKENS[matched_key]
         if now >= float(info.get("exp", 0.0)):
-            return None
-    uname = str(info.get("username") or "").strip()
-    if not uname:
+            _PAIRING_TOKENS.pop(matched_key, None)
+            return None, "expired"
+        if info.get("in_flight") and now < float(info.get("reserved_until", 0.0)):
+            return None, "already_in_flight"
+        uid = str(info.get("user_id") or "").strip()
+        exp_av = int(info.get("auth_version") or -1)
+        info["in_flight"] = True
+        info["reserved_until"] = now + max(15.0, float(reserve_ttl_sec))
+
+    ident = get_user_identity(uid)
+    valid = (
+        ident.get("exists")
+        and ident.get("user_id") == uid
+        and int(ident.get("auth_version") or 0) == exp_av
+        and (ident.get("has_local_auth") if is_downloaders_only() else (ident.get("is_admin") or (ident.get("sso_enabled") and not ident.get("sso_explicitly_blocked"))))
+    )
+    if not valid:
+        with _PAIRING_LOCK:
+            _PAIRING_TOKENS.pop(matched_key, None)
+        return None, "revoked"
+    return {
+        "digest": matched_key,
+        "user_id": uid,
+        "username": str(ident["username"]),
+        "auth_version": exp_av,
+    }, ""
+
+
+def finalize_pairing_token(digest: str, *, consume: bool = True) -> None:
+    if not digest:
+        return
+    with _PAIRING_LOCK:
+        if consume:
+            _PAIRING_TOKENS.pop(digest, None)
+        elif digest in _PAIRING_TOKENS:
+            _PAIRING_TOKENS[digest]["in_flight"] = False
+            _PAIRING_TOKENS[digest]["reserved_until"] = 0.0
+
+
+def consume_pairing_token(raw_token: str) -> str | None:
+    res, _ = reserve_pairing_token(raw_token)
+    if not res:
         return None
-    ident = get_user_identity(uname)
-    if not ident.get("exists"):
-        return None
-    if ident.get("user_id") != str(info.get("user_id") or "") or int(ident.get("auth_version") or 0) != int(info.get("auth_version") or -1):
-        return None
-    if is_downloaders_only():
-        if not ident.get("has_local_auth"):
-            return None
-    else:
-        if not (ident.get("is_admin") or ident.get("sso_enabled")):
-            return None
-    return uname
+    finalize_pairing_token(res["digest"], consume=True)
+    return res["user_id"]
 
 
 # --- Option B: Direct Python API Auth (no PTY / no prompt_toolkit TUI) ---
@@ -517,6 +586,7 @@ def start_api_auth(
             "active_subscription": None,
         }
 
+    username = _require_uid(username)
     enc_p = _enc_auth_path(username)
     cancelled = threading.Event()
     cred_q: queue.Queue = queue.Queue(maxsize=1)
@@ -572,7 +642,7 @@ def start_api_auth(
             # to avoid burning Apple's offline device authorization limit (failureType=3058).
             if not reset_device and enc_p.is_file() and enc_p.stat().st_size > 10:
                 with _gamdl_auth_lock(username):
-                    existing = read_encrypted_bytes(enc_p, username=username)
+                    existing = read_encrypted_bytes_v3(enc_p, user_id=username)
                 if existing:
                     fd = os.open(str(ap_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                     try:
@@ -631,7 +701,7 @@ def start_api_auth(
                         state["step"] = "cancelled"
                         state["message"] = "Authentication cancelled."
                         return
-                write_encrypted_bytes(enc_p, new_bytes, username=username)
+                write_encrypted_bytes_v3(enc_p, new_bytes, user_id=username)
             if storefront:
                 from discovery_modules.db import set_setting
                 set_setting(f"gamdl_storefront:{username}", storefront.strip().lower())
@@ -700,6 +770,7 @@ def _snapshot_api_auth_unlocked(st: dict | None) -> dict:
 
 
 def submit_api_auth(username: str, *, email: str = "", password: str = "", code: str = "") -> dict:
+    username = resolve_user_id(username) or username
     should_sleep = False
     with _GAMDL_API_LOCK:
         st = _GAMDL_API.get(username)
@@ -741,6 +812,7 @@ def submit_api_auth(username: str, *, email: str = "", password: str = "", code:
 
 
 def cancel_api_auth(username: str) -> dict:
+    username = resolve_user_id(username) or username
     with _GAMDL_API_LOCK:
         st = _GAMDL_API.get(username)
         if st and not st.get("done"):
@@ -754,6 +826,7 @@ def cancel_api_auth(username: str) -> dict:
 
 
 def get_api_auth_status(username: str) -> dict:
+    username = resolve_user_id(username) or username
     with _GAMDL_API_LOCK:
         return _snapshot_api_auth_unlocked(_GAMDL_API.get(username))
 
@@ -774,7 +847,10 @@ class GamdlProvider(BaseProvider):
         return Path(b).is_file() or shutil.which(b) is not None
 
     def get_auth_status(self, username: str) -> dict:
-        ap = _enc_auth_path(username)
+        uid = resolve_user_id(username)
+        if not uid:
+            return {"authenticated": False, "expired": False, "detail": "Not signed in"}
+        ap = get_user_state_dir_by_id(uid) / "gamdl_auth.enc"
         ok = ap.is_file() and ap.stat().st_size > 10
         return {"authenticated": ok, "expired": False, "detail": "apple-auth encrypted" if ok else "Not signed in"}
 
@@ -860,7 +936,10 @@ class GamdlProvider(BaseProvider):
         stype: str,
         limit: int,
     ) -> list[dict] | None:
-        enc_p = _enc_auth_path(username)
+        uid = resolve_user_id(username)
+        if not uid:
+            return None
+        enc_p = get_user_state_dir_by_id(uid) / "gamdl_auth.enc"
         if not enc_p.is_file() or enc_p.stat().st_size <= 10:
             return None
         try:
@@ -921,7 +1000,7 @@ class GamdlProvider(BaseProvider):
 
         try:
             with _gamdl_auth_lock(username, timeout_sec=3.0):
-                with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=False) as auth_tmp:
+                with ephemeral_decrypted_file_v3(enc_p, uid, "apple-auth.json", write_back=False) as auth_tmp:
                     return asyncio.run(_run(auth_tmp))
         except TimeoutError:
             log_msg("[gamdl] AMP search skipped (session lock busy); falling back to iTunes Search API", level="DEBUG", user=username)
@@ -1131,26 +1210,200 @@ class GamdlProvider(BaseProvider):
                 pass
         return None
 
+    _COMPILATION_RE = re.compile(
+        r"\b(?:greatest\s+hits|best\s+of|ultimate\s+collection|the\s+essential|anthology|compilation|soundtrack|ost)\b",
+        re.IGNORECASE,
+    )
+    _ISRC_CODE_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
+
+    @classmethod
+    def _pick_best_apple_song(cls, songs: list[dict], artist: str = "", title: str = "") -> dict | None:
+        """Deterministically selects the best song-only Apple Music entry (never music-videos)."""
+        ta, tt = normalize(artist), normalize(title)
+        scored: list[tuple] = []
+        for row in songs or []:
+            if not isinstance(row, dict):
+                continue
+            rtype = str(row.get("type") or "songs").strip().lower()
+            if rtype not in ("songs", "song"):
+                continue
+            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+            url = str(attrs.get("url") or "").strip()
+            if not cls._is_safe_apple_url(url):
+                continue
+            song_id = str(row.get("id") or "").strip()
+            r_artist = str(attrs.get("artistName") or "").strip()
+            r_title = str(attrs.get("name") or "").strip()
+            r_album = str(attrs.get("albumName") or "").strip()
+            traits = [str(t).strip().lower() for t in (attrs.get("audioTraits") or []) if t]
+            rel_date = str(attrs.get("releaseDate") or "").strip()
+            has_play = 1 if isinstance(attrs.get("playParams"), dict) else 0
+
+            if "hi-res-lossless" in traits:
+                q_tier = 3
+            elif "lossless" in traits:
+                q_tier = 2
+            else:
+                q_tier = 1
+
+            title_exact = 1 if (tt and normalize(r_title) == tt) else 0
+            artist_match = 1 if (ta and (ta in normalize(r_artist) or normalize(r_artist) in ta)) else 0
+            not_comp = 0 if cls._COMPILATION_RE.search(r_album) else 1
+            date_digits = re.sub(r"\D+", "", rel_date)[:8]
+            date_score = -int(date_digits) if len(date_digits) == 8 else -99999999
+            id_tie = -int(song_id) if song_id.isdigit() else 0
+
+            scored.append((
+                (has_play, q_tier, title_exact, artist_match, not_comp, date_score, id_tie),
+                {
+                    "song_id": song_id,
+                    "url": url,
+                    "artist": r_artist,
+                    "title": r_title,
+                    "album": r_album,
+                    "audio_traits": traits,
+                    "release_date": rel_date,
+                },
+            ))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return scored[0][1]
+
+    def _resolve_isrc_to_song_url(
+        self,
+        isrc: str,
+        username: str,
+        *,
+        artist: str = "",
+        title: str = "",
+        auth_tmp: Path | None = None,
+    ) -> tuple[str | None, str, bool]:
+        """
+        Resolves an ISRC strictly to a song URL via global apple_isrc_cache first,
+        then authenticated AppleMusicApi.get_songs_by_isrc() (never music-videos).
+        Returns (url_or_None, storefront_used, from_cache).
+        """
+        code = str(isrc or "").strip().upper()
+        if code.startswith("ISRC:"):
+            code = code[5:].strip().upper()
+        if not self._ISRC_CODE_RE.fullmatch(code):
+            return None, "", False
+
+        sf = get_user_gamdl_storefront(username)
+        cached = get_apple_isrc_cache(code, sf)
+        if cached and self._is_safe_apple_url(cached.get("url") or ""):
+            log_msg(f"[gamdl] ISRC cache hit: {code} ({sf}) -> {cached['url']}", level="DEBUG", user=username)
+            return str(cached["url"]), sf, True
+
+        if auth_tmp is None or not auth_tmp.is_file():
+            return None, sf, False
+        try:
+            from gamdl.api import AppleMusicApi
+        except ImportError:
+            return None, sf, False
+
+        async def _fetch(path: Path) -> tuple[str, list[dict]]:
+            async with await AppleMusicApi.from_apple_auth(path) as api:
+                api_sf = str(api.storefront or "").strip().lower()
+                raw = await asyncio.wait_for(api.get_songs_by_isrc(code), timeout=20.0)
+                items = (raw or {}).get("data") or []
+                return api_sf, (items if isinstance(items, list) else [])
+
+        try:
+            api_sf, items = asyncio.run(_fetch(auth_tmp))
+        except Exception as exc:
+            log_msg(f"[gamdl] ISRC lookup failed ({code}): {_safe_gamdl_error(exc)}", level="WARN", user=username)
+            return None, sf, False
+
+        eff_sf = api_sf if re.fullmatch(r"[a-z]{2}", api_sf) else sf
+        if api_sf and re.fullmatch(r"[a-z]{2}", api_sf):
+            from discovery_modules.db import set_setting
+            uid_s = resolve_user_id(username)
+            if uid_s:
+                set_setting(f"gamdl_storefront:{uid_s}", api_sf)
+
+        picked = self._pick_best_apple_song(items, artist=artist, title=title)
+        if not picked:
+            log_msg(f"[gamdl] ISRC {code} ({eff_sf}) returned no songs in Apple Music catalog", level="DEBUG", user=username)
+            return None, eff_sf, False
+
+        put_apple_isrc_cache(
+            code,
+            eff_sf,
+            song_id=picked["song_id"],
+            url=picked["url"],
+            artist=picked["artist"],
+            title=picked["title"],
+            album=picked["album"],
+            audio_traits=picked["audio_traits"],
+            release_date=picked["release_date"],
+        )
+        if sf and sf != eff_sf:
+            put_apple_isrc_cache(
+                code,
+                sf,
+                song_id=picked["song_id"],
+                url=picked["url"],
+                artist=picked["artist"],
+                title=picked["title"],
+                album=picked["album"],
+                audio_traits=picked["audio_traits"],
+                release_date=picked["release_date"],
+            )
+        log_msg(
+            f"[gamdl] ISRC resolved & cached: {code} ({eff_sf}) -> {picked['artist']} - {picked['title']} [{picked['album']}]",
+            level="DEBUG",
+            user=username,
+        )
+        return picked["url"], eff_sf, False
+
     def download_track(self, query: TrackQuery, outdir: Path, username: str, *, dry_run: bool = False) -> DownloadResult:
         enc_p = _enc_auth_path(username)
         if not enc_p.is_file():
             return DownloadResult(ok=False, failed=True, provider=self.name, error="Apple auth not configured")
-        target_arg = f"isrc:{query.isrcs[0]}" if query.isrcs else self._itunes_fallback_url(query.artist, query.title, username=username)
-        if not target_arg:
-            return DownloadResult(ok=False, not_found=True, provider=self.name)
-        outdir.mkdir(parents=True, exist_ok=True)
         if dry_run:
-            log_msg(f"[DRY-RUN] gamdl: {query.artist} - {query.title} ({target_arg}) -> {outdir}", user=username)
+            dry_target = ""
+            for isrc_c in (query.isrcs or []):
+                c_url, _, _ = self._resolve_isrc_to_song_url(isrc_c, username, artist=query.artist, title=query.title, auth_tmp=None)
+                if c_url:
+                    dry_target = c_url
+                    break
+            dry_target = dry_target or (f"isrc:{query.isrcs[0]}" if query.isrcs else (self._itunes_fallback_url(query.artist, query.title, username=username) or ""))
+            if not dry_target:
+                return DownloadResult(ok=False, not_found=True, provider=self.name, reason="not_in_catalog")
+            log_msg(f"[DRY-RUN] gamdl: {query.artist} - {query.title} ({dry_target}) -> {outdir}", user=username)
             return DownloadResult(ok=False, provider=self.name)
 
+        outdir.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".gamdl_stage_", dir=str(outdir)))
-        log_msg(f"gamdl: {query.artist} - {query.title} ({target_arg}) -> {outdir}", user=username)
+        used_isrc = ""
+        used_sf = ""
+        from_cache = False
+        target_arg: str | None = None
+        out_txt = ""
         try:
             with _gamdl_auth_lock(username):
-                with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=True) as auth_tmp:
+                with ephemeral_decrypted_file_v3(enc_p, _require_uid(username), "apple-auth.json", write_back=True) as auth_tmp:
+                    for isrc_c in (query.isrcs or []):
+                        r_url, r_sf, r_cached = self._resolve_isrc_to_song_url(
+                            isrc_c, username, artist=query.artist, title=query.title, auth_tmp=auth_tmp
+                        )
+                        if r_url:
+                            target_arg = r_url
+                            used_isrc = str(isrc_c).strip().upper()
+                            used_sf = r_sf
+                            from_cache = r_cached
+                            break
+                    if not target_arg:
+                        target_arg = self._itunes_fallback_url(query.artist, query.title, username=username)
+                    if not target_arg:
+                        return DownloadResult(ok=False, not_found=True, provider=self.name, reason="not_in_catalog")
+
+                    log_msg(f"gamdl: {query.artist} - {query.title} ({target_arg}) -> {outdir}", user=username)
                     base_cmd, _, _ = self._base_cmd(auth_tmp, outdir, target_mode="various")
                     cmd = base_cmd + ["--output-dir", str(stage), target_arg]
-                    rc, _, timed_out = run_streaming_command(
+                    rc, out_txt, timed_out = run_streaming_command(
                         cmd,
                         cwd=stage,
                         timeout=env_int("YADAL_TIMEOUT_SEC", 120),
@@ -1159,6 +1412,8 @@ class GamdlProvider(BaseProvider):
             if timed_out:
                 return DownloadResult(ok=False, failed=True, provider=self.name, error="timeout")
             if rc != 0:
+                if from_cache and used_isrc and ("404" in out_txt or "not found" in out_txt.lower()):
+                    delete_apple_isrc_cache(used_isrc, used_sf)
                 return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={rc}")
 
             rejected: list[str] = []
@@ -1198,14 +1453,28 @@ class GamdlProvider(BaseProvider):
         outdir.mkdir(parents=True, exist_ok=True)
         stage: Path | None = None
         try:
+            used_isrc = ""
+            used_sf = ""
+            from_cache = False
             with _gamdl_auth_lock(username):
-                with ephemeral_decrypted_file(enc_p, username, "apple-auth.json", write_back=True) as auth_tmp:
+                with ephemeral_decrypted_file_v3(enc_p, _require_uid(username), "apple-auth.json", write_back=True) as auth_tmp:
+                    effective_url = url
+                    if url.lower().startswith("isrc:"):
+                        r_url, r_sf, r_cached = self._resolve_isrc_to_song_url(
+                            url[5:].strip(), username, auth_tmp=auth_tmp
+                        )
+                        if not r_url:
+                            return False, "ISRC not found in Apple Music songs catalog"
+                        effective_url = r_url
+                        used_isrc = url[5:].strip().upper()
+                        used_sf = r_sf
+                        from_cache = r_cached
                     base_cmd, dest, use_flat_staging = self._base_cmd(
                         auth_tmp, outdir, target_mode=target_mode, folder_name=folder_name
                     )
                     # Always isolate downloads inside a private per-job staging dir across ALL modes
                     stage = Path(tempfile.mkdtemp(prefix=".gamdl_stage_", dir=str(dest)))
-                    cmd = base_cmd + ["--output-dir", str(stage), url]
+                    cmd = base_cmd + ["--output-dir", str(stage), effective_url]
                     rc, output, timed_out = run_streaming_command(
                         cmd,
                         cwd=stage,
@@ -1219,6 +1488,8 @@ class GamdlProvider(BaseProvider):
             if timed_out:
                 return False, "timeout"
             if rc != 0:
+                if from_cache and used_isrc and ("404" in output or "not found" in output.lower()):
+                    delete_apple_isrc_cache(used_isrc, used_sf)
                 return False, f"rc={rc}"
 
             if use_flat_staging:
@@ -1289,6 +1560,7 @@ def _snapshot_gamdl_pty(st: dict | None) -> dict:
 
 def start_pty_auth(username: str) -> dict:
     global _GAMDL_PTY_GEN
+    username = _require_uid(username)
     now = time.monotonic()
     with _GAMDL_LOCK:
         cur = _GAMDL_PTY.get(username)
@@ -1313,7 +1585,7 @@ def start_pty_auth(username: str) -> dict:
     enc_p = _enc_auth_path(username)
     if enc_p.is_file() and enc_p.stat().st_size > 10:
         with _gamdl_auth_lock(username):
-            existing = read_encrypted_bytes(enc_p, username=username)
+            existing = read_encrypted_bytes_v3(enc_p, user_id=username)
         if existing:
             fd = os.open(str(ap_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
@@ -1391,7 +1663,7 @@ def start_pty_auth(username: str) -> dict:
             if is_current and proc.returncode == 0 and ap_tmp.is_file() and ap_tmp.stat().st_size > 10:
                 new_bytes = ap_tmp.read_bytes()
                 with _gamdl_auth_lock(username):
-                    write_encrypted_bytes(enc_p, new_bytes, username=username)
+                    write_encrypted_bytes_v3(enc_p, new_bytes, user_id=username)
                 ok_val = True
             else:
                 ok_val = False
@@ -1407,6 +1679,7 @@ def start_pty_auth(username: str) -> dict:
 
 
 def send_pty_input(username: str, text: str) -> dict:
+    username = resolve_user_id(username) or username
     with _GAMDL_LOCK:
         st = _GAMDL_PTY.get(username)
     if not st or st["done"]:
@@ -1421,5 +1694,6 @@ def send_pty_input(username: str, text: str) -> dict:
 
 
 def get_pty_status(username: str) -> dict:
+    username = resolve_user_id(username) or username
     with _GAMDL_LOCK:
         return _snapshot_gamdl_pty(_GAMDL_PTY.get(username))

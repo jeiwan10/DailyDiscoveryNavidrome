@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from discovery_modules.config import SCRIPT_DIR, env_int, env_str
-from discovery_modules.db import get_setting, get_user, set_setting
+from discovery_modules.db import get_setting, get_user, resolve_user_id, set_setting
 from discovery_modules.i18n import tr
 from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import (
@@ -31,6 +31,7 @@ from discovery_modules.providers.base import (
     is_valid_audio_file,
     move_file_unique_atomic,
     normalize_text as normalize,
+    redact_secrets,
     run_streaming_command,
     sanitize_filename_stem,
     sanitize_path_component,
@@ -39,11 +40,11 @@ from discovery_modules.providers.base import (
 )
 from discovery_modules.security import (
     create_ephemeral_dir,
-    ephemeral_decrypted_file,
-    get_user_state_dir,
-    read_encrypted_json,
-    write_encrypted_bytes,
-    write_encrypted_json,
+    ephemeral_decrypted_file_v3,
+    get_user_state_dir_by_id,
+    read_encrypted_json_v3,
+    write_encrypted_bytes_v3,
+    write_encrypted_json_v3,
 )
 
 _PTY_SESSIONS: dict[str, dict] = {}
@@ -61,37 +62,45 @@ _YADAL_THREAD_LOCKS: dict[str, threading.RLock] = {}
 _YADAL_THREAD_LOCKS_GUARD = threading.Lock()
 
 
-def _user_enc_session_path(username: str) -> Path:
-    return get_user_state_dir(username) / "yadal_session.enc"
+def _require_uid(identifier: str) -> str:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        raise ValueError(f"Unknown user identity: {identifier!r}")
+    return uid
+
+
+def _user_enc_session_path(identifier: str) -> Path:
+    return get_user_state_dir_by_id(_require_uid(identifier)) / "yadal_session.enc"
 
 
 @contextlib.contextmanager
-def _yadal_session_lock(username: str):
-    """Reentrant per-user lock (thread RLock + cross-process flock) for yadal_session.enc."""
+def _yadal_session_lock(identifier: str):
+    """Reentrant per-user lock keyed by immutable user_id."""
+    uid = _require_uid(identifier)
     depths = getattr(_YADAL_LOCK_LOCAL, "depths", None)
     if depths is None:
         depths = {}
         _YADAL_LOCK_LOCAL.depths = depths
-    if depths.get(username, 0) > 0:
-        depths[username] += 1
+    if depths.get(uid, 0) > 0:
+        depths[uid] += 1
         try:
             yield
         finally:
-            depths[username] -= 1
+            depths[uid] -= 1
         return
     with _YADAL_THREAD_LOCKS_GUARD:
-        tlock = _YADAL_THREAD_LOCKS.setdefault(username, threading.RLock())
+        tlock = _YADAL_THREAD_LOCKS.setdefault(uid, threading.RLock())
     with tlock:
-        lock_path = get_user_state_dir(username) / ".yadal_session.lock"
+        lock_path = get_user_state_dir_by_id(uid) / ".yadal_session.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fh = lock_path.open("a+", encoding="utf-8")
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            depths[username] = 1
+            depths[uid] = 1
             try:
                 yield
             finally:
-                depths[username] = 0
+                depths[uid] = 0
         finally:
             with contextlib.suppress(OSError):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
@@ -99,8 +108,11 @@ def _yadal_session_lock(username: str):
                 fh.close()
 
 
-def get_user_session_files(username: str) -> list[str]:
-    enc_p = _user_enc_session_path(username)
+def get_user_session_files(identifier: str) -> list[str]:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        return []
+    enc_p = get_user_state_dir_by_id(uid) / "yadal_session.enc"
     if enc_p.is_file():
         return [str(enc_p)]
     u = get_user(username)
@@ -152,7 +164,7 @@ def _refresh_tidal_session(path: Path, data: dict, username: str) -> str:
     with contextlib.suppress(OSError):
         if path.suffix == ".enc":
             with _yadal_session_lock(username):
-                write_encrypted_json(path, data, username=username)
+                write_encrypted_json_v3(path, data, user_id=_require_uid(username))
         else:
             payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             fd, tmp_name = tempfile.mkstemp(prefix=".yadal_sess_", dir=str(path.parent))
@@ -179,7 +191,7 @@ def _load_tidal_session_auth(session_file: str | None, username: str, *, force_r
     lock_ctx = _yadal_session_lock(username) if path.suffix == ".enc" else contextlib.nullcontext()
     with lock_ctx:
         if path.suffix == ".enc":
-            data = read_encrypted_json(path, username=username)
+            data = read_encrypted_json_v3(path, user_id=_require_uid(username))
         else:
             try:
                 data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
@@ -299,7 +311,7 @@ def _get_session_secrets(session_file: str | None, username: str) -> list[str]:
     try:
         if path.suffix == ".enc":
             with _yadal_session_lock(username):
-                data = read_encrypted_json(path, username=username)
+                data = read_encrypted_json_v3(path, user_id=_require_uid(username))
         else:
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except Exception:
@@ -410,7 +422,8 @@ class YadalProvider(BaseProvider):
         files = get_user_session_files(username)
         if not files:
             return None
-        key = f"yadal_session_idx:{username}"
+        uid = resolve_user_id(username) or username
+        key = f"yadal_session_idx:{uid}"
         idx = int(get_setting(key, "0") or "0")
         chosen = files[idx % len(files)]
         set_setting(key, str((idx + 1) % len(files)))
@@ -424,7 +437,7 @@ class YadalProvider(BaseProvider):
         p = Path(session_file)
         if p.suffix == ".enc":
             with _yadal_session_lock(username):
-                with ephemeral_decrypted_file(p, username, "session.json", write_back=True) as tmp_p:
+                with ephemeral_decrypted_file_v3(p, _require_uid(username), "session.json", write_back=True) as tmp_p:
                     yield str(tmp_p)
         else:
             yield session_file
@@ -580,6 +593,7 @@ def _snapshot_pty_status(st: dict | None) -> dict:
 
 def start_pty_auth(username: str) -> dict:
     global _PTY_GEN
+    username = _require_uid(username)
     now = time.monotonic()
     with _PTY_LOCK:
         cur = _PTY_SESSIONS.get(username)
@@ -696,7 +710,7 @@ def start_pty_auth(username: str) -> dict:
                 src_sess = session_tmp if session_tmp.is_file() else (alt_sess if alt_sess.is_file() else None)
                 if src_sess and src_sess.stat().st_size > 10:
                     with _yadal_session_lock(username):
-                        write_encrypted_bytes(enc_target, src_sess.read_bytes(), username=username)
+                        write_encrypted_bytes_v3(enc_target, src_sess.read_bytes(), user_id=username)
                     ok_val = True
                 else:
                     ok_val = ("logged in as:" in state["output"]) or ("using token from session file" in state["output"])
@@ -716,6 +730,7 @@ def start_pty_auth(username: str) -> dict:
 
 
 def send_pty_input(username: str, text: str) -> dict:
+    username = resolve_user_id(username) or username
     with _PTY_LOCK:
         st = _PTY_SESSIONS.get(username)
     if not st or st.get("done") or st.get("status") != "active":
@@ -730,5 +745,6 @@ def send_pty_input(username: str, text: str) -> dict:
 
 
 def get_pty_status(username: str) -> dict:
+    username = resolve_user_id(username) or username
     with _PTY_LOCK:
         return _snapshot_pty_status(_PTY_SESSIONS.get(username))

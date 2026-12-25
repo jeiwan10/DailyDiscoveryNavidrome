@@ -714,6 +714,7 @@ class DownloadResult:
     provider: str = ""
     downloaded_files: list[Path] = field(default_factory=list)
     error: str = ""
+    reason: str = ""  # ok | not_in_catalog | policy_rejected | temp_error | provider_unavailable | auth_error
 
 
 class BaseProvider(ABC):

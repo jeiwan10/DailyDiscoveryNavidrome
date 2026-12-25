@@ -72,34 +72,34 @@ To protect against unauthenticated resource exhaustion and denial-of-service via
 ```
 [ Master Key: state/.master.key (0600) ]
                    │
-                   ▼ (HKDF-SHA256, salt=username)
-[ Per-User Fernet Encryption Key ]
+                   ▼ (HKDF-SHA256, salt=b"uid:<user_id>")
+[ Per-User Fernet Encryption Key (u3enc:) ]
                    │
-                   ├──► state/users/u_<hash>/yadal_session.enc (0600)
-                   ├──► state/users/u_<hash>/yamdl_token.enc   (0600)
-                   ├──► state/users/u_<hash>/yamdl_proxy.enc   (0600)
-                   └──► state/users/u_<hash>/gamdl_auth.enc    (0600)
+                   ├──► state/users/id_<user_id>/yadal_session.enc (0600)
+                   ├──► state/users/id_<user_id>/yamdl_token.enc   (0600)
+                   ├──► state/users/id_<user_id>/yamdl_proxy.enc   (0600)
+                   └──► state/users/id_<user_id>/gamdl_auth.enc    (0600)
 ```
 
-### 3.1 Per-User Key Derivation (HKDF-SHA256)
-- The server initializes a 32-byte master encryption key (`state/.master.key`, mode `0600`, owned by `SVC_USER:SVC_GROUP`).
-- Individual user encryption keys are derived on-the-fly using `HKDF-SHA256`:
+### 3.1 Immutable UUID Identity & Per-User Key Derivation (v3.0.0)
+- **Immutable User Identity (W01):** Accounts are permanently keyed by an immutable 32-character hexadecimal UUIDv4 (`user_id`). In Navidrome mode, accounts are anchored to the tuple `(nd_instance_key, nd_external_id)`. Renaming usernames in Navidrome preserves all tokens, settings, and file history without credential re-encryption. Reusing a username with a different external account is rejected with `HTTP 403 Forbidden`.
+- **HKDF-SHA256 Derivation:** Individual user encryption keys (`u3enc:`) are derived on-the-fly using `HKDF-SHA256` with the immutable user UUID:
   ```python
   HKDF(
       algorithm=hashes.SHA256(),
       length=32,
-      salt=username.encode("utf-8"),
+      salt=f"uid:{user_id}".encode("utf-8"),
       info=b"daily-discovery-user-key-v1"
   ).derive(master_key)
   ```
-- No user can decrypt another user's session tokens or credentials, even with direct read access to the encrypted `.enc` files on disk.
+- **Master Key Fail-Closed Protection (O02):** The server verifies `.master.key` integrity via an encrypted database sentinel (`master_key_check`). If the key file is missing, empty, or unreadable while encrypted state exists, the server fails closed with `MasterKeyMissingError` rather than generating a replacement key.
 
 ### 3.2 Collision-Free State Directories
-To eliminate username collision vulnerabilities (e.g. ASCII vs non-ASCII transliteration conflicts), user state directories are derived strictly from a 24-character SHA-256 digest:
+User state directories are derived strictly from the verified immutable UUID:
 ```
-state/users/u_<sha256(username)[:24]>/
+state/users/id_<user_id>/
 ```
-Each state directory contains an immutable `.owner` verification file. On directory initialization, ownership is validated to prevent account hijacking or unauthorized directory reuse.
+Each state directory contains an immutable `.owner` verification file (`uid:<user_id>`). On directory initialization, ownership is validated to prevent directory reuse or account hijacking.
 
 ### 3.3 Ephemeral In-Memory Execution (`/dev/shm`)
 When third-party tools require decrypted session files (such as `yadal` or `gamdl`), credentials are decrypted exclusively into temporary subdirectories inside `/dev/shm` (Linux RAM-backed `tmpfs`, mode `0700`):
@@ -235,25 +235,25 @@ Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'
 
 ## 3. Хранение учётных данных, шифрование и изоляция процессов
 
-### 3.1 Раздельное шифрование ключами пользователей (HKDF-SHA256)
-- При установке генерируется 32-байтный мастер-ключ (`state/.master.key`, права `0600`, владелец `SVC_USER:SVC_GROUP`).
-- Индивидуальные ключи шифрования пользователей вычисляются в оперативной памяти через `HKDF-SHA256`:
+### 3.1 Неизменяемая идентичность UUID и производные ключи HKDF-SHA256 (v3.0.0)
+- **Неизменяемый ключ идентичности (W01):** В архитектуре v3.0.0 первичным ключом пользователя является 32-символьный hex UUIDv4 (`user_id`). В режиме Navidrome запись привязывается к паре `(nd_instance_key, nd_external_id)`. Переименование пользователя в Navidrome полностью сохраняет все токены, настройки и историю файлов. Повторное использование старого логина новым внешним аккаунтом блокируется с `HTTP 403 Forbidden`.
+- **Производные ключи HKDF-SHA256:** Ключи шифрования пользователей (`u3enc:`) вычисляются в оперативной памяти по неизменяемому UUID:
   ```python
   HKDF(
       algorithm=hashes.SHA256(),
       length=32,
-      salt=username.encode("utf-8"),
+      salt=f"uid:{user_id}".encode("utf-8"),
       info=b"daily-discovery-user-key-v1"
   ).derive(master_key)
   ```
-- Даже имея доступ к зашифрованным файлам `.enc` на диске, один пользователь не может расшифровать токены другого.
+- **Защита мастер-ключа от перезаписи (O02):** Сервер проверяет целостность `.master.key` по зашифрованному маркеру в БД (`master_key_check`). Если файл ключа отсутствует или пуст при наличии зашифрованных данных, система прерывает работу с ошибкой `MasterKeyMissingError`.
 
-### 3.2 Коллизионно-стойкие имена каталогов
-Каталоги пользователей на диске формируются строго по 24-символьному SHA-256 хэшу логина:
+### 3.2 Изолированные каталоги пользователей
+Каталоги пользователей на диске формируются строго по неизменяемому UUID:
 ```
-state/users/u_<sha256(username)[:24]>/
+state/users/id_<user_id>/
 ```
-Внутри каждого каталога создаётся защищённый маркер `.owner`. При каждом обращении сервер сверяет владельца, полностью исключая коллизии разноязычных или спецсимвольных логинов.
+Каждый каталог содержит маркер `.owner` со значением `uid:<user_id>`. При обращении сервер проверяет совпадение владельца.
 
 ### 3.3 Работа в оперативной памяти (`/dev/shm`)
 Если стороннему загрузчику (`yadal` или `gamdl`) требуется файл сессии, данные расшифровываются исключительно во временную папку в `/dev/shm` (RAM tmpfs, режим `0700`):

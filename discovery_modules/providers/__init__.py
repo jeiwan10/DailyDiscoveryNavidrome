@@ -32,6 +32,7 @@ def download_with_fallback(
 ) -> DownloadResult:
     attempted_any = False
     any_error = False
+    any_policy_rejected = False
     last_error = ""
     last_provider = ""
 
@@ -66,11 +67,27 @@ def download_with_fallback(
             last_error = res.error
             log_msg(f"[{pname}] Failed for {query.artist} - {query.title}: {res.error}; trying next provider", level="WARN", user=username)
             continue
+        if res.reason == "policy_rejected":
+            any_policy_rejected = True
+            last_error = res.error or "lossless_unavailable"
+            log_debug(f"[{pname}] Rejected by quality policy: {query.artist} - {query.title}", user=username)
+            continue
         if res.not_found:
             log_debug(f"[{pname}] Not found: {query.artist} - {query.title}", user=username)
 
     if not attempted_any:
-        return DownloadResult(ok=False, failed=True, not_found=False, provider="", error="No authenticated provider available")
+        return DownloadResult(
+            ok=False, failed=True, not_found=False, provider="",
+            error="No authenticated provider available", reason="provider_unavailable",
+        )
     if any_error:
-        return DownloadResult(ok=False, failed=True, not_found=False, provider=last_provider, error=last_error or "Provider error")
-    return DownloadResult(ok=False, failed=False, not_found=True, provider=last_provider)
+        return DownloadResult(
+            ok=False, failed=True, not_found=False, provider=last_provider,
+            error=last_error or "Provider error", reason="temp_error",
+        )
+    if any_policy_rejected:
+        return DownloadResult(
+            ok=False, failed=False, not_found=False, provider=last_provider,
+            error=last_error or "lossless_unavailable", reason="policy_rejected",
+        )
+    return DownloadResult(ok=False, failed=False, not_found=True, provider=last_provider, reason="not_in_catalog")

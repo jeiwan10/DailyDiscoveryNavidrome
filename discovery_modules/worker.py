@@ -35,6 +35,7 @@ from discovery_modules.db import (
     get_server_zip_limits,
     get_system_nd_creds,
     get_user,
+    get_user_identity,
     get_user_storage,
     init_db,
     is_job_cancel_requested,
@@ -150,7 +151,7 @@ def _build_multipart_zips(
         })
     return parts_meta
 _CURRENT_JOB_LOCK = threading.Lock()
-_CURRENT_JOB: dict = {"running": False, "job_id": "", "task": "idle", "username": "", "started_at": None}
+_CURRENT_JOB: dict = {"running": False, "job_id": "", "task": "idle", "user_id": "", "username": "", "started_at": None}
 
 
 def get_worker_status() -> dict:
@@ -184,17 +185,58 @@ def _build_zip_basename(dl_dir: Path, files: list[Path]) -> str:
     return f"various_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
 
 
-def _admin_start_scan() -> None:
+def _admin_start_scan() -> tuple[bool, str]:
     nd_url = env_str("NAVIDROME_URL", "http://127.0.0.1:4533").rstrip("/")
     nd_user, nd_token, nd_salt = get_system_nd_creds()
     if not (nd_user and nd_token and nd_salt):
-        return
-    params = urlencode([
+        return True, "skipped_no_creds"
+    body = urlencode([
         ("u", nd_user), ("t", nd_token), ("s", nd_salt),
         ("v", "1.16.1"), ("c", "daily_discovery_worker"), ("f", "json"),
-    ])
-    with contextlib.suppress(Exception):
-        urllib.request.urlopen(f"{nd_url}/rest/startScan?{params}", timeout=15).read()
+    ]).encode("utf-8")
+    req = urllib.request.Request(
+        f"{nd_url}/rest/startScan",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        sr = data.get("subsonic-response", {})
+        if sr.get("status") != "ok":
+            err = str((sr.get("error") or {}).get("message") or "subsonic_error")
+            log_msg(f"[SCAN] Navidrome startScan failed: {err}", level="WARN")
+            return False, err
+        return True, "ok"
+    except Exception as exc:
+        safe_e = redact_secrets(str(exc), [nd_token, nd_salt])[:140]
+        log_msg(f"[SCAN] Navidrome startScan exception: {safe_e}", level="WARN")
+        return False, safe_e
+
+
+def _verify_job_grant(user_id: str, job_type: str, payload: dict) -> tuple[bool, str]:
+    """W02: Re-verifies account eligibility & auth_version before running/committing a job."""
+    ident = get_user_identity(user_id)
+    if not ident.get("exists"):
+        return False, "Account no longer exists"
+    if is_downloaders_only():
+        if not ident.get("has_local_auth"):
+            return False, "Local account disabled"
+    else:
+        if not ident.get("is_admin") and (not ident.get("sso_enabled") or ident.get("sso_explicitly_blocked")):
+            return False, "User SSO access disabled or blocked"
+    g_uid = str(payload.get("grant_user_id") or "")
+    g_av = payload.get("grant_auth_version")
+    if g_uid and ident.get("user_id") != g_uid:
+        return False, "Job owner identity mismatch"
+    if g_av is not None and int(ident.get("auth_version") or 0) != int(g_av):
+        return False, "Access revoked or permissions changed after job was queued"
+    if job_type in ("discovery_run", "weekly_sync") and not is_downloaders_only():
+        u_row = get_user(str(ident["user_id"]))
+        if not u_row or not u_row.get("service_active"):
+            return False, "Recommendation service paused for user"
+    return True, ""
 
 
 def _cleanup_orphan_zip_dirs() -> None:
@@ -285,11 +327,13 @@ def _run_bounded_py_subprocess(cmd: list[str], *, cwd: Path, timeout: int = 3600
 def _exec_weekly_sync_job(job: dict, payload: dict) -> dict:
     if is_downloaders_only():
         return {"status": "cancelled", "ok": False}
-    username = job["username"]
+    uid = str(job.get("user_id") or "").strip()
+    username = str(job.get("username") or uid)
     venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
     py_bin = str(venv_py) if venv_py.is_file() else sys.executable or "/usr/bin/python3"
     job_id = str(job.get("job_id") or "")
-    cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), f"--user={username}", "--weekly-only"]
+    target_arg = f"--user-id={uid}" if uid else f"--user={username}"
+    cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), target_arg, "--weekly-only"]
     if job_id:
         cmd.append(f"--job-id={job_id}")
     if payload.get("no_download"):
@@ -328,17 +372,17 @@ def _check_scheduled_playlist_runs() -> None:
         conn = get_conn()
         try:
             active_rows = conn.execute(
-                "SELECT DISTINCT username FROM jobs_queue WHERE job_type='discovery_run' AND status IN ('queued', 'running')"
+                "SELECT DISTINCT user_id FROM jobs_queue WHERE job_type='discovery_run' AND status IN ('queued', 'running')"
             ).fetchall()
-            already_active = {str(r["username"]) for r in active_rows}
+            already_active = {str(r["user_id"]) for r in active_rows}
         finally:
             conn.close()
         eligible = []
         for u in list_users():
-            uname = str(u.get("username") or "")
-            st = get_user_storage(uname)
-            if u.get("service_active") and st.get("dirs_confirmed") and uname not in already_active:
-                eligible.append(uname)
+            uid_u = str(u.get("user_id") or "")
+            st = get_user_storage(uid_u)
+            if u.get("service_active") and st.get("dirs_confirmed") and uid_u and uid_u not in already_active:
+                eligible.append(uid_u)
         if not eligible:
             mark_playlist_schedule_run(when=now)
             return
@@ -355,30 +399,38 @@ def _check_scheduled_playlist_runs() -> None:
     conn = get_conn()
     try:
         active_rows = conn.execute(
-            "SELECT DISTINCT username FROM jobs_queue WHERE job_type='discovery_run' AND status IN ('queued', 'running')"
+            "SELECT DISTINCT user_id FROM jobs_queue WHERE job_type='discovery_run' AND status IN ('queued', 'running')"
         ).fetchall()
-        already_active = {str(r["username"]) for r in active_rows}
+        already_active = {str(r["user_id"]) for r in active_rows}
     finally:
         conn.close()
 
     remaining: list[str] = []
     newly_enqueued = 0
-    for idx_u, uname in enumerate(pending):
-        u_row = get_user(uname)
-        st = get_user_storage(uname)
-        if not u_row or not u_row.get("service_active") or not st.get("dirs_confirmed"):
-            failed_users.append(uname)
+    for idx_u, uid_or_name in enumerate(pending):
+        u_row = get_user(uid_or_name)
+        if not u_row:
+            failed_users.append(uid_or_name)
             continue
-        if uname in already_active:
-            enqueued_users.append(uname)
+        uid_u = str(u_row["user_id"])
+        st = get_user_storage(uid_u)
+        if not u_row.get("service_active") or not st.get("dirs_confirmed"):
+            failed_users.append(uid_u)
+            continue
+        if uid_u in already_active:
+            enqueued_users.append(uid_u)
             continue
         jid = secrets.token_hex(16)
-        ok, kind, _ = enqueue_job_with_limits(jid, uname, "discovery_run", {"init": False, "dry_run": False, "no_download": False})
+        ok, kind, _ = enqueue_job_with_limits(
+            jid, uid_u, "discovery_run",
+            {"init": False, "dry_run": False, "no_download": False},
+            username=str(u_row["username"]),
+        )
         if ok:
-            enqueued_users.append(uname)
+            enqueued_users.append(uid_u)
             newly_enqueued += 1
         elif kind == "user":
-            remaining.append(uname)
+            remaining.append(uid_u)
             continue
         else:
             remaining.extend(pending[idx_u:])
@@ -396,13 +448,15 @@ def _check_scheduled_playlist_runs() -> None:
 def _exec_discovery_job(job: dict, payload: dict) -> dict:
     if is_downloaders_only():
         return {"status": "cancelled", "ok": False}
-    username = job["username"]
+    uid = str(job.get("user_id") or "").strip()
+    username = str(job.get("username") or uid)
     is_init = bool(payload.get("init"))
     dry_run = bool(payload.get("dry_run"))
     venv_py = SCRIPT_DIR / "venv" / "bin" / "python"
     py_bin = str(venv_py) if venv_py.is_file() else sys.executable or "/usr/bin/python3"
     job_id = str(job.get("job_id") or "")
-    cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), f"--user={username}"]
+    target_arg = f"--user-id={uid}" if uid else f"--user={username}"
+    cmd = [py_bin, str(SCRIPT_DIR / "daily_discovery.py"), target_arg]
     if job_id:
         cmd.append(f"--job-id={job_id}")
     update_job_progress(job_id, 5.0, "starting", f"Starting discovery ({username})")
@@ -438,7 +492,8 @@ def _exec_discovery_job(job: dict, payload: dict) -> dict:
 
 def _exec_provider_download(job: dict, payload: dict) -> dict:
     job_id = job["job_id"]
-    username = job["username"]
+    uid = str(job.get("user_id") or "").strip() or str(job.get("username") or "")
+    username = str(job.get("username") or uid)
     url = payload["url"]
     target = payload.get("target", "various")
     provider_name = payload.get("provider") or detect_provider_from_url(url)
@@ -446,7 +501,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
     if not prov or not prov.is_available():
         raise RuntimeError(f"Provider '{provider_name}' is not installed or unavailable")
 
-    storage = get_user_storage(username)
+    storage = get_user_storage(uid)
     if not storage or not storage.get("dirs_confirmed"):
         if target != "zip":
             raise RuntimeError(tr("storage_not_confirmed"))
@@ -547,20 +602,20 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             }
             if "resume_from_idx" in inspect.signature(prov.download_url).parameters:
                 dl_kwargs["resume_from_idx"] = max(1, int(payload.get("resume_from_idx") or 1))
-            ok, detail = prov.download_url(url, outdir, username, **dl_kwargs)
+            ok, detail = prov.download_url(url, outdir, uid, **dl_kwargs)
         finally:
             watch_stop.set()
             wd_thread.join(timeout=2)
 
         if target != "zip" and created_files:
-            record_job_files(job_id, username, created_files)
+            record_job_files(job_id, uid, created_files)
 
         if quota_abort_reason["msg"]:
             raise RuntimeError(quota_abort_reason["msg"])
 
         if detail == "cancelled" or cancel_ev.is_set() or is_job_cancel_requested(job_id):
             deleted_cnt = 0
-            if target != "zip" and created_files:
+            if target != "zip" and (created_files or count_job_files(job_id) > 0):
                 conn_c = get_conn()
                 try:
                     crow = conn_c.execute("SELECT result_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
@@ -672,33 +727,44 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             }
 
         if cancel_ev.is_set() or is_job_cancel_requested(job_id):
-            return {"status": "cancelled", "cancelled": True, "created_files_count": len(created_files), "deleted_files_count": 0}
+            return {"status": "cancelled", "cancelled": True, "created_files_count": count_job_files(job_id) or len(created_files), "deleted_files_count": 0}
+
+        grant_ok_end, grant_err_end = _verify_job_grant(uid, "provider_download", payload)
+        if not grant_ok_end:
+            log_msg(f"[DL {job_id}] Stopping post-download actions: {grant_err_end}", level="WARN", user=username)
+            return {"status": "cancelled", "cancelled": True, "error": grant_err_end, "created_files_count": count_job_files(job_id) or len(created_files)}
 
         scan_ok = True
         if storage.get("nextcloud_enabled") and nc_rel:
             update_job_progress(job_id, 90.0, "scanning_nc", f"Nextcloud scan: {nc_rel}")
             scan_ok = run_nextcloud_scan_for_user(storage, [nc_rel], tag=f"DL {job_id}", username=username)
 
-        u = get_user(username)
+        nd_scan_ok = True
+        nd_scan_err = ""
+        u = get_user(uid)
         if not is_downloaders_only() and u and u.get("is_admin"):
-            _admin_start_scan()
+            nd_scan_ok, nd_scan_err = _admin_start_scan()
 
+        total_recorded = count_job_files(job_id) or len(created_files)
         if not scan_ok:
             log_msg(tr("dl_scan_failed"), level="WARN", user=username)
             return {
                 "status": "done_scan_failed",
                 "scan_failed": True,
+                "nd_scan_failed": not nd_scan_ok,
+                "nd_scan_error": nd_scan_err if not nd_scan_ok else "",
                 "scope": target,
                 "nc_paths": [nc_rel],
-                "created_files_count": len(created_files),
+                "created_files_count": total_recorded,
                 "partial_summary": partial_summary,
             }
 
-        final_st = "done_partial_error" if partial_summary else "done"
-        total_recorded = count_job_files(job_id) or len(created_files)
+        final_st = "done_partial_error" if (partial_summary or not nd_scan_ok) else "done"
         log_msg(tr("web_yadal_done", job=job_id), user=username)
         return {
             "status": final_st,
+            "nd_scan_failed": not nd_scan_ok,
+            "nd_scan_error": nd_scan_err if not nd_scan_ok else "",
             "created_files_count": total_recorded,
             "partial_summary": partial_summary,
         }
@@ -709,9 +775,10 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
 
 
 def _exec_nextcloud_scan(job: dict, payload: dict) -> dict:
-    username = job["username"]
+    uid = str(job.get("user_id") or "").strip() or str(job.get("username") or "")
+    username = str(job.get("username") or uid)
     scope = payload.get("scope", "all")
-    storage = get_user_storage(username)
+    storage = get_user_storage(uid)
     if not storage or not storage.get("nextcloud_enabled"):
         raise RuntimeError("Nextcloud is disabled for this user")
     scope_map = {
@@ -782,17 +849,29 @@ def _worker_loop() -> None:
                 continue
 
             job_id = job["job_id"]
-            username = job["username"]
+            user_id = str(job.get("user_id") or "").strip()
+            username = str(job.get("username") or user_id)
             job_type = job["job_type"]
             payload = json.loads(job.get("payload_json") or "{}")
-            user_obj = get_user(username) or {}
+            user_obj = get_user(user_id or username) or {}
+            if user_obj:
+                user_id = str(user_obj.get("user_id") or user_id)
+                username = str(user_obj.get("username") or username)
             user_lang = user_obj.get("ui_lang") or None
+
+            if job_type in ("discovery_run", "weekly_sync", "provider_download"):
+                g_ok, g_err = _verify_job_grant(user_id or username, job_type, payload)
+                if not g_ok:
+                    log_msg(f"[JOB {job_id}] Cancelled before execution: {g_err}", level="WARN", user=username)
+                    finish_job(job_id, "cancelled", result={"status": "cancelled", "reason": g_err}, error=g_err)
+                    continue
 
             with _CURRENT_JOB_LOCK:
                 _CURRENT_JOB.update({
                     "running": True,
                     "job_id": job_id,
                     "task": f"{job_type} ({username})",
+                    "user_id": user_id,
                     "username": username,
                     "started_at": time.time(),
                 })
@@ -821,6 +900,7 @@ def _worker_loop() -> None:
                         "running": False,
                         "job_id": "",
                         "task": "idle",
+                        "user_id": "",
                         "username": "",
                         "started_at": None,
                     })

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import contextlib
+import errno
 import os
 import re
 import shlex
@@ -12,11 +13,15 @@ from typing import Callable
 
 from discovery_modules.config import LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_bool, env_str
 from discovery_modules.db import (
+    fingerprint_file_nofollow,
     get_conn,
+    get_managed_file,
     is_managed_file,
     list_managed_files_fifo,
+    mark_managed_file_status,
     normalize_managed_path,
     register_managed_file,
+    resolve_user_id,
     unregister_managed_file,
     upsert_user_storage,
 )
@@ -233,6 +238,35 @@ def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
     return False, "occ command must be 'php .../occ', 'sudo -u <user> php .../occ', 'docker|podman exec ... php .../occ', or '.../occ'."
 
 
+def is_no_new_privs_active() -> bool:
+    """O04: Detects systemd NoNewPrivileges=true from /proc/self/status."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("NoNewPrivs:"):
+                return line.split(":", 1)[1].strip() == "1"
+    except OSError:
+        pass
+    return False
+
+
+def check_occ_runtime_compatibility(occ_cmd: str) -> tuple[bool, str]:
+    """O04: Warns when an OCC command relies on sudo under NoNewPrivileges=true."""
+    raw = (occ_cmd or "").strip()
+    if not raw:
+        return True, ""
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        return False, "Invalid OCC command syntax."
+    if tokens and Path(tokens[0]).name == "sudo" and is_no_new_privs_active():
+        return (
+            False,
+            "OCC command uses 'sudo', which cannot switch users while systemd NoNewPrivileges=true is active. "
+            "Use direct 'php .../occ' (as matching service user) or 'docker/podman exec'.",
+        )
+    return True, ""
+
+
 def validate_nc_path(rel_path: str) -> tuple[bool, str]:
     raw = (rel_path or "").strip()
     if not raw:
@@ -270,9 +304,12 @@ def _is_allowed_symlink_target(full_path: Path, username: str) -> bool:
     mpath = normalize_managed_path(full_path)
     conn = get_conn()
     try:
+        uid = resolve_user_id(username, conn=conn)
+        if not uid:
+            return False
         row = conn.execute(
-            "SELECT target_path FROM managed_files WHERE username=? AND file_path=?",
-            (username, mpath),
+            "SELECT target_path FROM managed_files WHERE user_id=? AND file_path=?",
+            (uid, mpath),
         ).fetchone()
         if row and row["target_path"]:
             try:
@@ -283,9 +320,9 @@ def _is_allowed_symlink_target(full_path: Path, username: str) -> bool:
             if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=?", (str(target_real),)).fetchone():
                 return os.access(target_real, os.R_OK)
         else:
-            if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=? AND username=?", (str(target_real), username)).fetchone():
+            if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=? AND user_id=?", (str(target_real), uid)).fetchone():
                 return os.access(target_real, os.R_OK)
-        st_row = conn.execute("SELECT music_root FROM user_storage WHERE username=?", (username,)).fetchone()
+        st_row = conn.execute("SELECT music_root FROM user_storage WHERE user_id=?", (uid,)).fetchone()
         if st_row and st_row["music_root"]:
             with contextlib.suppress(OSError, ValueError):
                 target_real.relative_to(Path(str(st_row["music_root"])).resolve())
@@ -590,9 +627,12 @@ def confirm_and_setup_user_storage(
         _report("done", 100, ok_msg)
         return True, ok_msg
     except Exception as exc:
-        log_msg(f"Storage setup error: {exc}", level="ERROR", user=username, exc=exc)
+        hint = ""
+        if isinstance(exc, OSError) and exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            hint = " (Check systemd ReadWritePaths= in discovery-web.service and directory ownership/permissions.)"
+        log_msg(f"Storage setup error: {exc}{hint}", level="ERROR", user=username, exc=exc)
         note = rollback()
-        err_msg = f"{exc}. {note}"
+        err_msg = f"{exc}{hint}. {note}"
         _report("error", 100, err_msg)
         return False, err_msg
 
@@ -649,6 +689,46 @@ def _scan_managed_scope_inodes(
     return inode_paths, inode_size, path_to_inode
 
 
+def verify_managed_file_identity(rec: dict | None, full_path: Path, username: str = "") -> tuple[bool, str]:
+    """F01: Verifies managed_files fingerprint before move/unlink; blocks conflicts & unverified legacy rows."""
+    if not rec:
+        return False, "not_in_managed_files"
+    id_status = str(rec.get("identity_status") or "verified")
+    if id_status == "conflict":
+        return False, "identity_conflict"
+    if id_status == "legacy_unverified":
+        if env_bool("MANAGED_ALLOW_LEGACY_UNVERIFIED", False):
+            return True, "legacy_allowed"
+        return False, "legacy_unverified"
+    cur_ident = fingerprint_file_nofollow(full_path)
+    if cur_ident is None:
+        return False, "missing"
+    c_dev, c_ino, c_size, c_mtime_ns, c_sha, c_sym = cur_ident
+    rec_sym = str(rec.get("symlink_target") or "")
+    rec_ino = int(rec.get("inode") or 0)
+    if rec_ino <= 0:
+        if env_bool("MANAGED_ALLOW_LEGACY_UNVERIFIED", False):
+            return True, "legacy_allowed"
+        return False, "legacy_unverified"
+    mismatch = (
+        c_dev != int(rec.get("dev_id") or 0)
+        or c_ino != rec_ino
+        or c_size != int(rec.get("size_bytes") or 0)
+        or c_mtime_ns != int(rec.get("mtime_ns") or 0)
+        or c_sym != rec_sym
+        or (not c_sym and str(rec.get("sha256_prefix") or "") and c_sha != str(rec.get("sha256_prefix") or ""))
+    )
+    if mismatch:
+        mark_managed_file_status(full_path, "conflict")
+        log_msg(
+            f"[F01] Refusing action on replaced/modified managed file '{full_path.name}' (marked identity_status=conflict)",
+            level="WARN",
+            user=username,
+        )
+        return False, "identity_conflict"
+    return True, "ok"
+
+
 def enforce_user_quota(
     username: str,
     discovery_dir: Path,
@@ -697,6 +777,13 @@ def enforce_user_quota(
             if not fp.exists() and not fp.is_symlink() and not dry_run:
                 unregister_managed_file(fp)
             continue
+        ok_id, id_reason = verify_managed_file_identity(entry, fp, username)
+        if not ok_id:
+            if id_reason == "missing" and not dry_run:
+                unregister_managed_file(fp)
+            else:
+                log_debug(f"[QUOTA] Skipping managed file ({id_reason}): {fp.name}", user=username)
+            continue
         ino_key = path_to_inode.get(mpath)
         if fp.is_symlink() or ino_key is None:
             size_b = 0
@@ -719,6 +806,7 @@ def enforce_user_quota(
 def index_library_songs(songs: list[dict], music_root: Path, username: str = "") -> None:
     if not songs or not music_root.exists():
         return
+    uid = resolve_user_id(username) if username else ""
     now = time.time()
     mr_resolved = str(music_root.resolve())
     rows = []
@@ -731,17 +819,17 @@ def index_library_songs(songs: list[dict], music_root: Path, username: str = "")
             if fp.is_file():
                 st = fp.stat()
                 dedup_key = s.get("dedup_norm") or s["norm"]
-                rows.append((dedup_key, s["artist_norm"], str(fp.resolve()), st.st_dev, st.st_size, now, username, mr_resolved))
+                rows.append((dedup_key, s["artist_norm"], str(fp.resolve()), st.st_dev, st.st_size, now, uid, mr_resolved))
     if not rows:
         return
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE;")
         conn.executemany(
-            "INSERT INTO global_library_index(norm, artist_norm, file_path, dev_id, size_bytes, updated_at, username, music_root) "
+            "INSERT INTO global_library_index(norm, artist_norm, file_path, dev_id, size_bytes, updated_at, user_id, music_root) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(file_path) DO UPDATE SET norm=excluded.norm, dev_id=excluded.dev_id, size_bytes=excluded.size_bytes, "
-            "updated_at=excluded.updated_at, username=excluded.username, music_root=excluded.music_root",
+            "updated_at=excluded.updated_at, user_id=excluded.user_id, music_root=excluded.music_root",
             rows,
         )
         conn.execute("COMMIT;")
@@ -767,6 +855,7 @@ def find_and_link_from_global_index(
     mr_str = str(music_root.resolve()) if (music_root and music_root.exists()) else ""
     conn = get_conn()
     try:
+        uid = resolve_user_id(username, conn=conn)
         if allow_cross:
             rows = conn.execute(
                 "SELECT file_path, dev_id FROM global_library_index WHERE norm=?",
@@ -774,13 +863,13 @@ def find_and_link_from_global_index(
             ).fetchall()
         elif mr_str:
             rows = conn.execute(
-                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND (username=? OR music_root=?)",
-                (norm, username, mr_str),
+                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND (user_id=? OR music_root=?)",
+                (norm, uid, mr_str),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND username=?",
-                (norm, username),
+                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND user_id=?",
+                (norm, uid),
             ).fetchall()
     finally:
         conn.close()
@@ -839,8 +928,10 @@ def safe_handle_managed_file(
         if reason != "missing":
             log_msg(tr("dd_path_guard", path=str(full_path), reason=reason), level="WARN", user=username)
         return False
-    if not is_managed_file(username, full_path):
-        log_msg(tr("dd_path_guard", path=str(full_path), reason="not_in_managed_files"), level="WARN", user=username)
+    m_rec = get_managed_file(username, full_path)
+    ok_id, id_reason = verify_managed_file_identity(m_rec, full_path, username)
+    if not ok_id:
+        log_msg(tr("dd_path_guard", path=str(full_path), reason=id_reason), level="WARN", user=username)
         return False
 
     if action == "move":

@@ -262,7 +262,8 @@ _is_allowed_env_key() {
     MUSIC_ROOT|DISCOVERY_DIR|VARIOUS_DIR|VARIOUS_ALBUMS_DIR|\
     NEXTCLOUD_ENABLED|NEXTCLOUD_PUBLIC_URL|NEXTCLOUD_OCC_CMD|NEXTCLOUD_USER|\
     NC_PATH_MUSIC|NC_PATH_DISCOVERY|NC_PATH_VARIOUS|NC_PATH_VARIOUS_ALBUMS|\
-    LOG_FORMAT|DEDUP_CROSS_USER|SUBSONIC_ALLOW_EMPTY_OWNER)
+    LOG_FORMAT|DEDUP_CROSS_USER|SUBSONIC_ALLOW_EMPTY_OWNER|\
+    ENABLE_OPENAPI_DOCS|MANAGED_ALLOW_LEGACY_UNVERIFIED|BLACKLIST_TTL_DAYS|REVOKED_TOKEN_MAX_DAYS)
       return 0 ;;
     *)
       return 1 ;;
@@ -530,12 +531,31 @@ create_snapshot_backup() {
   tar -C "$APP_DIR"     --exclude='./venv'     --exclude='./logs/*.gz'     --exclude='./state/daily_discovery.db*'     --exclude='./state/dailydiscoveryjobs'     --exclude='./state/dailydiscoveryjobs/*'     -cf - . | tar -C "$stage_dir/app" -xf -
 
   master_key_path="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
+  local has_mk=0 has_ext_st=0 app_st_real="" ext_st_real=""
   if [[ -f "$master_key_path" ]]; then
     mkdir -p "$stage_dir/app/state"
     install -m 0600 -o root -g root "$master_key_path" "$stage_dir/app/state/.master.key"
-    printf "%s
-" "$master_key_path" > "$stage_dir/master_key.path"
+    printf "%s\n" "$master_key_path" > "$stage_dir/master_key.path"
+    has_mk=1
   fi
+  app_st_real="$(readlink -f "$APP_DIR/state" 2>/dev/null || echo "$APP_DIR/state")"
+  ext_st_real="$(readlink -f "$STATE_DIR" 2>/dev/null || echo "$STATE_DIR")"
+  if [[ "$ext_st_real" != "$app_st_real" && -d "$STATE_DIR/users" ]]; then
+    mkdir -p "$stage_dir/external_state_users"
+    tar -C "$STATE_DIR/users" -cf - . | tar -C "$stage_dir/external_state_users" -xf -
+    printf "%s\n" "$STATE_DIR" > "$stage_dir/state_dir.path"
+    has_ext_st=1
+  fi
+  python3 - "$stage_dir/manifest.json" "$ts" "$has_mk" "$has_ext_st" <<'PY_MAN_EOF'
+import json, sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({
+    "created_at": sys.argv[2],
+    "has_master_key": sys.argv[3] == "1",
+    "has_external_state": sys.argv[4] == "1",
+    "excludes_temp_zips": True,
+}, indent=2), encoding="utf-8")
+PY_MAN_EOF
 
   db_path="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
   printf "%s
@@ -678,7 +698,23 @@ restore_from_snapshot() {
   fi
 
   [[ -d "$snap_dir/app" ]] || { err "Invalid snapshot: $snap_ref"; return 1; }
-  log "$(t "Restoring from snapshot: $snap_ref" "Восстановление из бэкапа: $snap_ref")"
+  for req_f in web_panel.py daily_discovery.py; do
+    if [[ ! -f "$snap_dir/app/$req_f" ]]; then
+      err "$(t "Snapshot missing required file: $req_f" "В бэкапе отсутствует обязательный файл: $req_f")"
+      return 1
+    fi
+  done
+  if [[ ! -d "$snap_dir/app/discovery_modules" ]]; then
+    err "$(t "Snapshot missing discovery_modules directory" "В бэкапе отсутствует каталог discovery_modules")"
+    return 1
+  fi
+  local free_kb
+  free_kb="$(df -Pk "$(dirname "$APP_DIR")" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+  if [[ "${free_kb:-0}" -gt 0 && "${free_kb}" -lt 102400 ]]; then
+    err "$(t "Insufficient free disk space (<100 MB) to restore safely." "Недостаточно свободного места (<100 МБ) для безопасного восстановления.")"
+    return 1
+  fi
+  log "$(t "Restoring from snapshot: $snap_ref (note: temporary ZIP archives are excluded from backups)" "Восстановление из бэкапа: $snap_ref (временные ZIP-архивы исключаются из бэкапов)")"
 
   local snap_db=""
   if [[ -f "$snap_dir/db.sqlite" ]]; then snap_db="$snap_dir/db.sqlite"
@@ -695,6 +731,21 @@ PY
     if [[ $? -ne 0 ]]; then
       err "$(t "Snapshot SQLite integrity check failed!" "Проверка целостности SQLite в бэкапе не пройдена!")"
       return 1
+    fi
+    if [[ -f "$snap_dir/app/state/.master.key" && -f "$snap_dir/app/discovery_modules/security.py" ]]; then
+      if ! PYTHONPATH="$snap_dir/app" python3 - "$snap_db" "$snap_dir/app/state/.master.key" <<'PY_KEY_CHK_EOF'
+import sys
+from pathlib import Path
+from discovery_modules.security import verify_master_key_sentinel
+ok, st = verify_master_key_sentinel(Path(sys.argv[1]), Path(sys.argv[2]))
+if not ok:
+    print(f"Master key check failed: {st}", file=sys.stderr)
+    sys.exit(1)
+PY_KEY_CHK_EOF
+      then
+        err "$(t "Snapshot master key cannot decrypt snapshot database! Aborting restore before touching live files." "Мастер-ключ из бэкапа не подходит к БД из бэкапа! Восстановление отменено до изменения рабочих файлов.")"
+        return 1
+      fi
     fi
   fi
 
@@ -785,6 +836,15 @@ PY
     fi
   fi
 
+  if [[ -d "$snap_dir/external_state_users" && -s "$snap_dir/state_dir.path" ]]; then
+    local ext_target_st
+    ext_target_st="$(head -n1 "$snap_dir/state_dir.path" | tr -d '\r\n')"
+    if [[ -n "$ext_target_st" ]]; then
+      mkdir -p "$ext_target_st/users"
+      tar -C "$snap_dir/external_state_users" -cf - . | tar -C "$ext_target_st/users" -xf -
+      chown -R "$SVC_USER:$SVC_GROUP" "$ext_target_st/users" 2>/dev/null || true
+    fi
+  fi
   apply_app_permissions
   if [[ -f "$target_key" ]]; then
     chown "$SVC_USER:$SVC_GROUP" "$target_key" 2>/dev/null || true
@@ -794,12 +854,15 @@ PY
       return 1
     fi
   fi
+  if [[ "$pip_ok" -ne 1 ]]; then
+    err "$(t "Refusing to start discovery-web.service because Python dependency verification failed." "Отказ от запуска discovery-web.service: проверка Python-зависимостей не пройдена.")"
+    return 1
+  fi
   systemctl daemon-reload
   release_maint_lock
   systemctl enable --now discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
   systemctl restart discovery-web.service || { err "Failed to restart discovery-web.service after restore!"; return 1; }
   systemctl is-active --quiet discovery-web.service || { err "discovery-web.service is not active"; return 1; }
-  [[ "$pip_ok" -eq 1 ]] || return 1
   ok "$(t "Restored and verified successfully from $snap_ref" "Успешно восстановлено и проверено из $snap_ref")"
 }
 
@@ -2995,6 +3058,19 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   fi
   sync_env_from_example
   SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
+  if [[ -x "$APP_DIR/venv/bin/python" && -f "$APP_DIR/discovery_modules/migrate_v3.py" ]]; then
+    local mig_needs="0"
+    mig_needs="$(run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --check --json 2>/dev/null | python3 -c 'import json,sys; print("1" if json.load(sys.stdin).get("needs_migration") else "0")' 2>/dev/null || echo "0")"
+    if [[ "$mig_needs" == "1" ]]; then
+      log "$(t 'Legacy v2 schema detected — v3 UUID migration required' 'Обнаружена старая схема v2 — требуется миграция на v3 (UUID)')"
+      if ! ask_yn "$(t 'Migrate all accounts, tokens, proxies & sessions to v3 UUID schema now (shadow copy + round-trip verification + backup)?' 'Перенести все учётные записи, токены, прокси и сессии на схему v3 (UUID) с теневой копией, проверкой и бэкапом?')" "y"; then
+        err "$(t 'Migration declined by user. Rolling back safely to keep v2 and all credentials intact.' 'Миграция отклонена. Выполняется безопасный откат с сохранением v2 и всех ключей.')"
+        return 1
+      fi
+      run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --dry-run
+      run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --migrate
+    fi
+  fi
   run_db_migration "0"
   configure_nginx_flow "${WEB_PORT:-8765}" 1
   if [[ "$ACTIVATE_NAVIDROME" -eq 1 ]]; then

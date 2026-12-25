@@ -15,7 +15,7 @@ import importlib.util
 import inspect
 import random
 from discovery_modules.config import SCRIPT_DIR, env_float, env_int, env_str
-from discovery_modules.db import db_tx, get_conn
+from discovery_modules.db import db_tx, get_conn, resolve_user_id
 from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import (
     AUDIO_EXTS,
@@ -36,7 +36,7 @@ from discovery_modules.providers.base import (
     sleep_interruptible,
     verify_audio_file,
 )
-from discovery_modules.security import decrypt_secret, get_user_state_dir, write_encrypted_bytes
+from discovery_modules.security import get_user_state_dir_by_id, read_encrypted_bytes_v3, write_encrypted_bytes_v3
 
 _YM_AUTH_FLOWS: dict[str, dict] = {}
 _YM_FLOW_GEN = 0
@@ -47,24 +47,35 @@ _YM_LAST_START: dict[str, float] = {}
 _YM_LOCK = threading.Lock()
 
 
-def _token_file(username: str) -> Path:
-    return get_user_state_dir(username) / "yamdl_token.enc"
+def _require_uid(identifier: str) -> str:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        raise ValueError(f"Unknown user identity: {identifier!r}")
+    return uid
 
 
-def get_user_token(username: str) -> str:
-    tf = _token_file(username)
+def _token_file(identifier: str) -> Path:
+    return get_user_state_dir_by_id(_require_uid(identifier)) / "yamdl_token.enc"
+
+
+def get_user_token(identifier: str) -> str:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        return ""
+    tf = get_user_state_dir_by_id(uid) / "yamdl_token.enc"
     if not tf.is_file():
         return ""
-    return decrypt_secret(tf.read_text(encoding="utf-8", errors="replace").strip(), username=username)
+    return read_encrypted_bytes_v3(tf, user_id=uid).decode("utf-8", errors="replace").strip()
 
 
-def save_user_token(username: str, token: str) -> None:
-    tf = _token_file(username)
-    write_encrypted_bytes(tf, token.strip().encode("utf-8"), username=username)
+def save_user_token(identifier: str, token: str) -> None:
+    uid = _require_uid(identifier)
+    tf = get_user_state_dir_by_id(uid) / "yamdl_token.enc"
+    write_encrypted_bytes_v3(tf, token.strip().encode("utf-8"), user_id=uid)
 
 
-def _proxy_file(username: str) -> Path:
-    return get_user_state_dir(username) / "yamdl_proxy.enc"
+def _proxy_file(identifier: str) -> Path:
+    return get_user_state_dir_by_id(_require_uid(identifier)) / "yamdl_proxy.enc"
 
 
 def validate_proxy_url(raw_proxy: str) -> tuple[bool, str]:
@@ -104,49 +115,49 @@ def mask_proxy_url(raw_proxy: str) -> str:
     return f"{sp.scheme}://{auth_part}{host}{port_part}"
 
 
-def get_user_proxy(username: str) -> str:
-    pf = _proxy_file(username)
-    if pf.is_file():
-        val = decrypt_secret(pf.read_text(encoding="utf-8", errors="replace").strip(), username=username).strip()
-        if val:
-            return val
+def get_user_proxy(identifier: str) -> str:
+    uid = resolve_user_id(identifier)
+    if uid:
+        pf = get_user_state_dir_by_id(uid) / "yamdl_proxy.enc"
+        if pf.is_file():
+            val = read_encrypted_bytes_v3(pf, user_id=uid).decode("utf-8", errors="replace").strip()
+            if val:
+                return val
     return env_str("YAMDL_PROXY", "").strip()
 
 
-def has_personal_proxy(username: str) -> bool:
-    pf = _proxy_file(username)
+def has_personal_proxy(identifier: str) -> bool:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        return False
+    pf = get_user_state_dir_by_id(uid) / "yamdl_proxy.enc"
     return pf.is_file() and pf.stat().st_size > 10
 
 
-def save_user_proxy(username: str, raw_proxy: str) -> tuple[bool, str]:
+def save_user_proxy(identifier: str, raw_proxy: str) -> tuple[bool, str]:
     val = (raw_proxy or "").strip()
     ok, err = validate_proxy_url(val)
     if not ok:
         return False, err
-    pf = _proxy_file(username)
+    uid = _require_uid(identifier)
+    pf = get_user_state_dir_by_id(uid) / "yamdl_proxy.enc"
     if not val:
         with contextlib.suppress(OSError):
             pf.unlink(missing_ok=True)
         return True, ""
-    write_encrypted_bytes(pf, val.encode("utf-8"), username=username)
+    write_encrypted_bytes_v3(pf, val.encode("utf-8"), user_id=uid)
     return True, mask_proxy_url(val)
 
 
-def _ensure_lossy_policy_col(conn) -> None:
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-    if "yamdl_lossy_policy" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN yamdl_lossy_policy TEXT NOT NULL DEFAULT 'auto';")
-
-
-def get_user_lossy_policy(username: str) -> str:
-    if not username:
+def get_user_lossy_policy(identifier: str) -> str:
+    if not identifier:
         return "auto"
     conn = get_conn()
     try:
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-        if "yamdl_lossy_policy" not in cols:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
             return "auto"
-        row = conn.execute("SELECT yamdl_lossy_policy FROM users WHERE username=?", (username,)).fetchone()
+        row = conn.execute("SELECT yamdl_lossy_policy FROM users WHERE user_id=?", (uid,)).fetchone()
         val = str(row["yamdl_lossy_policy"] or "auto").strip().lower() if row else "auto"
         return val if val in ("auto", "yes", "no") else "auto"
     except Exception:
@@ -155,13 +166,15 @@ def get_user_lossy_policy(username: str) -> str:
         conn.close()
 
 
-def set_user_lossy_policy(username: str, policy: str) -> str:
+def set_user_lossy_policy(identifier: str, policy: str) -> str:
     val = (policy or "auto").strip().lower()
     if val not in ("auto", "yes", "no"):
         raise ValueError("yamdl lossy policy must be 'auto', 'yes', or 'no'")
     with db_tx() as conn:
-        _ensure_lossy_policy_col(conn)
-        conn.execute("UPDATE users SET yamdl_lossy_policy=? WHERE username=?", (val, username))
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            raise ValueError("Unknown user")
+        conn.execute("UPDATE users SET yamdl_lossy_policy=? WHERE user_id=?", (val, uid))
     return val
 
 
@@ -195,6 +208,7 @@ def _public_ym_flow_state(st: dict | None) -> dict:
 def start_device_auth(username: str) -> dict:
     global _YM_FLOW_GEN
     from yandex_music import Client
+    username = _require_uid(username)
 
     now = time.monotonic()
     with _YM_LOCK:
@@ -289,6 +303,7 @@ def start_device_auth(username: str) -> dict:
 
 
 def get_device_auth_status(username: str) -> dict:
+    username = resolve_user_id(username) or username
     with _YM_LOCK:
         return _public_ym_flow_state(_YM_AUTH_FLOWS.get(username))
 
@@ -538,7 +553,7 @@ class YamdlProvider(BaseProvider):
             secrets_to_mask = [token, proxy] if proxy else [token]
             return DownloadResult(ok=False, failed=True, provider=self.name, error=f"YM search error: {redact_secrets(str(exc), secrets_to_mask)}")
         if not url:
-            return DownloadResult(ok=False, not_found=True, provider=self.name)
+            return DownloadResult(ok=False, not_found=True, provider=self.name, reason="not_in_catalog")
 
         outdir.mkdir(parents=True, exist_ok=True)
         backend = env_str("YAMDL_BACKEND", "auto").strip().lower()
@@ -590,9 +605,15 @@ class YamdlProvider(BaseProvider):
                         if moved_n:
                             return DownloadResult(ok=True, provider=self.name, downloaded_files=moved_n)
                     if str(detail_n).startswith("lossless_unavailable") and policy == "no":
-                        return DownloadResult(ok=False, not_found=True, provider=self.name)
+                        return DownloadResult(
+                            ok=False, not_found=False, failed=False,
+                            provider=self.name, error="lossless_unavailable", reason="policy_rejected",
+                        )
                     if "auth_error" in str(detail_n):
-                        return DownloadResult(ok=False, failed=True, provider=self.name, error=str(detail_n)[:160])
+                        return DownloadResult(
+                            ok=False, failed=True, provider=self.name,
+                            error=str(detail_n)[:160], reason="auth_error",
+                        )
                     if backend == "native":
                         return DownloadResult(ok=False, failed=True, provider=self.name, error=str(detail_n)[:160])
                     log_msg(f"[yamdl_native] track download failed ({detail_n}); falling back to yamdl CLI", level="WARN", user=username)

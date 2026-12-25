@@ -219,8 +219,14 @@ def subsonic_req(
         params.extend(extra_params)
 
     nd_url = env_str("NAVIDROME_URL", "http://127.0.0.1:4533").rstrip("/")
-    url = f"{nd_url}/rest/{endpoint}?{urlencode(params)}"
-    with urllib.request.urlopen(url, timeout=25) as resp:
+    body = urlencode(params).encode("utf-8")
+    req = urllib.request.Request(
+        f"{nd_url}/rest/{endpoint}",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     sub_resp = data.get("subsonic-response", {})
     if sub_resp.get("status") != "ok":
@@ -430,34 +436,44 @@ def sync_playlist(
         entries = [entries]
     old_ids = [str(e.get("id")) for e in entries if e.get("id")]
 
+    # G01: Append new tracks first so the playlist is never emptied on partial failure or SIGKILL.
+    old_len = len(old_ids)
+    added_ids: list[str] = []
     try:
-        if entries:
-            remove_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
-            for idx in range(len(entries)):
-                remove_params.append(("songIndexToRemove", idx))
-            subsonic_req("updatePlaylist", remove_params, **creds)
-
         for start in range(0, len(song_ids), batch_size):
             chunk = song_ids[start:start + batch_size]
             add_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
             for sid in chunk:
                 add_params.append(("songIdToAdd", sid))
             subsonic_req("updatePlaylist", add_params, **creds)
+            added_ids.extend(chunk)
+
+        if old_len > 0:
+            remove_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
+            for idx in range(old_len):
+                remove_params.append(("songIndexToRemove", idx))
+            subsonic_req("updatePlaylist", remove_params, **creds)
     except Exception as sync_exc:
-        log_msg(f"Playlist '{name}' update error ({sync_exc}); verifying playlist state...", level="WARN", user=creds["nd_user"])
+        log_msg(f"Playlist '{name}' update error ({sync_exc}); rolling back appended entries...", level="WARN", user=creds["nd_user"])
         try:
             cur_pl = subsonic_req("getPlaylist", {"id": playlist_id}, **creds)
             cur_entries = cur_pl.get("playlist", {}).get("entry", [])
             if isinstance(cur_entries, dict):
                 cur_entries = [cur_entries]
             cur_ids = [str(e.get("id")) for e in cur_entries if e.get("id")]
-            if not cur_ids and old_ids:
+            if cur_ids == old_ids:
+                log_msg(f"Playlist '{name}' retained its exact previous tracks", level="WARN", user=creds["nd_user"])
+            elif old_len > 0 and cur_ids[:old_len] == old_ids and len(cur_ids) > old_len:
+                tail_params: list[tuple[str, object]] = [("playlistId", playlist_id)]
+                for idx in range(old_len, len(cur_ids)):
+                    tail_params.append(("songIndexToRemove", idx))
+                subsonic_req("updatePlaylist", tail_params, **creds)
+                log_msg(f"Rolled back {len(cur_ids) - old_len} appended tracks from '{name}'; original playlist preserved", level="WARN", user=creds["nd_user"])
+            elif not cur_ids and old_ids:
                 for start in range(0, len(old_ids), batch_size):
                     ap: list[tuple[str, object]] = [("playlistId", playlist_id)] + [("songIdToAdd", sid) for sid in old_ids[start:start + batch_size]]
                     subsonic_req("updatePlaylist", ap, **creds)
                 log_msg(f"Restored previous {len(old_ids)} tracks to '{name}' after failure", level="WARN", user=creds["nd_user"])
-            elif cur_ids == old_ids:
-                log_msg(f"Playlist '{name}' retained its previous tracks; skipping duplicate restore", level="WARN", user=creds["nd_user"])
             else:
                 log_msg(
                     f"Playlist '{name}' left in uncertain/modified state ({len(cur_ids)} tracks); skipping overwrite to protect external changes",
@@ -465,7 +481,7 @@ def sync_playlist(
                     user=creds["nd_user"],
                 )
         except Exception as rec_exc:
-            log_msg(f"Failed to verify/restore playlist '{name}': {rec_exc}", level="ERROR", user=creds["nd_user"])
+            log_msg(f"Failed to verify/rollback playlist '{name}': {rec_exc}", level="ERROR", user=creds["nd_user"])
         raise sync_exc
 
     log_msg(tr("pl_updated", name=name, pid=playlist_id, count=len(song_ids)), user=creds["nd_user"])
@@ -933,7 +949,7 @@ def sync_listenbrainz_weekly(
             elif res.failed:
                 dlc["consecutive_failures"] += 1
                 sleep_jitter(env_float("YADAL_DELAY_MIN_SEC", 5.0), env_float("YADAL_DELAY_MAX_SEC", 20.0))
-            elif res.not_found and not dry_run:
+            elif res.not_found and res.reason != "policy_rejected" and not dry_run:
                 bl.add(norm_key)
 
         if downloaded_any and not dry_run:
@@ -1019,10 +1035,32 @@ def build_playlist_tracks(
         downloads_halted = True
         log_msg("All download providers are disabled in profile; assembling from local library only", user=username)
 
-    picked_norms = set(shared_picked_norms)
-    artist_counts = dict(shared_artist_counts)
-    can_take = lambda a: (not a or max_per_artist <= 0 or artist_counts.get(a, 0) < max_per_artist)
-    mark = lambda a: artist_counts.__setitem__(a, artist_counts.get(a, 0) + 1) if a else None
+    # G05: Commit only finalized song_ids into shared_*; keep pending reservations separate.
+    confirmed_norms = set(shared_picked_norms)
+    confirmed_artists = dict(shared_artist_counts)
+    pending_norms: set[str] = set()
+    pending_artists: dict[str, int] = {}
+
+    def _artist_total(a: str) -> int:
+        return confirmed_artists.get(a, 0) + pending_artists.get(a, 0)
+
+    def _can_take(a: str) -> bool:
+        return not a or max_per_artist <= 0 or _artist_total(a) < max_per_artist
+
+    def _seen_norm(n: str) -> bool:
+        return n in confirmed_norms or n in pending_norms
+
+    def _commit(n: str, a: str) -> None:
+        if n:
+            confirmed_norms.add(n)
+        if a:
+            confirmed_artists[a] = confirmed_artists.get(a, 0) + 1
+
+    def _reserve(n: str, a: str) -> None:
+        if n:
+            pending_norms.add(n)
+        if a:
+            pending_artists[a] = pending_artists.get(a, 0) + 1
 
     existing_ids: list[str] = []
     shuffled_local = list(local_pool)
@@ -1030,14 +1068,15 @@ def build_playlist_tracks(
     for s in shuffled_local:
         if len(existing_ids) >= local_target:
             break
-        if s["norm"] in picked_norms or not can_take(s["artist_norm"]):
+        if _seen_norm(s["norm"]) or not _can_take(s["artist_norm"]):
             continue
-        picked_norms.add(s["norm"])
-        mark(s["artist_norm"])
+        _commit(s["norm"], s["artist_norm"])
         existing_ids.append(s["id"])
 
     new_ids: list[str] = []
     downloaded_recs: list[dict] = []
+    # Separate exact version key (dedup_norm) from diversity key (norm)
+    local_by_exact = {s["dedup_norm"]: s["id"] for s in local_pool if s.get("dedup_norm")}
     local_by_norm = {s["norm"]: s["id"] for s in local_pool if s["norm"]}
     shuffled_recs = list(recs)
     random.shuffle(shuffled_recs)
@@ -1054,17 +1093,18 @@ def build_playlist_tracks(
 
         norm = normalize_track(rec["artist"], rec["title"])
         a_norm = normalize_artist(rec["artist"])
-        if not norm or norm in picked_norms:
+        dedup_key = f"{a_norm} {normalize_dedup_text(rec['title'])}".strip() or norm
+        if not norm or _seen_norm(norm):
             continue
 
-        if norm in local_by_norm:
-            if can_take(a_norm):
-                picked_norms.add(norm)
-                mark(a_norm)
-                new_ids.append(local_by_norm[norm])
+        matched_sid = local_by_exact.get(dedup_key) or local_by_norm.get(norm)
+        if matched_sid:
+            if _can_take(a_norm):
+                _commit(norm, a_norm)
+                new_ids.append(matched_sid)
             continue
 
-        if downloads_halted or norm in blacklist or not can_take(a_norm):
+        if downloads_halted or norm in blacklist or not _can_take(a_norm):
             continue
 
         if dl_counter["count"] >= max_dl:
@@ -1080,7 +1120,6 @@ def build_playlist_tracks(
                 halt_logged = True
             continue
 
-        dedup_key = f"{a_norm} {normalize_dedup_text(rec['title'])}".strip() or norm
         linked = find_and_link_from_global_index(
             username,
             dedup_key,
@@ -1090,9 +1129,8 @@ def build_playlist_tracks(
             music_root=music_root,
         )
         if linked is not None:
-            picked_norms.add(norm)
-            mark(a_norm)
-            downloaded_recs.append({"norm": norm, "artist_norm": a_norm})
+            _reserve(norm, a_norm)
+            downloaded_recs.append({"norm": norm, "dedup_key": dedup_key, "artist_norm": a_norm})
             continue
 
         valid_isrcs = [str(c).strip().upper() for c in (rec.get("isrcs") or []) if _ISRC_RE.fullmatch(str(c).strip().upper())]
@@ -1102,9 +1140,8 @@ def build_playlist_tracks(
             if not dry_run:
                 for fp in res.downloaded_files:
                     register_managed_file(username, fp, norm, res.provider)
-            picked_norms.add(norm)
-            mark(a_norm)
-            downloaded_recs.append({"norm": norm, "artist_norm": a_norm})
+            _reserve(norm, a_norm)
+            downloaded_recs.append({"norm": norm, "dedup_key": dedup_key, "artist_norm": a_norm})
             dl_counter["consecutive_failures"] = 0
             dl_counter["count"] += 1
             batch_sz = env_int("YADAL_BATCH_SIZE", 6)
@@ -1116,7 +1153,7 @@ def build_playlist_tracks(
         elif res.failed:
             dl_counter["consecutive_failures"] += 1
             sleep_jitter(env_float("YADAL_DELAY_MIN_SEC", 5.0), env_float("YADAL_DELAY_MAX_SEC", 20.0))
-        elif res.not_found and not dry_run:
+        elif res.not_found and res.reason != "policy_rejected" and not dry_run:
             blacklist.add(norm)
 
     downloaded_any = bool(downloaded_recs)
@@ -1124,16 +1161,22 @@ def build_playlist_tracks(
         run_nextcloud_scan_for_user(storage, [storage.get("nc_path_discovery", "")], username=username)
         trigger_admin_scan_if_allowed(bool(user_obj.get("is_admin")), creds)
         disc_songs, _ = get_all_discovery_songs(creds, music_root, discovery_dir)
-        refreshed = {s["norm"]: s["id"] for s in disc_songs if s["norm"] and s["id"]}
+        refreshed_exact = {s["dedup_norm"]: s["id"] for s in disc_songs if s.get("dedup_norm") and s["id"]}
+        refreshed_norm = {s["norm"]: s["id"] for s in disc_songs if s["norm"] and s["id"]}
         for s in get_random_local_songs(creds, count=1000):
+            if s.get("dedup_norm") and s["id"]:
+                refreshed_exact.setdefault(s["dedup_norm"], s["id"])
             if s["norm"] and s["id"]:
-                refreshed.setdefault(s["norm"], s["id"])
+                refreshed_norm.setdefault(s["norm"], s["id"])
         for drec in downloaded_recs:
             if len(new_ids) >= rec_target:
                 break
-            sid = refreshed.get(drec["norm"])
+            sid = refreshed_exact.get(drec["dedup_key"]) or refreshed_norm.get(drec["norm"])
             if sid and sid not in new_ids and sid not in existing_ids:
                 new_ids.append(sid)
+                _commit(drec["norm"], drec["artist_norm"])
+            else:
+                log_debug(f"Downloaded/linked track pending Navidrome indexing (not committing artist slot): {drec['norm']}", user=username)
 
     if len(existing_ids) + len(new_ids) < total:
         needed = total - (len(existing_ids) + len(new_ids))
@@ -1141,18 +1184,25 @@ def build_playlist_tracks(
         for s in shuffled_local:
             if added_extra >= needed:
                 break
-            if s["norm"] in picked_norms or not can_take(s["artist_norm"]):
+            if s["norm"] in confirmed_norms or not (not s["artist_norm"] or max_per_artist <= 0 or confirmed_artists.get(s["artist_norm"], 0) < max_per_artist):
                 continue
-            picked_norms.add(s["norm"])
-            mark(s["artist_norm"])
-            new_ids.append(s["id"])
+            _commit(s["norm"], s["artist_norm"])
+            existing_ids.append(s["id"])
             added_extra += 1
         if added_extra > 0:
             log_msg(tr("extra_local", added=added_extra, cur=len(existing_ids) + len(new_ids), total=total), user=username)
 
-    shared_picked_norms.update(picked_norms)
+    # G03: Re-verify recommendation share ceiling on actual final length
+    max_rec_pct = int((pl_eff.get("limits") or {}).get("max_rec_pct", 100)) if "limits" in pl_eff else int(resolve_effective_playlist_params(user_obj)["limits"]["max_rec_pct"])
+    if max_rec_pct < 100 and new_ids and existing_ids:
+        max_recs_final = (len(existing_ids) * max_rec_pct) // (100 - max_rec_pct)
+        if len(new_ids) > max_recs_final:
+            log_msg(f"Trimming recommendations {len(new_ids)} -> {max_recs_final} to respect max_rec_pct={max_rec_pct}%", level="WARN", user=username)
+            new_ids = new_ids[:max_recs_final]
+
+    shared_picked_norms.update(confirmed_norms)
     shared_artist_counts.clear()
-    shared_artist_counts.update(artist_counts)
+    shared_artist_counts.update(confirmed_artists)
     combined_ids = existing_ids + new_ids
     random.shuffle(combined_ids)
     return combined_ids, downloaded_any
@@ -1214,9 +1264,11 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
     user_obj = get_user(username)
     if not user_obj or not user_obj.get("service_active"):
         return "skipped"
+    uid = str(user_obj["user_id"])
+    username = str(user_obj["username"])
 
     with lang_context(user_obj.get("ui_lang") or None):
-        storage = get_user_storage(username)
+        storage = get_user_storage(uid)
         dirs_ok = bool(storage and storage.get("dirs_confirmed") and storage.get("discovery_dir"))
         if not dirs_ok and not no_download:
             log_msg(tr("storage_not_confirmed"), level="WARN", user=username)
@@ -1416,6 +1468,7 @@ def main() -> None:
     parser.add_argument("--weekly-only", action="store_true", help="Sync only LB Weekly Exploration and LB Weekly Jams")
     parser.add_argument("--cron", action="store_true")
     parser.add_argument("--user", type=str, default="", help="Run only for specific username")
+    parser.add_argument("--user-id", type=str, default="", help="Run only for specific immutable user_id")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
     parser.add_argument("--job-id", type=str, default="", help="Optional jobs_queue ID for progress reporting")
     args = parser.parse_args()
@@ -1448,9 +1501,9 @@ def main() -> None:
         if not dry_run:
             migrate_legacy_json_if_needed()
 
-        if args.user:
+        if args.user_id or args.user:
             status = run_for_user(
-                args.user.strip(),
+                (args.user_id or args.user).strip(),
                 force_init=args.init,
                 dry_run=dry_run,
                 no_download=args.no_download,
@@ -1481,11 +1534,11 @@ def main() -> None:
                     sys.exit(0)
             any_error = False
             for u in list_users():
-                st = get_user_storage(u["username"])
+                st = get_user_storage(u["user_id"])
                 if u.get("service_active") and st.get("dirs_confirmed"):
                     try:
                         res_status = run_for_user(
-                            u["username"],
+                            u["user_id"],
                             force_init=args.init,
                             dry_run=dry_run,
                             no_download=args.no_download,

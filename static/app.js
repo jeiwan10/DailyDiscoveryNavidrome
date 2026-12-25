@@ -25,6 +25,36 @@ const I18N = {
     tab_warmup: "LB Warm-Up",
     tab_providers: "Downloaders Auth",
     tab_admin: "Admin",
+    tab_admin_jobs: "Jobs",
+    sec_admin_jobs_all: "All Users Tasks & Control",
+    col_aj_user: "User",
+    col_aj_task: "Task",
+    col_aj_status: "Status",
+    col_aj_stop: "Stop",
+    col_aj_del: "Delete",
+    btn_aj_stop: "Stop",
+    btn_aj_del: "Delete",
+    aj_confirm_stop: "Stop this active task?",
+    aj_confirm_del: "Delete this task record from database history? (Music files will NOT be deleted)",
+    aj_stopped: "Task stop requested.",
+    aj_deleted: "Task record deleted.",
+    opt_aj_all: "All",
+    lbl_aj_type: "Type",
+    lbl_aj_sort: "Sort",
+    opt_aj_newest: "Newest first",
+    opt_aj_oldest: "Oldest first",
+    opt_aj_user: "User (A–Z)",
+    opt_aj_type: "Type (A–Z)",
+    opt_aj_status: "Status (A–Z)",
+    confirm_modal_title: "⚠ Confirm Action",
+    btn_confirm_ok: "Confirm (Enter)",
+    tip_admin_jobs: "Stop is enabled only when cancelling will not corrupt playlists, Nextcloud scans, or DB state (queued tasks, active provider_download before scan/finalize, and lb_warmup).\n\nDelete removes only finished/terminal history records from SQLite (disabled for active/live ZIP tasks). Music files on disk are NEVER deleted.",
+    sec_admin_jobs_ret: "Task History Auto-Cleanup",
+    lbl_jr_ok_days: "Keep successful tasks (days, min 10):",
+    lbl_jr_err_days: "Keep failed/cancelled tasks (days, min 10):",
+    btn_save_jr: "Save Cleanup Policy",
+    jr_saved: "Task history auto-cleanup policy saved.",
+    tip_jobs_retention: "Background worker automatically prunes old finished records every 60s (minimum 10 days).\n• Successful: done, downloaded, done_no_tracks, skipped_busy.\n• Failed/Cancelled: error, partial_error, done_scan_failed, cancelled, expired, interrupted.\nMusic files on disk are never touched.",
     sec_status: "Discovery Status & Quota",
     sec_playlists: "Playlists",
     sec_active_jobs: "Active Tasks & Queues",
@@ -108,7 +138,7 @@ const I18N = {
     st_status_running: "Configuring storage...",
     st_status_done: "Storage configured & verified!",
     st_status_err: "Setup failed: ",
-    privacy_notice: "Security & Privacy: All tokens/sessions are encrypted per user in state/users/<user>/ and decrypted only in RAM (/dev/shm). Passwords are NEVER saved. See SECURITY.md.",
+    privacy_notice: "Security & Privacy: All tokens/sessions are encrypted per user in state/users/id_<user_id>/ (HKDF-SHA256) and decrypted into /dev/shm RAM by default (set DD_REQUIRE_SHM=1 to forbid disk temp fallback). Temporary media staging (.yn_stage_*, .yadal_stage_*, .gamdl_stage_*) uses outdir on disk. Passwords are NEVER saved. See SECURITY.md.",
     tos_disclaimer_ui: "Notice: This software is NOT a DRM circumvention tool, protection bypass utility, or ToS violator. Using optional third-party provider adapters may violate those services' Terms of Service and may lead to token revocation or account restrictions. Where possible, consider using separate accounts.",
     yadal_auth_desc: "Processed locally by yadal via official TIDAL PKCE OAuth.",
     btn_start_yadal: "Start TIDAL PKCE Auth",
@@ -332,6 +362,36 @@ const I18N = {
     tab_warmup: "Прогрев LB",
     tab_providers: "Загрузчики",
     tab_admin: "Админ",
+    tab_admin_jobs: "Задачи",
+    sec_admin_jobs_all: "Задачи всех пользователей",
+    col_aj_user: "Пользователь",
+    col_aj_task: "Задача",
+    col_aj_status: "Статус",
+    col_aj_stop: "Остановить",
+    col_aj_del: "Удалить",
+    btn_aj_stop: "Стоп",
+    btn_aj_del: "Удалить",
+    aj_confirm_stop: "Остановить эту активную задачу?",
+    aj_confirm_del: "Удалить запись задачи из истории БД? (Музыкальные файлы НЕ удаляются)",
+    aj_stopped: "Запрос остановки отправлен.",
+    aj_deleted: "Запись задачи удалена.",
+    opt_aj_all: "Все",
+    lbl_aj_type: "Тип",
+    lbl_aj_sort: "Сортировка",
+    opt_aj_newest: "Сначала новые",
+    opt_aj_oldest: "Сначала старые",
+    opt_aj_user: "Пользователь (A–Я)",
+    opt_aj_type: "Тип задачи (A–Я)",
+    opt_aj_status: "Статус (A–Я)",
+    confirm_modal_title: "⚠ Подтверждение",
+    btn_confirm_ok: "Подтвердить (Enter)",
+    tip_admin_jobs: "Кнопка «Стоп» активна только там, где остановка безопасна (задачи в очереди queued, активные скачивания provider_download до стадии скана/финала и прогрев lb_warmup).\n\nКнопка «Удалить» активна только для завершённых задач и удаляет лишь запись из истории БД (активные и живые ZIP заблокированы). Музыкальные файлы на диске НИКОГДА не удаляются.",
+    sec_admin_jobs_ret: "Автоочистка истории задач",
+    lbl_jr_ok_days: "Хранить успешные задачи (дней, мин. 10):",
+    lbl_jr_err_days: "Хранить задачи с ошибками/отменой (дней, мин. 10):",
+    btn_save_jr: "Сохранить автоочистку",
+    jr_saved: "Настройки автоочистки задач сохранены.",
+    tip_jobs_retention: "Воркер каждые 60с автоматически удаляет старые записи из истории БД (минимум 10 дней).\n• Успешные: done, downloaded, done_no_tracks, skipped_busy.\n• Ошибки/отмена: error, partial_error, done_scan_failed, cancelled, expired, interrupted.\nМузыкальные файлы на диске не затрагиваются.",
     sec_status: "Статус и квота",
     sec_playlists: "Плейлисты",
     sec_active_jobs: "Активные задачи и очереди",
@@ -415,7 +475,7 @@ const I18N = {
     st_status_running: "Настройка папок и прав...",
     st_status_done: "Папки, права и сканирование успешно выполнены!",
     st_status_err: "Ошибка настройки: ",
-    privacy_notice: "Безопасность: все токены и сессии зашифрованы в state/users/<user>/ и расшифровываются только в RAM (/dev/shm). Пароли НИКОГДА не сохраняются. Подробнее — в SECURITY.md.",
+    privacy_notice: "Безопасность: все токены и сессии зашифрованы индивидуально в state/users/id_<user_id>/ (HKDF-SHA256) и по умолчанию расшифровываются в RAM (/dev/shm; задайте DD_REQUIRE_SHM=1 для запрета fallback на диск). Временные медиафайлы (.yn_stage_*, .yadal_stage_*, .gamdl_stage_*) сохраняются в outdir на диске. Пароли НИКОГДА не сохраняются. Подробнее — в SECURITY.md.",
     tos_disclaimer_ui: "Примечание: наше ПО НЕ является средством обхода DRM, систем защиты или нарушителем ToS. Использование опциональных сторонних адаптеров может нарушать правила сервисов и потенциально привести к отзыву токенов или ограничениям аккаунта. По возможности используйте отдельные аккаунты.",
     yadal_auth_desc: "Обрабатывается локально бинарником yadal через официальный PKCE OAuth TIDAL.",
     btn_start_yadal: "Авторизация TIDAL (PKCE)",
@@ -631,7 +691,23 @@ let lastTask = "idle";
 let lastStartedAt = null;
 let lastQueueLen = 0;
 let lastTruncatedScan = false;
-const dismissedJobIds = new Set();
+const DISMISSED_JOBS_KEY = "dd_dismissed_jobs";
+const dismissedJobIds = (() => {
+  try {
+    const arr = JSON.parse(localStorage.getItem(DISMISSED_JOBS_KEY) || "[]");
+    return new Set(Array.isArray(arr) ? arr.slice(-200) : []);
+  } catch (e) {
+    return new Set();
+  }
+})();
+function dismissJobUi(jobId) {
+  dismissedJobIds.add(jobId);
+  try {
+    const arr = Array.from(dismissedJobIds).slice(-200);
+    localStorage.setItem(DISMISSED_JOBS_KEY, JSON.stringify(arr));
+  } catch (e) {}
+  renderAllJobsViews();
+}
 let cachedAllJobs = [];
 let zTop = 105;
 let lastLogText = null;
@@ -689,6 +765,52 @@ function isSafeHttpUrl(rawUrl) {
   } catch (e) {
     return false;
   }
+}
+
+function showToast(message, kind = "info", timeoutMs = 0) {
+  const text = String(message || "").trim();
+  if (!text) return;
+  const box = document.getElementById("dd-toast-container");
+  if (!box) return;
+  const effKind = ["ok", "info", "warn", "err"].includes(kind) ? kind : "info";
+  const defaultMs = effKind === "err" ? 8000 : (effKind === "warn" ? 6500 : 4200);
+  const ttl = timeoutMs > 0 ? timeoutMs : defaultMs;
+
+  while (box.children.length >= 4) {
+    box.firstElementChild?.remove();
+  }
+
+  const toast = document.createElement("div");
+  toast.className = `dd-toast t-${effKind}`;
+
+  const body = document.createElement("div");
+  body.className = "dd-toast-body";
+  const icon = effKind === "ok" ? "✔ " : (effKind === "err" ? "✖ " : (effKind === "warn" ? "⚠ " : "ℹ "));
+  body.textContent = icon + text;
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "dd-toast-close";
+  closeBtn.setAttribute("aria-label", "Close");
+  closeBtn.textContent = "✕";
+
+  toast.appendChild(body);
+  toast.appendChild(closeBtn);
+  box.appendChild(toast);
+
+  let timer = null;
+  const dismiss = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    toast.remove();
+  };
+  const arm = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(dismiss, ttl);
+  };
+  closeBtn.addEventListener("click", dismiss);
+  toast.addEventListener("mouseenter", () => { if (timer) { clearTimeout(timer); timer = null; } });
+  toast.addEventListener("mouseleave", arm);
+  arm();
 }
 
 function showLogin(show) {
@@ -792,7 +914,60 @@ function syncMobileDrawerLinks() {
   });
 }
 
+let uiConfirmResolver = null;
+
+function openUiConfirm(message, opts = {}) {
+  const modal = document.getElementById("dd-confirm-modal");
+  const back = document.getElementById("dd-confirm-backdrop");
+  const msgEl = document.getElementById("dd-confirm-msg");
+  const yesBtn = document.getElementById("dd-confirm-yes-btn");
+  if (!modal || !back || !msgEl || !yesBtn) {
+    return Promise.resolve(window.confirm(String(message || "")));
+  }
+  if (uiConfirmResolver) {
+    uiConfirmResolver(false);
+    uiConfirmResolver = null;
+  }
+  hideHelpPopover();
+  msgEl.textContent = String(message || "");
+  yesBtn.textContent = opts.confirmLabel || t("btn_confirm_ok");
+  yesBtn.className = opts.danger === false ? "btn-retro btn-primary" : "btn-retro btn-danger";
+  modal.classList.add("open");
+  back.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  back.setAttribute("aria-hidden", "false");
+  setTimeout(() => yesBtn.focus(), 10);
+  return new Promise((resolve) => {
+    uiConfirmResolver = resolve;
+  });
+}
+
+function closeUiConfirm(result) {
+  const modal = document.getElementById("dd-confirm-modal");
+  const back = document.getElementById("dd-confirm-backdrop");
+  if (modal) { modal.classList.remove("open"); modal.setAttribute("aria-hidden", "true"); }
+  if (back) { back.classList.remove("open"); back.setAttribute("aria-hidden", "true"); }
+  if (uiConfirmResolver) {
+    const fn = uiConfirmResolver;
+    uiConfirmResolver = null;
+    fn(Boolean(result));
+  }
+}
+
 document.addEventListener("keydown", (e) => {
+  const cm = document.getElementById("dd-confirm-modal");
+  if (cm && cm.classList.contains("open")) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      closeUiConfirm(true);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeUiConfirm(false);
+      return;
+    }
+  }
   if (e.key === "Escape") {
     hideHelpPopover();
     closeLosslessPolicyModal();
@@ -905,6 +1080,7 @@ function applyTranslations() {
   updateLogStatusBar();
   if (lastPlaylistParams) renderUserPlaylistParams(lastPlaylistParams, true);
   if (lastPlaylistSchedule) renderPlaylistSchedule(lastPlaylistSchedule, true);
+  if (cachedAdminJobs.length) { syncAdminJobFilterOptions(cachedAdminJobs); renderAdminJobsTable(); }
   renderAllJobsViews();
 }
 
@@ -1002,7 +1178,18 @@ async function checkAuthAndBoot() {
     document.getElementById("user-badge").textContent = uLabel;
     const mUb = document.getElementById("m-user-badge"); if (mUb) mUb.textContent = uLabel;
     document.getElementById("btn-tab-admin").style.display = isAdmin ? "" : "none";
+    const ajBtn = document.getElementById("btn-tab-admin-jobs"); if (ajBtn) ajBtn.style.display = isAdmin ? "" : "none";
     applyAppModeVisibility();
+    if (me.must_change) {
+      document.querySelectorAll(".tab-btn").forEach((b) => { b.style.display = b.getAttribute("data-tab") === "tab-profile" ? "" : "none"; });
+      switchTab("tab-profile", document.querySelector('.tab-btn[data-tab="tab-profile"]'));
+      const dlW = document.getElementById("downloader-window"); if (dlW) dlW.style.display = "none";
+      const lgW = document.getElementById("logs-window"); if (lgW) lgW.style.display = "none";
+      document.getElementById("lp-old")?.focus();
+      showToast(currentLang === "ru" ? "Требуется сменить локальный пароль перед продолжением." : "Password change required before continuing.", "warn");
+      return;
+    }
+    document.querySelectorAll(".tab-btn").forEach((b) => { if ((b.id !== "btn-tab-admin" && b.id !== "btn-tab-admin-jobs") || isAdmin) b.style.display = ""; });
     await loadConfig({ preserveForms: false });
     await pollUnifiedJobs();
     await refreshLogs(true);
@@ -1331,7 +1518,7 @@ async function activateUserService() {
   const res = await apiFetch("./api/user/activate", { method: "POST" });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
-  alert(d.message || d.detail || (d.ok ? "Activated!" : "Error"));
+  showToast(d.message || d.detail || (d.ok ? "Activated!" : "Error"), res.ok && d.ok ? "ok" : "err");
   loadConfig();
 }
 
@@ -1340,7 +1527,7 @@ async function deactivateUserService() {
   const res = await apiFetch("./api/user/deactivate", { method: "POST" });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
-  alert(d.message || d.detail || (d.ok ? "Stopped" : "Error"));
+  showToast(d.message || d.detail || (d.ok ? "Stopped" : "Error"), res.ok && d.ok ? "info" : "err");
   loadConfig();
   pollUnifiedJobs();
 }
@@ -1349,7 +1536,7 @@ async function triggerRebuild(isInit, isDryRun, isNoDownload = false) {
   const res = await apiFetch(`./api/rebuild?init=${isInit ? 1 : 0}&dry_run=${isDryRun ? 1 : 0}&no_download=${isNoDownload ? 1 : 0}`, { method: "POST" });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
-  alert((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""));
+  showToast((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""), res.ok && data.ok ? "info" : "err");
   await pollUnifiedJobs();
   refreshLogs(true);
 }
@@ -1358,7 +1545,7 @@ async function triggerWeeklySync() {
   const res = await apiFetch("./api/weekly/sync", { method: "POST" });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
-  alert((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""));
+  showToast((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""), res.ok && data.ok ? "info" : "err");
   await pollUnifiedJobs();
   refreshLogs(true);
 }
@@ -1391,7 +1578,7 @@ async function triggerScan(scope) {
   const res = await apiFetch("./api/nextcloud/scan?scope=" + encodeURIComponent(scope), { method: "POST" });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
-  alert(data.message || data.detail || t("err_start"));
+  showToast(data.message || data.detail || t("err_start"), res.ok && data.ok ? "info" : "err");
   await pollUnifiedJobs();
   refreshLogs(true);
 }
@@ -1402,7 +1589,7 @@ async function cancelJob(jobId, deleteFiles = false) {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok) {
-    alert(d.detail || "Cancel failed");
+    showToast(d.detail || "Cancel failed", "err");
   }
   await pollUnifiedJobs();
 }
@@ -1413,7 +1600,13 @@ async function deleteJobFiles(jobId) {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok) {
-    alert(d.detail || "Delete failed");
+    showToast(d.detail || "Delete failed", "err");
+  } else {
+    const info = [`deleted: ${d.deleted ?? 0}`];
+    if (d.missing) info.push(`missing: ${d.missing}`);
+    if (d.conflict) info.push(`conflict: ${d.conflict}`);
+    if (d.io_error) info.push(`io_error: ${d.io_error}`);
+    showToast(info.join(", "), (d.conflict || d.io_error) ? "warn" : "ok");
   }
   await pollUnifiedJobs();
 }
@@ -1426,7 +1619,7 @@ async function downloadZipPart(jobId, partNum) {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok || !d.url) {
-    alert(d.detail || t("zip_expired"));
+    showToast(d.detail || t("zip_expired"), "err");
     await pollUnifiedJobs();
     return;
   }
@@ -1440,7 +1633,7 @@ async function deleteZipArchive(jobId, partNum = 0) {
   if (handleUnauthorized(res)) return;
   if (!res.ok) {
     const d = await res.json().catch(() => ({}));
-    alert(d.detail || "Delete failed");
+    showToast(d.detail || "Delete failed", "err");
   }
   await pollUnifiedJobs();
 }
@@ -1533,7 +1726,7 @@ function buildJobCard(job) {
       partsWrap.appendChild(row);
     });
     card.appendChild(partsWrap);
-  } else if ((st === "ready" || st === "downloading") && job.download_ticket) {
+  } else if ((st === "ready" || st === "downloading") && (job.has_zip || job.download_ticket)) {
     const dlBtn = document.createElement("button");
     dlBtn.type = "button";
     dlBtn.className = "btn-retro btn-primary";
@@ -1615,8 +1808,7 @@ function buildJobCard(job) {
     closeBtn.textContent = "✕";
     closeBtn.style.padding = "2px 8px";
     closeBtn.addEventListener("click", () => {
-      dismissedJobIds.add(job.job_id);
-      renderAllJobsViews();
+      dismissJobUi(job.job_id);
     });
     actions.appendChild(closeBtn);
   }
@@ -1655,7 +1847,7 @@ function renderAllJobsViews() {
 
   if (warmupEl) {
     warmupEl.replaceChildren();
-    const wJobs = cachedAllJobs.filter((j) => j.job_type === "lb_warmup");
+    const wJobs = visible.filter((j) => j.job_type === "lb_warmup");
     if (!wJobs.length) {
       const em = document.createElement("div");
       em.className = "status-meta";
@@ -2207,11 +2399,11 @@ async function triggerAdminPrefetchRun() {
     if (handleUnauthorized(res)) return;
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
-      alert(data.detail || "Error");
+      showToast(data.detail || "Error", "err");
       return;
     }
     if (data.mb_prefetch) renderAdminPrefetchStatus(data.mb_prefetch);
-    alert(t("pf_run_started"));
+    showToast(t("pf_run_started"), "info");
     refreshLogs(true);
     setTimeout(() => { if (isAuthed && isAdmin) loadAdminOverview(); }, 3000);
   } finally {
@@ -2220,6 +2412,7 @@ async function triggerAdminPrefetchRun() {
 }
 
 let activeMinLocalPct = 25;
+let activeMaxRecPct = 75;
 
 function sliderPosToOwnPct(posVal, minPct) {
   const pos = Math.max(0, Math.min(100, Number(posVal)));
@@ -2254,7 +2447,9 @@ function updatePlaylistRatioReadout() {
   if (hidden) hidden.value = String(ownPct);
   const recPct = 100 - ownPct;
   const tot = Math.max(1, Number(totEl?.value || 150));
-  const ownCnt = Math.round((tot * ownPct) / 100);
+  const maxRecCnt = Math.floor((tot * activeMaxRecPct) / 100);
+  const minLocalCnt = tot - maxRecCnt;
+  const ownCnt = Math.max(minLocalCnt, Math.min(tot, Math.floor((tot * ownPct + 99) / 100)));
   const recCnt = tot - ownCnt;
   out.textContent = currentLang === "ru"
     ? `${ownPct}% своих / ${recPct}% рек. (${ownCnt} / ${recCnt})`
@@ -2269,6 +2464,7 @@ function renderUserPlaylistParams(pp, preserveInputs = false) {
   const eff = pp.effective || {};
   const cl = pp.clamped || {};
   activeMinLocalPct = Math.max(0, Math.min(100, Number(lim.min_local_pct ?? 25)));
+  activeMaxRecPct = Math.max(0, Math.min(100, Number(lim.max_rec_pct ?? 75)));
 
   const totEl = document.getElementById("pl-total-tracks");
   const artEl = document.getElementById("pl-max-per-artist");
@@ -2346,6 +2542,165 @@ function renderAdminPrefetchStatus(pf) {
   stEl.textContent = `${t("pf_lbl_status")}: ${pf.last_status || "idle"} | ${t("pf_lbl_last_ok")}: ${lastOk} | ${t("pf_lbl_next")}: ${nextTxt} | ${t("pf_lbl_queue")}: ${pf.queue_count || 0}`;
 }
 
+let cachedAdminJobs = [];
+
+function syncAdminJobFilterOptions(jobs) {
+  const uSel = document.getElementById("aj-filter-user");
+  const sSel = document.getElementById("aj-filter-status");
+  const tSel = document.getElementById("aj-filter-type");
+  const allTxt = t("opt_aj_all");
+
+  const repop = (sel, values) => {
+    if (!sel) return;
+    const prev = sel.value;
+    sel.replaceChildren();
+    const oAll = document.createElement("option");
+    oAll.value = "";
+    oAll.textContent = allTxt;
+    sel.appendChild(oAll);
+    values.forEach((v) => {
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      sel.appendChild(opt);
+    });
+    sel.value = values.includes(prev) ? prev : "";
+  };
+
+  const users = Array.from(new Set(jobs.map((j) => j.username).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+  const statuses = Array.from(new Set(jobs.map((j) => j.status).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+  repop(uSel, users);
+  repop(sSel, statuses);
+  if (tSel && tSel.options[0]) tSel.options[0].textContent = allTxt;
+}
+
+function renderAdminJobsTable() {
+  const tbody = document.getElementById("admin-jobs-all-body");
+  const sumEl = document.getElementById("admin-jobs-summary");
+  if (!tbody) return;
+
+  const uF = document.getElementById("aj-filter-user")?.value || "";
+  const tF = document.getElementById("aj-filter-type")?.value || "";
+  const sF = document.getElementById("aj-filter-status")?.value || "";
+  const sortBy = document.getElementById("aj-sort")?.value || "newest";
+
+  let list = cachedAdminJobs.filter((j) => {
+    if (uF && j.username !== uF) return false;
+    if (tF && j.job_type !== tF) return false;
+    if (sF && j.status !== sF) return false;
+    return true;
+  });
+
+  list = list.slice().sort((a, b) => {
+    if (sortBy === "oldest") return (a.created_at || 0) - (b.created_at || 0);
+    if (sortBy === "user") return String(a.username || "").localeCompare(String(b.username || "")) || ((b.created_at || 0) - (a.created_at || 0));
+    if (sortBy === "type") return String(a.job_type || "").localeCompare(String(b.job_type || "")) || ((b.created_at || 0) - (a.created_at || 0));
+    if (sortBy === "status") return String(a.status || "").localeCompare(String(b.status || "")) || ((b.created_at || 0) - (a.created_at || 0));
+    return (b.created_at || 0) - (a.created_at || 0);
+  });
+
+  if (sumEl) sumEl.textContent = `${list.length} / ${cachedAdminJobs.length}`;
+  tbody.replaceChildren();
+  if (!list.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.textContent = t("jobs_empty");
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  list.forEach((j) => {
+    const tr = document.createElement("tr");
+
+    const tdUser = document.createElement("td");
+    tdUser.textContent = j.username || "-";
+    tdUser.title = j.username || "";
+
+    const tdTask = document.createElement("td");
+    const taskScroll = document.createElement("div");
+    taskScroll.className = "search-item-cell";
+    const taskTxt = `[${j.job_id}] ${j.display_task || j.job_type}`;
+    taskScroll.textContent = taskTxt;
+    taskScroll.title = taskTxt;
+    tdTask.appendChild(taskScroll);
+
+    const tdStatus = document.createElement("td");
+    tdStatus.textContent = j.status === "running" ? `${j.status} (${Math.round(Number(j.progress_pct || 0))}%)` : j.status;
+    tdStatus.title = tdStatus.textContent;
+
+    const tdStop = document.createElement("td");
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn-retro btn-danger btn-aj-act";
+    stopBtn.textContent = t("btn_aj_stop");
+    stopBtn.disabled = !j.can_stop;
+    if (!j.can_stop && j.stop_reason) stopBtn.title = j.stop_reason;
+    else stopBtn.addEventListener("click", () => adminStopJob(j.job_id));
+    tdStop.appendChild(stopBtn);
+
+    const tdDel = document.createElement("td");
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-retro btn-tonal btn-aj-act";
+    delBtn.textContent = t("btn_aj_del");
+    delBtn.disabled = !j.can_delete;
+    if (j.delete_reason) delBtn.title = j.delete_reason;
+    if (j.can_delete) delBtn.addEventListener("click", () => adminDeleteJob(j.job_id, Number(j.conflict_files_count || 0)));
+    tdDel.appendChild(delBtn);
+
+    tr.appendChild(tdUser);
+    tr.appendChild(tdTask);
+    tr.appendChild(tdStatus);
+    tr.appendChild(tdStop);
+    tr.appendChild(tdDel);
+    tbody.appendChild(tr);
+  });
+}
+
+async function loadAdminJobs() {
+  if (!isAuthed || !isAdmin) return;
+  const res = await apiFetch("./api/admin/jobs?limit=200");
+  if (handleUnauthorized(res) || !res.ok) return;
+  const d = await res.json().catch(() => ({}));
+  cachedAdminJobs = Array.isArray(d.jobs) ? d.jobs : [];
+  syncAdminJobFilterOptions(cachedAdminJobs);
+  renderAdminJobsTable();
+}
+
+async function adminStopJob(jobId) {
+  const ok = await openUiConfirm(t("aj_confirm_stop"), { confirmLabel: t("btn_aj_stop"), danger: true });
+  if (!ok) return;
+  const res = await apiFetch(`./api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    showToast(d.detail || "Cancel failed", "err");
+  } else {
+    showToast(t("aj_stopped"), "info");
+  }
+  await loadAdminJobs();
+  await pollUnifiedJobs();
+}
+
+async function adminDeleteJob(jobId, conflictCnt = 0) {
+  const extra = conflictCnt > 0 ? `\n⚠ ${conflictCnt} file conflict(s) in job_files will remain preserved.` : "";
+  const ok = await openUiConfirm(t("aj_confirm_del") + extra, { confirmLabel: t("btn_aj_del"), danger: true });
+  if (!ok) return;
+  const res = await apiFetch(`./api/admin/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    showToast(d.detail || "Delete failed", "err");
+  } else {
+    showToast(t("aj_deleted"), "ok");
+    dismissJobUi(jobId);
+  }
+  await loadAdminJobs();
+  await pollUnifiedJobs();
+}
+
 async function loadAdminOverview() {
   const res = await apiFetch("./api/admin/overview");
   if (handleUnauthorized(res) || !res.ok) return;
@@ -2375,6 +2730,10 @@ async function loadAdminOverview() {
     const fEl = document.getElementById("az-files"); if (fEl && document.activeElement !== fEl) fEl.value = zl.zip_max_files_per_job;
     const bEl = document.getElementById("az-budget-mb"); if (bEl && document.activeElement !== bEl) bEl.value = zl.zip_total_budget_mb;
     const rEl = document.getElementById("az-min-free-mb"); if (rEl && document.activeElement !== rEl) rEl.value = zl.zip_min_free_mb;
+  }
+  if (d.jobs_retention) {
+    const jrOk = document.getElementById("jr-ok-days"); if (jrOk && document.activeElement !== jrOk) jrOk.value = d.jobs_retention.ok_days;
+    const jrErr = document.getElementById("jr-err-days"); if (jrErr && document.activeElement !== jrErr) jrErr.value = d.jobs_retention.err_days;
   }
   const zuEl = document.getElementById("admin-zip-usage");
   if (zuEl && d.zip_usage) {
@@ -2519,7 +2878,7 @@ document.getElementById("reauthForm").addEventListener("submit", async (e) => {
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    alert(data.detail || t("login_failed"));
+    showToast(data.detail || t("login_failed"), "err");
     return;
   }
   document.getElementById("reauth-banner").style.display = "none";
@@ -2532,7 +2891,7 @@ document.getElementById("localPwdForm")?.addEventListener("submit", async (e) =>
   const newEl = document.getElementById("lp-new");
   const confEl = document.getElementById("lp-conf");
   if (newEl.value !== confEl.value) {
-    alert(t("pwd_mismatch"));
+    showToast(t("pwd_mismatch"), "warn");
     return;
   }
   const fd = new FormData();
@@ -2545,13 +2904,14 @@ document.getElementById("localPwdForm")?.addEventListener("submit", async (e) =>
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok) {
-    alert(d.detail || "Error");
+    showToast(d.detail || "Error", "err");
     return;
   }
   if (d.token) {
     try { localStorage.setItem("token", d.token); } catch (_) {}
   }
-  alert(t("pwd_changed"));
+  showToast(t("pwd_changed"), "ok");
+  await checkAuthAndBoot();
 });
 
 document.getElementById("localUserForm")?.addEventListener("submit", async (e) => {
@@ -2562,7 +2922,7 @@ document.getElementById("localUserForm")?.addEventListener("submit", async (e) =
   const res = await apiFetch("./api/admin/local-users", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
-  alert(d.ok ? "Local admin updated" : (d.detail || "Error"));
+  showToast(d.ok ? "Local admin updated" : (d.detail || "Error"), res.ok && d.ok ? "ok" : "err");
   loadLocalUsersAdmin();
 });
 
@@ -2621,7 +2981,7 @@ document.getElementById("dlForm").addEventListener("submit", async (e) => {
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    alert(data.message || data.detail || t("err_start"));
+    showToast(data.message || data.detail || t("err_start"), "err");
     return;
   }
   dismissedJobIds.delete(data.job_id);
@@ -2640,7 +3000,7 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
   const res = await apiFetch("./api/user/profile", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
-  alert(data.ok ? "Profile saved" : (data.detail || "Error"));
+  showToast(data.ok ? "Profile saved" : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
   loadConfig();
 });
 
@@ -2701,11 +3061,11 @@ document.getElementById("plParamsForm")?.addEventListener("submit", async (e) =>
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    alert(data.detail || "Error");
+    showToast(data.detail || "Error", "err");
     return;
   }
   if (data.playlist_params) renderUserPlaylistParams(data.playlist_params, false);
-  alert(t("pl_params_saved"));
+  showToast(t("pl_params_saved"), "ok");
 });
 
 document.getElementById("adminPlScheduleForm")?.addEventListener("submit", async (e) => {
@@ -2716,11 +3076,11 @@ document.getElementById("adminPlScheduleForm")?.addEventListener("submit", async
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    alert(data.detail || "Error");
+    showToast(data.detail || "Error", "err");
     return;
   }
   if (data.playlist_schedule) renderPlaylistSchedule(data.playlist_schedule, false);
-  alert(t("sched_saved"));
+  showToast(t("sched_saved"), "ok");
 });
 
 document.getElementById("adminPlLimitsForm")?.addEventListener("submit", async (e) => {
@@ -2729,12 +3089,25 @@ document.getElementById("adminPlLimitsForm")?.addEventListener("submit", async (
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    alert(data.detail || "Error");
+    showToast(data.detail || "Error", "err");
     return;
   }
-  alert(t("gl_limits_saved"));
+  showToast(t("gl_limits_saved"), "ok");
   loadAdminOverview();
   loadConfig({ preserveForms: true });
+});
+
+document.getElementById("adminJobsRetentionForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/admin/jobs-retention", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    showToast(data.detail || "Error", "err");
+    return;
+  }
+  showToast(t("jr_saved"), "ok");
+  loadAdminOverview();
 });
 
 document.getElementById("adminZipLimitsForm")?.addEventListener("submit", async (e) => {
@@ -2743,10 +3116,10 @@ document.getElementById("adminZipLimitsForm")?.addEventListener("submit", async 
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    alert(data.detail || "Error");
+    showToast(data.detail || "Error", "err");
     return;
   }
-  alert(t("zip_limits_saved"));
+  showToast(t("zip_limits_saved"), "ok");
   loadAdminOverview();
 });
 
@@ -2756,11 +3129,11 @@ document.getElementById("prefetchForm")?.addEventListener("submit", async (e) =>
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    alert(data.detail || "Error");
+    showToast(data.detail || "Error", "err");
     return;
   }
   if (data.mb_prefetch) renderAdminPrefetchStatus(data.mb_prefetch);
-  alert(t("pf_saved"));
+  showToast(t("pf_saved"), "ok");
 });
 
 document.getElementById("globalNcForm").addEventListener("submit", async (e) => {
@@ -2780,7 +3153,12 @@ document.getElementById("globalNcForm").addEventListener("submit", async (e) => 
   const res = await apiFetch("./api/admin/nextcloud/global", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
-  alert(data.ok ? "Global Nextcloud OCC saved" : (data.detail || "Error"));
+  if (data.ok) {
+    const warns = Array.isArray(data.warnings) && data.warnings.length ? "\n\n⚠ " + data.warnings.join("\n⚠ ") : "";
+    showToast("Global Nextcloud OCC saved" + warns, warns ? "warn" : "ok");
+  } else {
+    showToast(data.detail || "Error", "err");
+  }
   loadConfig();
   loadAdminOverview();
 });
@@ -2798,7 +3176,7 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
   const res = await apiFetch("./api/admin/user", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
-  alert(data.ok ? "User updated" : (data.detail || "Error"));
+  showToast(data.ok ? "User updated" : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
   loadAdminOverview();
   loadConfig({ preserveForms: true });
 });
@@ -2844,7 +3222,7 @@ async function copyLogs() {
     }
     document.getElementById("log-status").textContent = t("log_copied");
   } catch (e) {
-    alert(t("log_copy_err"));
+    showToast(t("log_copy_err"), "err");
   }
 }
 
@@ -2964,7 +3342,7 @@ async function confirmLossyJob(jobId) {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok) {
-    alert(d.detail || "Failed to confirm lossy download");
+    showToast(d.detail || "Failed to confirm lossy download", "err");
     return;
   }
   dismissedJobIds.delete(jobId);
@@ -2977,7 +3355,7 @@ async function cancelAndRemoveJob(jobId) {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok) {
-    alert(d.detail || "Cancel failed");
+    showToast(d.detail || "Cancel failed", "err");
     return;
   }
   dismissedJobIds.add(jobId);
@@ -3000,7 +3378,7 @@ function renderProviderPrioritySlots(prioList, preserveInputs = false) {
 
   const valid = ["yadal", "yamdl", "gamdl"];
   const clean = (prioList || []).filter((p) => valid.includes(p));
-  hidden.value = clean.join(",");
+  hidden.value = clean.length ? clean.join(",") : "none";
 
   if (!preserveInputs) {
     s1.value = clean[0] || "none";
@@ -3028,7 +3406,7 @@ function onPrioritySlotChange(changedEl) {
   }
 
   const active = slots.map((s) => s.value).filter((v) => v !== "none");
-  hidden.value = active.join(",");
+  hidden.value = active.length ? active.join(",") : "none";
 }
 
 function renderYamdlLossyStatus(pol, info = null) {
@@ -3048,7 +3426,7 @@ document.getElementById("yamdlLossyPolicyForm")?.addEventListener("submit", asyn
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok) {
-    alert(d.detail || "Error");
+    showToast(d.detail || "Error", "err");
     return;
   }
   yamdlLossyPolicy = d.policy || "auto";
@@ -3074,12 +3452,12 @@ document.getElementById("yamdlProxyForm")?.addEventListener("submit", async (e) 
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok) {
-    alert(d.detail || "Error");
+    showToast(d.detail || "Error", "err");
     return;
   }
   if (inp) inp.value = "";
   renderYamdlProxyStatus(d);
-  alert(d.has_proxy ? `${t("yamdl_proxy_saved")} ${d.proxy_masked}` : t("yamdl_proxy_cleared"));
+  showToast(d.has_proxy ? `${t("yamdl_proxy_saved")} ${d.proxy_masked}` : t("yamdl_proxy_cleared"), "ok");
 });
 
 async function clearYamdlProxy() {
@@ -3089,13 +3467,13 @@ async function clearYamdlProxy() {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok) {
-    alert(d.detail || "Error");
+    showToast(d.detail || "Error", "err");
     return;
   }
   const inp = document.getElementById("yamdl-proxy-input");
   if (inp) inp.value = "";
   renderYamdlProxyStatus(d);
-  alert(t("yamdl_proxy_cleared"));
+  showToast(t("yamdl_proxy_cleared"), "info");
 }
 
 // ==========================================================================
@@ -3574,6 +3952,7 @@ document.addEventListener("click", (e) => {
     switchTab(tabId, tabBtn);
     if (tabId === "tab-warmup") loadWarmupJobs();
     if (tabId === "tab-admin") loadAdminOverview();
+    if (tabId === "tab-admin-jobs") loadAdminJobs();
     return;
   }
 
@@ -3624,6 +4003,9 @@ document.addEventListener("click", (e) => {
     case "copy-logs": copyLogs(); break;
     case "dl-logs": downloadLogs(); break;
     case "refresh-logs": refreshLogs(true); break;
+    case "refresh-admin-jobs": loadAdminJobs(); break;
+    case "ui-confirm-yes": closeUiConfirm(true); break;
+    case "ui-confirm-no": closeUiConfirm(false); break;
     default: break;
   }
 });
@@ -3636,4 +4018,5 @@ document.addEventListener("change", (e) => {
   else if (kind === "lang") setLanguage(el.value);
   else if (kind === "logs-filter") refreshLogs(true);
   else if (kind === "prio-slot") onPrioritySlotChange(el);
+  else if (kind === "aj-filter") renderAdminJobsTable();
 });

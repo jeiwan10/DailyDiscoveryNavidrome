@@ -1248,3 +1248,240 @@ body #lossless-policy-modal .policy-modal-actions .btn-retro {
   margin-bottom: 4px;
   font-weight: bold;
 }
+/* ==========================================================================
+   IN-UI TOAST NOTIFICATIONS (All 5 Themes + Mobile)
+   ========================================================================== */
+@keyframes ddToastIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.dd-toast-container {
+  position: fixed;
+  right: 16px;
+  bottom: 56px;
+  z-index: 3200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, calc(100vw - 24px));
+  pointer-events: none;
+}
+
+.dd-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+  animation: ddToastIn .18s ease-out both;
+}
+.dd-toast-body { flex: 1 1 auto; min-width: 0; }
+.dd-toast-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 4px;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+.dd-toast-close:hover { opacity: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  .dd-toast { animation: none !important; }
+}
+
+/* Retro XP */
+body.theme-retro .dd-toast-container { bottom: 38px; right: 12px; }
+body.theme-retro .dd-toast {
+  background: #ffffe1;
+  color: #000;
+  border: 1px solid #000;
+  border-left: 4px solid #0a246a;
+  border-radius: 4px;
+  box-shadow: 2px 3px 8px rgba(0,0,0,0.35);
+  font-size: 11px;
+}
+body.theme-retro .dd-toast.t-ok { border-left-color: #137333; }
+body.theme-retro .dd-toast.t-warn { border-left-color: #d97706; }
+body.theme-retro .dd-toast.t-err { border-left-color: #c5221f; background: #fff0f0; }
+
+/* Material Light */
+body.theme-light .dd-toast {
+  background: #ffffff;
+  color: #1f1f1f;
+  border: 1px solid #c4c7c5;
+  border-left: 4px solid #0b57d0;
+  border-radius: 12px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.14);
+  font-size: 12.5px;
+}
+body.theme-light .dd-toast.t-ok { border-left-color: #137333; background: #f3fbf5; }
+body.theme-light .dd-toast.t-warn { border-left-color: #d97706; background: #fef9e7; }
+body.theme-light .dd-toast.t-err { border-left-color: #b3261e; background: #fdf3f2; color: #410e0b; }
+
+/* Material Dark */
+body.theme-dark .dd-toast {
+  background: #2c313b;
+  color: #e3e2e6;
+  border: 1px solid #44474f;
+  border-left: 4px solid #a8c7fa;
+  border-radius: 12px;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+  font-size: 12.5px;
+}
+body.theme-dark .dd-toast.t-ok { border-left-color: #81c995; }
+body.theme-dark .dd-toast.t-warn { border-left-color: #fdd663; }
+body.theme-dark .dd-toast.t-err { border-left-color: #f2b8b5; background: #3b2022; color: #f9dedc; }
+
+/* Metro Light */
+body.theme-metro .dd-toast {
+  background: #1d1d1d;
+  color: #ffffff;
+  border: none;
+  border-left: 5px solid #0078d7;
+  border-radius: 0 !important;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.28);
+  font-size: 12.5px;
+}
+body.theme-metro .dd-toast.t-ok { border-left-color: #60a917; }
+body.theme-metro .dd-toast.t-warn { border-left-color: #fa6800; }
+body.theme-metro .dd-toast.t-err { border-left-color: #e51400; background: #a80000; }
+
+/* Y2K / Aero */
+body.theme-y2k .dd-toast {
+  background: rgba(10, 20, 51, 0.95);
+  color: #f8fafc;
+  border: 2px ridge #00ffff;
+  border-radius: 12px 2px 12px 2px;
+  box-shadow: 0 0 14px rgba(0,255,255,0.4);
+  font-size: 12.5px;
+}
+body.theme-y2k .dd-toast.t-ok { border-color: #4ade80; }
+body.theme-y2k .dd-toast.t-warn { border-color: #ffff00; color: #ffff99; }
+body.theme-y2k .dd-toast.t-err { border-color: #ff4d6d; background: rgba(105, 16, 40, 0.95); }
+
+@media (max-width: 720px) {
+  .dd-toast-container {
+    right: 10px;
+    left: 10px;
+    width: auto;
+    bottom: auto;
+    top: 56px;
+  }
+  body.theme-retro .dd-toast-container,
+  body.theme-y2k .dd-toast-container {
+    top: 10px;
+    bottom: auto;
+  }
+}
+/* Admin Jobs Control Table */
+table.admin-jobs-tbl {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+table.admin-jobs-tbl th:nth-child(1),
+table.admin-jobs-tbl td:nth-child(1) {
+  width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+table.admin-jobs-tbl th:nth-child(2),
+table.admin-jobs-tbl td:nth-child(2) {
+  width: auto;
+  min-width: 150px;
+}
+table.admin-jobs-tbl th:nth-child(3),
+table.admin-jobs-tbl td:nth-child(3) {
+  width: 108px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+table.admin-jobs-tbl th:nth-child(4),
+table.admin-jobs-tbl td:nth-child(4),
+table.admin-jobs-tbl th:nth-child(5),
+table.admin-jobs-tbl td:nth-child(5) {
+  width: 92px;
+  text-align: center;
+  white-space: nowrap;
+}
+.btn-aj-act {
+  padding: 3px 8px !important;
+  font-size: 11px !important;
+  white-space: nowrap !important;
+  width: 100% !important;
+}
+/* Admin Jobs Filter & Sort Toolbar + In-UI Confirm Modal */
+.aj-toolbar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.aj-filter-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.aj-filter-item label {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+body #dd-confirm-modal {
+  display: none !important;
+  position: fixed !important;
+  top: 50% !important;
+  left: 50% !important;
+  transform: translate(-50%, -50%) !important;
+  width: min(460px, calc(100vw - 16px)) !important;
+  max-width: calc(100vw - 16px) !important;
+  height: auto !important;
+  max-height: calc(100dvh - 24px) !important;
+  z-index: 2650 !important;
+  margin: 0 !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+body #dd-confirm-modal.open { display: flex !important; }
+body #dd-confirm-modal .docs-modal-controls { display: flex !important; }
+body #dd-confirm-modal .policy-modal-body { padding: 14px 16px !important; overflow-y: auto !important; }
+.dd-confirm-actions { justify-content: flex-end; gap: 8px; }
+
+@media (max-width: 900px) {
+  .aj-toolbar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .aj-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .aj-filter-item .select-retro {
+    font-size: 16px;
+    padding: 8px 10px;
+  }
+  table.admin-jobs-tbl {
+    min-width: 560px;
+  }
+  .dd-confirm-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .dd-confirm-actions .btn-retro {
+    width: 100%;
+    text-align: center;
+  }
+}

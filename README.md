@@ -12,7 +12,7 @@
   <a href="docs/DOCUMENTATION_EN.md"><img src="https://img.shields.io/badge/Docs-English-a8c7fa?style=flat-square&labelColor=f3f6fc" alt="English Docs"></a>
   <a href="#-русская-версия"><img src="https://img.shields.io/badge/Русский-в_этом_файле-c2e7ff?style=flat-square&labelColor=f3f6fc" alt="Russian Version"></a>
   <a href="docs/DOCUMENTATION_RU.md"><img src="https://img.shields.io/badge/Документация-RU-d3e3fd?style=flat-square&labelColor=f3f6fc" alt="Документация RU"></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-Strict_CSP_%2B_HKDF--SHA256-d6eadf?style=flat-square&labelColor=f3f6fc" alt="Security"></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-v3.0.0_UUID--First_%2B_Strict_CSP-d6eadf?style=flat-square&labelColor=f3f6fc" alt="Security"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-eac4d5?style=flat-square&labelColor=f3f6fc" alt="License"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-fde2e4?style=flat-square&labelColor=f3f6fc" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/FastAPI_%2B_SQLite_WAL-e2ece9?style=flat-square&labelColor=f3f6fc" alt="FastAPI + SQLite WAL">
@@ -136,7 +136,7 @@ An isolated background engine that teaches ListenBrainz your music taste without
 ---
 
 ### Tab 4: Downloaders Auth
-All credentials are encrypted per user with HKDF-SHA256 and stored in `state/users/<user>/`:
+All credentials are encrypted per user with HKDF-SHA256 (bound to immutable UUID `user_id`) and stored in `state/users/id_<user_id>/`:
 - **TIDAL (yadal):** Interactive PKCE OAuth login. Click `Start TIDAL PKCE Auth`, sign in on the official TIDAL page, and submit the redirect URL.
 - **Yandex Music (yamdl):** Official Device Flow. Click `Start Yandex Device Auth`, visit `ya.ru/device`, and enter the displayed 6-character code.
   - *Optional Proxy:* Expand the proxy block to configure personal `http://`, `https://`, or `socks5://` proxy for Yandex Music.
@@ -183,6 +183,7 @@ The **Admin** tab is available exclusively to administrators:
   - `Run Now (--force)`: Triggers immediate non-blocking prefetch run.
 - **Global Server Nextcloud OCC:** Set default system `occ` command and define named presets (e.g. `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
 - **Users, SSO, Quotas & Storage:** Manage user quotas, enable/disable SSO, and review individual disk usage.
+- **Jobs Tab & Task Auto-Cleanup:** Filter (by User, Type, Status), sort, safely stop active downloads, or delete terminal task records across all users (via Enter-confirmed UI modal), and configure separate retention days for successful (default 30d, min 10d) vs failed/cancelled tasks (default 60d, min 10d).
 - **Local Administrator (Downloaders-Only Mode):** Standalone mode operates as a single-admin appliance (Variant 2). To use multiple users and playlists, upgrade to Navidrome mode via `sudo bash install.sh --update --activate-navidrome`.
 
 </details>
@@ -212,7 +213,7 @@ The **Admin** tab is available exclusively to administrators:
 
 | Feature / Aspect | Full Mode (`APP_MODE=full`) | Downloaders-Only (`--downloaders-only`) |
 |---|:---:|:---:|
-| **Authentication** | Navidrome SSO + Subsonic MD5(pass+salt) | Built-in local `scrypt` + SHA-256 sessions (Single Admin) |
+| **Authentication** | Navidrome SSO (UUID `user_id` PK + external ID binding) | Built-in local `scrypt` + SHA-256 sessions (Single Admin) |
 | **Playlists (`Daily Discovery 1..3`, Weekly)** | ✅ Enabled (per-user parameters + admin limits) | ➖ Disabled |
 | **ListenBrainz Warm-Up & MB Prefetch** | ✅ Enabled (isolated worker + 12h cycle) | ➖ Disabled |
 | **Downloader, Search & Multipart ZIP** | ✅ Enabled | ✅ Enabled |
@@ -370,7 +371,7 @@ sudo bash install.sh --downloaders-only
 ---
 
 ### Вкладка 4: Загрузчики
-Все токены и сессии шифруются индивидуально ключом HKDF-SHA256 в `state/users/<user>/`:
+Все токены и сессии шифруются индивидуально ключом HKDF-SHA256 (привязаны к неизменяемому UUID `user_id`) в `state/users/id_<user_id>/`:
 - **TIDAL (yadal):** Интерактивная авторизация PKCE OAuth. Нажмите `Авторизация TIDAL (PKCE)`, войдите на сайте TIDAL и вставьте полученную ссылку перенаправления.
 - **Яндекс.Музыка (yamdl):** Официальный Device Flow. Нажмите `Авторизация Яндекс.Музыки`, перейдите на `ya.ru/device` и введите отображённый 6-значный код.
   - *Опциональный прокси:* Разверните блок прокси для ввода персонального адреса `http://`, `https://` или `socks5://`.
@@ -417,6 +418,7 @@ sudo bash install.sh --downloaders-only
   - `Запустить сейчас (--force)`: Немедленный фоновый запуск прогрева кэша.
 - **Глобальный Nextcloud OCC сервера:** Основная команда `occ` и именованные пресеты (например `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
 - **Пользователи, SSO, квоты и папки:** Назначение квот, включение доступа SSO и мониторинг использования диска.
+- **Вкладка «Задачи» и автоочистка истории:** Просмотр, фильтрация (по пользователю, типу и статусу), сортировка, безопасная остановка и удаление завершённых задач всех пользователей (через UI-подтверждение с поддержкой `Enter`), а также настройка сроков автоочистки для успешных (по умолчанию 30 дн., мин. 10) и ошибочных задач (по умолчанию 60 дн., мин. 10).
 - **Локальный администратор (Режим «только загрузчики»):** Автономный режим рассчитан на одного администратора (Вариант 2). Для перехода на многопользовательский режим с плейлистами выполните `sudo bash install.sh --update --activate-navidrome`.
 
 </details>
@@ -446,7 +448,7 @@ sudo bash install.sh --downloaders-only
 
 | Возможность | Полный режим (`APP_MODE=full`) | Только загрузчики (`--downloaders-only`) |
 |---|:---:|:---:|
-| **Аутентификация** | Navidrome SSO + Subsonic MD5(пароль+соль) | Встроенный `scrypt` + SHA-256 сессии (Один админ) |
+| **Аутентификация** | Navidrome SSO (UUID `user_id` PK + привязка внешнего ID) | Встроенный `scrypt` + SHA-256 сессии (Один админ) |
 | **Плейлисты (`Daily Discovery 1..3`, Weekly)** | ✅ Включено (параметры пользователя + лимиты админа) | ➖ Отключено |
 | **Прогрев ListenBrainz и кэш MusicBrainz** | ✅ Включено (отдельный воркер + цикл 12 ч) | ➖ Отключено |
 | **Загрузчик, поиск и многочастный ZIP** | ✅ Включено | ✅ Включено |

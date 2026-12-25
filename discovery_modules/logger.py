@@ -25,6 +25,52 @@ _TB_REDACT = (
 
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_USER_ID_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+_USER_MAP_LOCK = threading.Lock()
+_USER_MAP_CACHE: dict = {"ts": 0.0, "by_uid": {}, "by_name": {}}
+_USER_MAP_TTL = 10.0
+
+
+def _resolve_log_user(raw_user: str) -> tuple[str, str]:
+    """Returns (display_username, full_user_id) via lightweight RO SQLite cache."""
+    val = str(raw_user or "").strip()
+    if not val:
+        return "", ""
+    now = time.monotonic()
+    with _USER_MAP_LOCK:
+        stale = (now - float(_USER_MAP_CACHE["ts"])) >= _USER_MAP_TTL
+    if stale and DB_FILE.is_file():
+        by_uid: dict[str, str] = {}
+        by_name: dict[str, tuple[str, str]] = {}
+        try:
+            conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=2.0)
+            try:
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+                if "user_id" in cols and "username" in cols:
+                    for row in conn.execute("SELECT user_id, username FROM users").fetchall():
+                        u_id = str(row[0] or "").strip().lower()
+                        u_nm = str(row[1] or "").strip()
+                        if u_id and u_nm:
+                            by_uid[u_id] = u_nm
+                            by_name[u_nm.casefold()] = (u_nm, u_id)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        with _USER_MAP_LOCK:
+            _USER_MAP_CACHE["ts"] = now
+            if by_uid:
+                _USER_MAP_CACHE["by_uid"] = by_uid
+                _USER_MAP_CACHE["by_name"] = by_name
+
+    with _USER_MAP_LOCK:
+        low = val.lower()
+        if _USER_ID_HEX_RE.fullmatch(low):
+            return _USER_MAP_CACHE["by_uid"].get(low, ""), low
+        hit = _USER_MAP_CACHE["by_name"].get(val.casefold())
+        if hit:
+            return hit[0], hit[1]
+    return val, ""
 
 
 def _escape_ctrl(text: str) -> str:
@@ -87,17 +133,24 @@ def log_msg(
     if lvl == "DEBUG" and not is_debug_enabled(cli_debug):
         return
     ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-    safe_user = _escape_ctrl(str(user).strip()) if user else ""
+    disp_name, full_uid = _resolve_log_user(str(user).strip()) if user else ("", "")
+    safe_name = _escape_ctrl(disp_name)
+    safe_uid = _escape_ctrl(full_uid)
     safe_msg = _escape_ctrl(_redact_log_text(str(msg)))
     log_fmt = os.getenv("LOG_FORMAT", "text").strip().lower()
     if log_fmt == "json":
-        rec = {"ts": ts, "level": lvl, "user": safe_user, "msg": safe_msg}
+        rec = {"ts": ts, "level": lvl, "user": safe_name or safe_uid, "user_id": safe_uid, "msg": safe_msg}
         if exc is not None and (lvl == "ERROR" or is_debug_enabled(cli_debug)):
             rec["traceback"] = _redact_log_text(traceback.format_exc().rstrip())
         line = json.dumps(rec, ensure_ascii=False)
         extra = ""
     else:
-        user_tag = f" [user:{safe_user}]" if safe_user else ""
+        if safe_name and safe_uid:
+            user_tag = f" [user:{safe_name} ({safe_uid[:8]})]"
+        elif safe_name or safe_uid:
+            user_tag = f" [user:{safe_name or safe_uid}]"
+        else:
+            user_tag = ""
         lvl_tag = f" [{lvl}]" if lvl != "INFO" else ""
         line = f"[{ts}]{lvl_tag}{user_tag} {safe_msg}"
         extra = ""

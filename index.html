@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="icon" type="image/svg+xml" href="./static/favicon.svg">
-<link rel="stylesheet" href="./static/styles.css?v=w3">
+<link rel="stylesheet" href="./static/styles.css?v=w6">
 </head>
 <body class="theme-retro">
   <div id="login-overlay">
@@ -120,6 +120,7 @@
           <button type="button" class="tab-btn full-only" data-tab="tab-warmup" data-i18n="tab_warmup">LB Warm-Up</button>
           <button type="button" class="tab-btn" data-tab="tab-providers" data-i18n="tab_providers">Downloaders Auth</button>
           <button type="button" class="tab-btn admin-only" id="btn-tab-admin" style="display:none;" data-tab="tab-admin" data-i18n="tab_admin">Admin</button>
+          <button type="button" class="tab-btn admin-only" id="btn-tab-admin-jobs" style="display:none;" data-tab="tab-admin-jobs" data-i18n="tab_admin_jobs">Jobs</button>
         </div>
 
         <div id="token-alerts"></div>
@@ -540,6 +541,22 @@
               </div>
             </form>
           </fieldset>
+          <fieldset id="admin-jobs-retention-fieldset">
+            <legend><span data-i18n="sec_admin_jobs_ret">Task History Auto-Cleanup</span> <button type="button" class="help-tip" data-tip="tip_jobs_retention" aria-label="?">?</button></legend>
+            <form id="adminJobsRetentionForm" method="post">
+              <div class="form-row">
+                <label for="jr-ok-days" data-i18n="lbl_jr_ok_days">Keep successful tasks (days, min 10):</label>
+                <input type="number" min="10" max="3650" step="1" id="jr-ok-days" name="ok_days" class="input-retro" value="30" required>
+              </div>
+              <div class="form-row">
+                <label for="jr-err-days" data-i18n="lbl_jr_err_days">Keep failed/cancelled tasks (days, min 10):</label>
+                <input type="number" min="10" max="3650" step="1" id="jr-err-days" name="err_days" class="input-retro" value="60" required>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_jr">Save Cleanup Policy</button>
+              </div>
+            </form>
+          </fieldset>
           <fieldset>
             <legend data-i18n="sec_admin_nc_global">Global Server Nextcloud OCC</legend>
             <form id="globalNcForm" method="post">
@@ -575,6 +592,66 @@
             </form>
           </fieldset>
           <fieldset><legend data-i18n="sec_admin_jobs">Worker Queue</legend><div id="admin-jobs-wrap" class="table-scroll"></div></fieldset>
+        </div>
+
+        <!-- TAB: ADMIN JOBS -->
+        <div class="tab-pane" id="tab-admin-jobs">
+          <fieldset>
+            <legend><span data-i18n="sec_admin_jobs_all">All Users Tasks &amp; Control</span> <button type="button" class="help-tip" data-tip="tip_admin_jobs" aria-label="?">?</button></legend>
+            <div class="aj-toolbar">
+              <div class="aj-filter-item">
+                <label for="aj-filter-user" data-i18n="col_aj_user">User</label>
+                <select id="aj-filter-user" class="select-retro" data-change="aj-filter">
+                  <option value="" data-i18n="opt_aj_all">All</option>
+                </select>
+              </div>
+              <div class="aj-filter-item">
+                <label for="aj-filter-type" data-i18n="lbl_aj_type">Type</label>
+                <select id="aj-filter-type" class="select-retro" data-change="aj-filter">
+                  <option value="" data-i18n="opt_aj_all">All</option>
+                  <option value="discovery_run">discovery_run</option>
+                  <option value="weekly_sync">weekly_sync</option>
+                  <option value="provider_download">provider_download</option>
+                  <option value="nextcloud_scan">nextcloud_scan</option>
+                  <option value="lb_warmup">lb_warmup</option>
+                </select>
+              </div>
+              <div class="aj-filter-item">
+                <label for="aj-filter-status" data-i18n="col_aj_status">Status</label>
+                <select id="aj-filter-status" class="select-retro" data-change="aj-filter">
+                  <option value="" data-i18n="opt_aj_all">All</option>
+                </select>
+              </div>
+              <div class="aj-filter-item">
+                <label for="aj-sort" data-i18n="lbl_aj_sort">Sort</label>
+                <select id="aj-sort" class="select-retro" data-change="aj-filter">
+                  <option value="newest" data-i18n="opt_aj_newest">Newest first</option>
+                  <option value="oldest" data-i18n="opt_aj_oldest">Oldest first</option>
+                  <option value="user" data-i18n="opt_aj_user">User (A–Z)</option>
+                  <option value="type" data-i18n="opt_aj_type">Type (A–Z)</option>
+                  <option value="status" data-i18n="opt_aj_status">Status (A–Z)</option>
+                </select>
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:4px; margin-bottom:8px;">
+              <button type="button" class="btn-retro btn-primary" data-action="refresh-admin-jobs" data-i18n="btn_refresh">Refresh</button>
+              <span id="admin-jobs-summary" class="status-meta" style="margin:0;"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="admin-tbl admin-jobs-tbl" id="admin-jobs-all-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="col_aj_user">User</th>
+                    <th data-i18n="col_aj_task">Task</th>
+                    <th data-i18n="col_aj_status">Status</th>
+                    <th data-i18n="col_aj_stop">Stop</th>
+                    <th data-i18n="col_aj_del">Delete</th>
+                  </tr>
+                </thead>
+                <tbody id="admin-jobs-all-body"></tbody>
+              </table>
+            </div>
+          </fieldset>
         </div>
       </div>
       <div class="window-statusbar">
@@ -791,10 +868,29 @@
     </div>
   </div>
 
+  <!-- In-UI Confirmation Modal (supports Enter to confirm & Escape to cancel) -->
+  <div id="dd-confirm-backdrop" class="docs-modal-backdrop" data-action="ui-confirm-no" aria-hidden="true"></div>
+  <div id="dd-confirm-modal" class="window policy-modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="dd-confirm-title" aria-hidden="true">
+    <div class="window-header docs-modal-header">
+      <div id="dd-confirm-title" data-i18n="confirm_modal_title">⚠ Confirm Action</div>
+      <div class="window-controls docs-modal-controls">
+        <button type="button" class="win-btn docs-close-btn" data-action="ui-confirm-no" data-i18n-title="btn_close" title="Close">✕</button>
+      </div>
+    </div>
+    <div class="window-body policy-modal-body">
+      <p id="dd-confirm-msg" style="margin-bottom:12px; line-height:1.45; white-space:pre-line;"></p>
+      <div class="btn-row dd-confirm-actions">
+        <button type="button" id="dd-confirm-yes-btn" class="btn-retro btn-danger" data-action="ui-confirm-yes" data-i18n="btn_confirm_ok">Confirm</button>
+        <button type="button" id="dd-confirm-no-btn" class="btn-retro btn-tonal" data-action="ui-confirm-no" data-i18n="btn_cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Single floating tooltip popover for (?) buttons -->
   <div id="dd-help-popover" class="dd-help-popover" role="tooltip" aria-hidden="true"></div>
 
+  <div id="dd-toast-container" class="dd-toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=y5"></script>
+  <script src="./static/app.js?v=y8"></script>
 </body>
 </html>
