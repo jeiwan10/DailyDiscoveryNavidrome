@@ -897,14 +897,15 @@ rollback_on_update_err() {
 check_navidrome_token() {
   local nd_url="$1" nd_user="$2" nd_token="$3" nd_salt="$4"
   [[ -n "$nd_url" && -n "$nd_user" && -n "$nd_token" && -n "$nd_salt" ]] || return 1
-  local result
-  result="$(printf '%s\n%s\n' "$nd_token" "$nd_salt" | python3 -c '
-import json, sys, urllib.error, urllib.request
+  local result=""
+  result="$(python3 - "$nd_url" "$nd_user" 3< <(printf '%s\n%s\n' "$nd_token" "$nd_salt") <<'PY_ND_CHK' 2>/dev/null
+import json, os, sys, urllib.error, urllib.request
 from urllib.parse import urlencode
 nd_url, nd_user = sys.argv[1].rstrip("/"), sys.argv[2]
-lines = sys.stdin.read().splitlines()
-if len(lines) < 2:
-    print("http|000"); sys.exit(0)
+with os.fdopen(3, "r", encoding="utf-8") as sf:
+    lines = sf.read().splitlines()
+if len(lines) < 2 or not lines[0] or not lines[1]:
+    print("http|000|empty_creds"); sys.exit(0)
 tok, salt = lines[0], lines[1]
 body = urlencode([("u", nd_user), ("t", tok), ("s", salt), ("v", "1.16.1"), ("c", "DailyDiscovery"), ("f", "json")]).encode("utf-8")
 req = urllib.request.Request(f"{nd_url}/rest/ping.view", data=body, headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, method="POST")
@@ -916,9 +917,10 @@ try:
         print(f"api|{sr.get('status','')}|{err.get('code','')}|{err.get('message','')}")
 except urllib.error.HTTPError as e:
     print(f"http|{e.code}")
-except Exception:
-    print("http|000")
-' "$nd_url" "$nd_user" 2>/dev/null)" || result=""
+except Exception as exc:
+    print(f"http|000|{type(exc).__name__}: {exc}")
+PY_ND_CHK
+)" || result=""
   case "$result" in
     api\|ok\|*) ok "$(t "Navidrome Subsonic token verified" "Токен Navidrome Subsonic API подтверждён")"; return 0 ;;
     http\|*)   warn "$(t "Navidrome API unreachable or unauthorized (HTTP ${result#http|})" "Navidrome API недоступен или неверные данные (HTTP ${result#http|})")"; return 1 ;;
@@ -934,12 +936,14 @@ prompt_navidrome_token_auth() {
     nd_user="$(ask "Navidrome admin user" "$default_user")"
     nd_pass="$(ask_secret "Navidrome password (used only to generate Subsonic token, not stored)" "")"
     [[ -z "$nd_pass" ]] && { warn "$(t "Password cannot be empty" "Пароль не может быть пустым")"; continue; }
-    read -r nd_salt nd_token < <(printf '%s' "$nd_pass" | python3 -c '
-import hashlib, secrets, sys
-pw = sys.stdin.read()
+    read -r nd_salt nd_token < <(python3 - 3< <(printf '%s' "$nd_pass") <<'PY_ND_GEN'
+import hashlib, os, secrets
+with os.fdopen(3, "r", encoding="utf-8") as pf:
+    pw = pf.read()
 salt = secrets.token_hex(6)
 print(salt, hashlib.md5((pw + salt).encode("utf-8")).hexdigest())
-')
+PY_ND_GEN
+)
     unset nd_pass || true
     if check_navidrome_token "$nd_url" "$nd_user" "$nd_token" "$nd_salt"; then
       export ND_USER="$nd_user" ND_TOKEN="$nd_token" ND_SALT="$nd_salt"
