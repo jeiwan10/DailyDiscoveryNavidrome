@@ -245,7 +245,7 @@ def _try_reflink_copy(src: Path, dst: Path) -> tuple[bool, int]:
                 os.close(src_fd)
 
 
-def _safe_copy_regular_nofollow(src: Path, dst: Path) -> None:
+def _safe_copy_regular_nofollow(src: Path, dst: Path) -> Path:
     src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         st_s = os.fstat(src_fd)
@@ -279,7 +279,7 @@ def _safe_copy_regular_nofollow(src: Path, dst: Path) -> None:
             while True:
                 try:
                     os.link(str(tmp_dst), str(cand))
-                    break
+                    return cand.resolve()
                 except FileExistsError:
                     idx += 1
                     cand = dst.parent / f"{dst.stem}_{idx}{dst.suffix}"
@@ -1247,51 +1247,79 @@ def find_and_link_from_global_index(
             src_res.relative_to(disc_res)
             continue
 
-        is_foreign = bool(uid and str(r["user_id"] or "") and str(r["user_id"]) != uid)
+        is_foreign = bool(not uid or not str(r["user_id"] or "") or str(r["user_id"]) != uid)
         eff_mode = link_mode if (allow_cross and is_foreign) else ("reflink" if link_mode == "reflink" else "hardlink")
-        dst = pick_free_target(discovery_dir, src)
+        dst = pick_free_target(discovery_dir, src_res)
         src_dev = int(lst.st_dev)
 
         if eff_mode == "copy":
-            log_msg(tr("dedup_copy", name=src.name), user=username)
+            log_msg(tr("dedup_copy", name=src_res.name), user=username)
             if not dry_run:
-                _safe_copy_regular_nofollow(src, dst)
-                register_managed_file(username, dst, norm, "dedup_copy")
+                actual_dst = _safe_copy_regular_nofollow(src_res, dst)
+                register_managed_file(username, actual_dst, norm, "dedup_copy")
+                return actual_dst
             return dst
 
         if eff_mode == "reflink" and src_dev == target_dev and (src_dev, target_dev) not in _REFLINK_FAIL_PAIRS:
             if dry_run:
-                log_msg(f"[DEDUP] Reflink (CoW) from library: {src.name}", user=username)
+                log_msg(f"[DEDUP] Reflink (CoW) from library: {src_res.name}", user=username)
                 return dst
-            ok_rf, rf_err = _try_reflink_copy(src, dst)
-            if ok_rf:
-                log_msg(f"[DEDUP] Reflink (CoW) from library: {src.name}", user=username)
-                register_managed_file(username, dst, norm, "dedup_reflink")
-                return dst
+            cand_rf = dst
+            rf_idx = 0
+            while True:
+                ok_rf, rf_err = _try_reflink_copy(src_res, cand_rf)
+                if ok_rf:
+                    log_msg(f"[DEDUP] Reflink (CoW) from library: {src_res.name}", user=username)
+                    rf_res = cand_rf.resolve()
+                    register_managed_file(username, rf_res, norm, "dedup_reflink")
+                    return rf_res
+                if rf_err == errno.EEXIST:
+                    rf_idx += 1
+                    cand_rf = dst.parent / f"{dst.stem}_{rf_idx}{dst.suffix}"
+                    continue
+                break
             _REFLINK_FAIL_PAIRS.add((src_dev, target_dev))
-            log_msg(f"[DEDUP] FICLONE reflink failed (errno={rf_err}) for {src.name}; falling back to copy", level="WARN", user=username)
-            _safe_copy_regular_nofollow(src, dst)
-            register_managed_file(username, dst, norm, "dedup_copy")
-            return dst
+            log_msg(f"[DEDUP] FICLONE reflink failed (errno={rf_err}) for {src_res.name}; falling back to copy", level="WARN", user=username)
+            actual_dst = _safe_copy_regular_nofollow(src_res, dst)
+            register_managed_file(username, actual_dst, norm, "dedup_copy")
+            return actual_dst
 
         if eff_mode == "hardlink" and src_dev == target_dev:
-            log_msg(tr("dedup_hardlink", name=src.name), user=username)
+            log_msg(tr("dedup_hardlink", name=src_res.name), user=username)
             if not dry_run:
-                os.link(src, dst)
-                register_managed_file(username, dst, norm, "dedup_hardlink")
+                cand_hl = dst
+                hl_idx = 0
+                while True:
+                    try:
+                        os.link(str(src_res), str(cand_hl))
+                        hl_res = cand_hl.resolve()
+                        register_managed_file(username, hl_res, norm, "dedup_hardlink")
+                        return hl_res
+                    except FileExistsError:
+                        hl_idx += 1
+                        cand_hl = dst.parent / f"{dst.stem}_{hl_idx}{dst.suffix}"
             return dst
 
         if not nextcloud_enabled and eff_mode == "hardlink":
-            log_msg(tr("dedup_symlink", name=src.name), user=username)
+            log_msg(tr("dedup_symlink", name=src_res.name), user=username)
             if not dry_run:
-                os.symlink(src, dst)
-                register_managed_file(username, dst, norm, "dedup_symlink", target_path=str(src_res))
+                cand_sl = dst
+                sl_idx = 0
+                while True:
+                    try:
+                        os.symlink(str(src_res), str(cand_sl))
+                        register_managed_file(username, cand_sl, norm, "dedup_symlink", target_path=str(src_res))
+                        return cand_sl
+                    except FileExistsError:
+                        sl_idx += 1
+                        cand_sl = dst.parent / f"{dst.stem}_{sl_idx}{dst.suffix}"
             return dst
 
-        log_msg(tr("dedup_copy", name=src.name), user=username)
+        log_msg(tr("dedup_copy", name=src_res.name), user=username)
         if not dry_run:
-            _safe_copy_regular_nofollow(src, dst)
-            register_managed_file(username, dst, norm, "dedup_copy")
+            actual_dst = _safe_copy_regular_nofollow(src_res, dst)
+            register_managed_file(username, actual_dst, norm, "dedup_copy")
+            return actual_dst
         return dst
     return None
 

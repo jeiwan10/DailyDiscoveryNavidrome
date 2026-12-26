@@ -630,7 +630,15 @@ def start_pty_auth(username: str) -> dict:
         }
         _PTY_SESSIONS[username] = state
 
-    tmp_dir = create_ephemeral_dir("dd_yadal_auth_")
+    try:
+        tmp_dir = create_ephemeral_dir("dd_yadal_auth_")
+    except Exception as exc:
+        with _PTY_LOCK:
+            if _PTY_SESSIONS.get(username) is state and state["_gen"] == gen:
+                state["status"] = "done"
+                state["done"] = True
+                state["output"] = f"Failed to prepare ephemeral directory: {exc}"
+            return _snapshot_pty_status(_PTY_SESSIONS.get(username))
     tmp_out = tmp_dir / "probe"
     tmp_out.mkdir(parents=True, exist_ok=True)
     session_tmp = tmp_dir / "session.json"

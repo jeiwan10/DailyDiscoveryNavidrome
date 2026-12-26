@@ -163,7 +163,7 @@ All credentials are encrypted per user with HKDF-SHA256 (bound to immutable UUID
 ---
 
 ### Window 3: Execution Log
-Live server log viewer with UTC to local timezone conversion, level filtering (ALL, DEBUG, ERROR), user log isolation, and one-click copy or download.
+Server log viewer with UTC to local timezone conversion, level filtering (ALL, DEBUG, ERROR), strict UUID user log isolation, manual refresh (with optional 30-minute auto-refresh toggle), and one-click copy or download.
 
 </details>
 
@@ -183,7 +183,8 @@ The **Admin** tab is available exclusively to administrators:
   - `Run Now (--force)`: Triggers immediate non-blocking prefetch run.
 - **Space Saving & Cross-User Libraries:** Configure whether recommendations can reuse matching tracks from other users' libraries, with space-saving link options (Copy-on-Write `reflink` via Linux `FICLONE` on Btrfs/XFS, or `hardlink`, or independent `copy`) and live filesystem compatibility checking.
 - **Global Server Nextcloud OCC:** Set default system `occ` command and define named presets (e.g. `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
-- **Users, SSO, Quotas & Storage:** Manage user quotas, enable/disable SSO with queued task auto-cancellation, review disk usage, and inspect bound Navidrome libraries.
+- **Users, SSO, Quotas & Storage:** Manage user quotas, enable/disable SSO with queued/running task cancellation, bind unbound Navidrome IDs, review disk usage, and inspect bound Navidrome libraries.
+- **Downloader Proxy Policy:** Control whether non-admin users may configure private, loopback, or LAN proxies for Yandex Music (blocked by default against SSRF).
 - **Jobs Tab & Task Auto-Cleanup:** Filter (by User, Type, Status), sort, safely stop active downloads, or delete terminal task records across all users (via Enter-confirmed UI modal), and configure separate retention days for successful (default 30d, min 10d) vs failed/cancelled tasks (default 60d, min 10d).
 - **Local Administrator (Downloaders-Only Mode):** Standalone mode operates as a single-admin appliance (Variant 2). To use multiple users and playlists, upgrade to Navidrome mode via `sudo bash install.sh --update --activate-navidrome`.
 
@@ -399,7 +400,7 @@ sudo bash install.sh --downloaders-only
 ---
 
 ### Окно 3: Журнал логов
-Интерактивный просмотрщик лога с автоматическим переводом времени из UTC в ваш часовой пояс, фильтрацией по уровням (ALL, DEBUG, ERROR), изоляцией логов пользователей и кнопками копирования и скачивания.
+Просмотрщик лога с автоматическим переводом времени из UTC в ваш часовой пояс, фильтрацией по уровням (ALL, DEBUG, ERROR), строгой изоляцией по UUID, ручным обновлением (плюс опция «Авто (30 мин)») и кнопками копирования/скачивания.
 
 </details>
 
@@ -419,7 +420,8 @@ sudo bash install.sh --downloaders-only
   - `Запустить сейчас (--force)`: Немедленный фоновый запуск прогрева кэша.
 - **Экономия места и чужие библиотеки:** Управление повторным использованием треков из библиотек других пользователей (независимое `copy`, CoW-клоны `reflink` через `FICLONE` для Btrfs/XFS или `hardlink`) с проверкой поддержки файловой системой.
 - **Глобальный Nextcloud OCC сервера:** Основная команда `occ` и именованные пресеты (например `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
-- **Пользователи, SSO, квоты и папки:** Назначение квот, безопасное отключение SSO с автоотменой задач в очереди, мониторинг диска и просмотр привязанных библиотек Navidrome.
+- **Пользователи, SSO, квоты и папки:** Назначение квот, безопасное отключение SSO с автоотменой задач, привязка Navidrome ID, мониторинг диска и просмотр привязанных библиотек Navidrome.
+- **Политика прокси загрузчиков:** Разрешение или запрет приватных/локальных прокси Яндекс.Музыки (по умолчанию запрещены для защиты от SSRF).
 - **Вкладка «Задачи» и автоочистка истории:** Просмотр, фильтрация (по пользователю, типу и статусу), сортировка, безопасная остановка и удаление завершённых задач всех пользователей (через UI-подтверждение с поддержкой `Enter`), а также настройка сроков автоочистки для успешных (по умолчанию 30 дн., мин. 10) и ошибочных задач (по умолчанию 60 дн., мин. 10).
 - **Локальный администратор (Режим «только загрузчики»):** Автономный режим рассчитан на одного администратора (Вариант 2). Для перехода на многопользовательский режим с плейлистами выполните `sudo bash install.sh --update --activate-navidrome`.
 

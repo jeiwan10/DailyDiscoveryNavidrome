@@ -205,6 +205,8 @@ const I18N = {
     log_interval: "Refresh: manual",
     log_interval_auto_min: "Auto: {m}m left",
     log_auto_expired: "Log auto-refresh turned off after 30 minutes.",
+    yamdl_proxy_blocked_policy: "⚠ Saved personal proxy is blocked by administrator policy (private/loopback/link-local proxies disabled).",
+    nd_temp_unreachable: "Navidrome is temporarily unreachable; your session was preserved. Retry in a few seconds.",
     log_empty: "(log is empty)",
     tb_main: "📁 Daily Discovery",
     tb_downloader: "⬇ Downloader",
@@ -573,6 +575,8 @@ const I18N = {
     log_interval: "Обновление: вручную",
     log_interval_auto_min: "Авто: ост. {m} мин",
     log_auto_expired: "Автообновление лога отключено через 30 минут.",
+    yamdl_proxy_blocked_policy: "⚠ Сохранённый личный прокси заблокирован политикой администратора (приватные/локальные адреса запрещены).",
+    nd_temp_unreachable: "Navidrome временно недоступен; ваша сессия сохранена. Повторите через несколько секунд.",
     log_empty: "(лог пуст)",
     tb_main: "📁 Daily Discovery",
     tb_downloader: "⬇ Загрузчик",
@@ -1154,6 +1158,7 @@ function applyTranslations() {
   applyAppModeVisibility();
   updateLiveStatus();
   updateLogStatusBar();
+  if (typeof updateAutoRefreshLabel === "function") updateAutoRefreshLabel();
   if (lastPlaylistParams) renderUserPlaylistParams(lastPlaylistParams, true);
   if (lastPlaylistSchedule) renderPlaylistSchedule(lastPlaylistSchedule, true);
   if (cachedAdminJobs.length) { syncAdminJobFilterOptions(cachedAdminJobs); renderAdminJobsTable(); }
@@ -1254,6 +1259,10 @@ async function checkAuthAndBoot() {
     if (res.status === 401 || res.status === 403) {
       isAuthed = false;
       showLogin(true);
+      return;
+    }
+    if (res.status === 503) {
+      showToast(t("nd_temp_unreachable"), "warn", 9000);
       return;
     }
     if (!res.ok) return;
@@ -2950,6 +2959,26 @@ function prefillAdminUserNcIfChecked() {
 
 document.getElementById("adm-nc").addEventListener("change", prefillAdminUserNcIfChecked);
 
+document.getElementById("adm-u")?.addEventListener("input", (e) => {
+  const bindRow = document.getElementById("adm-bind-nd-row");
+  const ndIdInp = document.getElementById("adm-nd-id");
+  const bindBtn = document.getElementById("btn-adm-bind-nd");
+  if (!bindRow || !ndIdInp || !bindBtn || appMode === "downloaders_only") return;
+  const uname = String(e.target?.value || "").trim().toLowerCase();
+  const matched = uname ? adminUsersByName[uname] : null;
+  if (matched) {
+    bindRow.style.display = "";
+    ndIdInp.value = matched.nd_external_id || "";
+    ndIdInp.readOnly = Boolean(matched.nd_external_id);
+    bindBtn.style.display = matched.nd_external_id ? "none" : "";
+  } else {
+    bindRow.style.display = uname ? "" : "none";
+    ndIdInp.value = "";
+    ndIdInp.readOnly = false;
+    bindBtn.style.display = uname ? "" : "none";
+  }
+});
+
 async function adminBindNavidromeId() {
   const uname = (document.getElementById("adm-u")?.value || "").trim();
   const ndId = (document.getElementById("adm-nd-id")?.value || "").trim();
@@ -3752,6 +3781,13 @@ document.getElementById("yamdlLossyPolicyForm")?.addEventListener("submit", asyn
 function renderYamdlProxyStatus(info) {
   const el = document.getElementById("yamdl-proxy-status");
   if (!el) return;
+  if (info && info.proxy_blocked_by_policy) {
+    const base = (info.has_proxy && info.proxy_masked)
+      ? `${t("yamdl_proxy_saved")} ${info.proxy_masked} • `
+      : "";
+    el.textContent = base + t("yamdl_proxy_blocked_policy");
+    return;
+  }
   if (info && info.has_proxy && info.proxy_masked) {
     el.textContent = `${t("yamdl_proxy_saved")} ${info.proxy_masked}`;
   } else {

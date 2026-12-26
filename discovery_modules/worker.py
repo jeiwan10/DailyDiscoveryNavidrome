@@ -63,9 +63,13 @@ from discovery_modules.storage import AUDIO_EXTS, is_path_inside, run_nextcloud_
 ZIP_ROOT = Path(env_str("YADAL_TMP_DIR", str(STATE_DIR / "dailydiscoveryjobs")))
 ZIP_ROOT.mkdir(parents=True, exist_ok=True)
 
+_INTERACTIVE_JOB_TYPES = ("provider_download", "nextcloud_scan")
+_BATCH_JOB_TYPES = ("discovery_run", "weekly_sync")
 _WORKER_EVENT = threading.Event()
+_INTERACTIVE_EVENT = threading.Event()
 _WORKER_STARTED = False
 _WORKER_THREAD: threading.Thread | None = None
+_INTERACTIVE_THREAD: threading.Thread | None = None
 _WORKER_LOCK = threading.Lock()
 _WORKER_SINGLETON_FH = None
 def _mask_sensitive(text: str) -> str:
@@ -175,10 +179,26 @@ def _build_multipart_zips(
     return parts_meta
 _CURRENT_JOB_LOCK = threading.Lock()
 _CURRENT_JOB: dict = {"running": False, "job_id": "", "task": "idle", "user_id": "", "username": "", "started_at": None}
+_ACTIVE_LANE_JOBS: dict[str, dict] = {}
 
 
 def get_worker_status() -> dict:
     with _CURRENT_JOB_LOCK:
+        inter = _ACTIVE_LANE_JOBS.get("interactive")
+        batch = _ACTIVE_LANE_JOBS.get("batch")
+        if inter and batch:
+            return {
+                "running": True,
+                "job_id": inter["job_id"],
+                "task": f"{inter['task']} | {batch['task']}",
+                "user_id": inter["user_id"],
+                "username": inter["username"],
+                "started_at": min(inter["started_at"], batch["started_at"]),
+            }
+        if inter:
+            return dict(inter)
+        if batch:
+            return dict(batch)
         return dict(_CURRENT_JOB)
 
 
@@ -865,14 +885,17 @@ def _is_maintenance_active() -> bool:
         os.close(fd)
 
 
-def _worker_loop() -> None:
+def _worker_loop(lane: str = "batch") -> None:
+    is_batch = (lane == "batch")
+    lane_types = _BATCH_JOB_TYPES if is_batch else _INTERACTIVE_JOB_TYPES
+    lane_event = _WORKER_EVENT if is_batch else _INTERACTIVE_EVENT
     last_cleanup = 0.0
     while True:
         try:
             if _is_maintenance_active():
                 time.sleep(2.0)
                 continue
-            if time.time() - last_cleanup > 60.0:
+            if is_batch and time.time() - last_cleanup > 60.0:
                 init_db()
                 cleanup_expired_zip_jobs(ZIP_ROOT)
                 cleanup_old_jobs()
@@ -880,10 +903,10 @@ def _worker_loop() -> None:
                 _check_scheduled_playlist_runs()
                 last_cleanup = time.time()
 
-            job = claim_next_job()
+            job = claim_next_job(job_types=lane_types)
             if not job:
-                _WORKER_EVENT.wait(timeout=3.0)
-                _WORKER_EVENT.clear()
+                lane_event.wait(timeout=3.0)
+                lane_event.clear()
                 continue
 
             job_id = job["job_id"]
@@ -905,14 +928,14 @@ def _worker_loop() -> None:
                     continue
 
             with _CURRENT_JOB_LOCK:
-                _CURRENT_JOB.update({
+                _ACTIVE_LANE_JOBS[lane] = {
                     "running": True,
                     "job_id": job_id,
                     "task": f"{job_type} ({username})",
                     "user_id": user_id,
                     "username": username,
                     "started_at": time.time(),
-                })
+                }
             try:
                 with lang_context(user_lang):
                     if job_type == "discovery_run":
@@ -934,48 +957,49 @@ def _worker_loop() -> None:
                     finish_job(job_id, "error", error=safe_err)
             finally:
                 with _CURRENT_JOB_LOCK:
-                    _CURRENT_JOB.update({
-                        "running": False,
-                        "job_id": "",
-                        "task": "idle",
-                        "user_id": "",
-                        "username": "",
-                        "started_at": None,
-                    })
+                    _ACTIVE_LANE_JOBS.pop(lane, None)
         except Exception as loop_exc:
             log_msg(f"[WORKER] Recovered from loop exception: {loop_exc}", level="ERROR")
             time.sleep(2.0)
 
 
 def ensure_worker_started() -> None:
-    global _WORKER_STARTED, _WORKER_THREAD, _WORKER_SINGLETON_FH
+    global _WORKER_STARTED, _WORKER_THREAD, _INTERACTIVE_THREAD, _WORKER_SINGLETON_FH
     with _WORKER_LOCK:
-        if not _WORKER_STARTED or _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
-            if _WORKER_SINGLETON_FH is None:
-                lock_p = STATE_DIR / ".web_worker.lock"
-                lock_p.parent.mkdir(parents=True, exist_ok=True)
-                fh = lock_p.open("a+", encoding="utf-8")
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    fh.close()
-                    log_msg("[WORKER] Another web process already owns dd-worker lock; skipping duplicate worker (use --workers 1)", level="WARN")
-                    return
-                fh.seek(0)
-                fh.truncate()
-                fh.write(f"{os.getpid()}\n")
-                fh.flush()
-                _WORKER_SINGLETON_FH = fh
-            if not _WORKER_STARTED:
-                init_db()
-                mark_interrupted_jobs()
-                cleanup_expired_zip_jobs(ZIP_ROOT)
-                _cleanup_orphan_zip_dirs()
-            _WORKER_THREAD = threading.Thread(target=_worker_loop, daemon=True, name="dd-worker")
+        need_batch = (not _WORKER_STARTED or _WORKER_THREAD is None or not _WORKER_THREAD.is_alive())
+        need_inter = (not _WORKER_STARTED or _INTERACTIVE_THREAD is None or not _INTERACTIVE_THREAD.is_alive())
+        if not need_batch and not need_inter:
+            return
+        if _WORKER_SINGLETON_FH is None:
+            lock_p = STATE_DIR / ".web_worker.lock"
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            fh = lock_p.open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fh.close()
+                log_msg("[WORKER] Another web process already owns dd-worker lock; skipping duplicate worker (use --workers 1)", level="WARN")
+                return
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"{os.getpid()}\n")
+            fh.flush()
+            _WORKER_SINGLETON_FH = fh
+        if not _WORKER_STARTED:
+            init_db()
+            mark_interrupted_jobs()
+            cleanup_expired_zip_jobs(ZIP_ROOT)
+            _cleanup_orphan_zip_dirs()
+        if need_batch:
+            _WORKER_THREAD = threading.Thread(target=_worker_loop, kwargs={"lane": "batch"}, daemon=True, name="dd-worker-batch")
             _WORKER_THREAD.start()
-            _WORKER_STARTED = True
+        if need_inter:
+            _INTERACTIVE_THREAD = threading.Thread(target=_worker_loop, kwargs={"lane": "interactive"}, daemon=True, name="dd-worker-interactive")
+            _INTERACTIVE_THREAD.start()
+        _WORKER_STARTED = True
 
 
 def wake_worker() -> None:
     ensure_worker_started()
     _WORKER_EVENT.set()
+    _INTERACTIVE_EVENT.set()

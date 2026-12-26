@@ -1946,21 +1946,34 @@ NPDISCEN
     return 1
   fi
 
-  if ! python3 - "$tmp_dir/manifest.json" "$tmp_dir/yamdl_native.py" <<'PY_NP_CHK'
+  local np_chk_rc=0
+  set +e
+  python3 - "$tmp_dir/manifest.json" "$tmp_dir/yamdl_native.py" "${latest_norm}" <<'PY_NP_CHK'
 import json, sys, py_compile
 from pathlib import Path
 man = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 if int(man.get("api_version", 0)) != 1:
     sys.exit("Incompatible plugin api_version")
-if not str(man.get("plugin_version") or "").strip():
+pver = str(man.get("plugin_version") or "").strip()
+if not pver:
     sys.exit("Missing plugin_version")
 if man.get("target_project") != "DailyDiscoveryNavidrome":
     sys.exit("Unexpected target_project in manifest")
 if man.get("entrypoint") != "yamdl_native.py":
     sys.exit("Unexpected entrypoint in manifest")
+expected_ver = (sys.argv[3] if len(sys.argv) > 3 else "").strip().lstrip("v")
+if expected_ver and pver.lstrip("v") != expected_ver:
+    print(f"Manifest version mismatch: manifest={pver}, release_tag=v{expected_ver}", file=sys.stderr)
+    sys.exit(42)
 py_compile.compile(sys.argv[2], doraise=True)
 PY_NP_CHK
-  then
+  np_chk_rc=$?
+  set -e
+  if [[ "$np_chk_rc" -eq 42 ]]; then
+    rm -rf "$tmp_dir"
+    warn "$(t "Skipping yamdl_native update: manifest.json plugin_version does not match release tag (${latest_tag})! Fix the GitHub release asset." "Обновление yamdl_native пропущено: plugin_version в manifest.json не совпадает с тегом релиза (${latest_tag})! Исправьте ассет релиза на GitHub.")"
+    return 0
+  elif [[ "$np_chk_rc" -ne 0 ]]; then
     rm -rf "$tmp_dir"
     err "$(t 'yamdl_native manifest/syntax check failed!' 'Проверка manifest/синтаксиса yamdl_native не пройдена!')"
     return 1

@@ -33,9 +33,9 @@ Daily Discovery is a self-hosted Discover Weekly / Release Radar alternative for
 - **Optional venv package:** `gamdl[widevine]>=5,<6` (Apple Music).
 - **System binaries & services:**
   - `ffprobe` & `ffmpeg` — mandatory stream verification (+ 0.25 s `ffmpeg -xerror` decode test) and lossless remux/tagging/cover art (`-c copy`).
-  - `yadal` (`/usr/local/bin/yadal`, Rust, pinned commit `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`) — TIDAL downloader.
+  - `yadal` (`/usr/local/bin/yadal`, Rust, pinned commit `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`) — TIDAL downloader (installed/updated from `yadal-*` tags in `install.sh`, never colliding with `v3.*` app tags).
   - `yamdl` (`/usr/local/bin/yamdl`, Go CLI) — CLI fallback for Yandex Music under `YAMDL_BACKEND="auto"` or `"cli"`.
-  - `nginx` — reverse proxy, TLS, rate limiting, strict CSP, `footer_link.js` injection into Navidrome.
+  - `nginx` — reverse proxy (`v3` block: `discovery_auth` `300r/m` `burst=120`, `discovery_login` `10r/m` `burst=5`), TLS, strict CSP, `footer_link.js` injection into Navidrome.
   - `openssl` — full backup encryption (`AES-256-CBC`, `PBKDF2`, `200000` iterations).
   - `systemd` (sandboxing & timer), `cron`, `logrotate`.
 
@@ -537,7 +537,7 @@ Every downloaded file across all providers passes `verify_audio_file()` (`ffprob
 
 The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 responsive themes (**Retro XP**, **Material Light**, **Material Dark**, **Metro Light**, **Y2K / Aero**) persisted per user in `users.ui_theme`.
 - All interactions use delegated DOM listeners (`data-action`, `data-tab`, `data-change`, `data-win-focus`).
-- Polls `/api/logs` and `/api/jobs` every 2 seconds (preserving active text selections) and converts UTC log timestamps to the browser's local timezone.
+- **Adaptive Polling & Manual Logs (P1):** Execution logs refresh once at login and manually via button by default (`#autoRefresh` is unchecked by default and auto-disables after 30 minutes). `/api/jobs` uses `count_job_files_bulk()`, omits ZIP cleanup on read, and polls adaptively (`2s` when tasks are active, `10s` when idle), pausing automatically when `document.hidden` is true. `/api/logs` uses a 1.5 s in-memory tail cache (`_LOG_TAIL_CACHE`) and converts UTC timestamps to the browser's local timezone.
 - Downloader priority uses 3 ranked dropdowns (1st/2nd/3rd) with deduplication and `Disabled` (all disabled sends `provider_priority="none"` → `[]`, **W07**).
 - The integrated documentation viewer (`#docs-modal`) renders Markdown safely via DOM APIs (`createElement`/`textContent`) with a Back history stack across `README.md`, `SECURITY.md`, `docs/DOCUMENTATION_*.md`, and licenses.
 - **In-UI Toast Notifications & Persistent Card Dismissal:** all browser `alert()` popups are replaced by `#dd-toast-container` / `showToast()` (`ok`, `info`, `warn`, `err`, max 4 toasts, hover-to-pause auto-dismiss, themed across all 5 themes and mobile). Clicking `✕` on a task card (including LB Warm-Up) persists dismissal in `localStorage` (`dd_dismissed_jobs`, capped at 200 IDs) without deleting DB records.

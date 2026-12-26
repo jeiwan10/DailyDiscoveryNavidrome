@@ -843,6 +843,11 @@ def sync_listenbrainz_weekly(
 
     quota_val_w = u_row.get("quota_gb")
     quota_limit_w = int(max(0.0, float(quota_val_w)) * (1024 ** 3)) if (quota_val_w is not None and float(quota_val_w) > 0) else 0
+    used_bytes_w = (
+        get_managed_discovery_usage_bytes(username, discovery_dir)
+        if (quota_limit_w > 0 and not dry_run and dirs_ok and discovery_dir.exists())
+        else 0
+    )
     owned_map = owned_by_id if owned_by_id is not None else get_owned_playlists_by_id(creds)
     updated_slots = 0
     total_api_errors = 0
@@ -933,7 +938,12 @@ def sync_listenbrainz_weekly(
                 ordered_items.append(("norm", norm_key))
                 continue
 
-            if quota_limit_w > 0 and not dry_run and get_managed_discovery_usage_bytes(username, discovery_dir) >= quota_limit_w:
+            u_loop_w = get_user(username)
+            if not u_loop_w or not is_user_background_allowed(u_loop_w):
+                log_msg("Stopping weekly downloads: account SSO/background access disabled", level="WARN", user=username)
+                dl_halted = True
+                continue
+            if quota_limit_w > 0 and not dry_run and used_bytes_w >= quota_limit_w:
                 log_msg(f"[QUOTA] Discovery quota reached ({float(quota_val_w):.2f} GB); stopping weekly downloads", level="WARN", user=username)
                 dl_halted = True
                 continue
@@ -947,6 +957,8 @@ def sync_listenbrainz_weekly(
                 if not dry_run:
                     for fp in res.downloaded_files:
                         register_managed_file(username, fp, norm_key, res.provider)
+                        with contextlib.suppress(OSError):
+                            used_bytes_w += int(Path(fp).stat().st_size)
                 downloaded_any = True
                 ordered_items.append(("norm", norm_key))
                 dlc["consecutive_failures"] = 0
@@ -1084,6 +1096,11 @@ def build_playlist_tracks(
     id_meta: dict[str, tuple[str, str]] = {}
     quota_val_b = user_obj.get("quota_gb")
     quota_limit_b = int(max(0.0, float(quota_val_b)) * (1024 ** 3)) if (quota_val_b is not None and float(quota_val_b) > 0) else 0
+    used_bytes_b = (
+        get_managed_discovery_usage_bytes(username, discovery_dir)
+        if (quota_limit_b > 0 and not dry_run and discovery_dir.exists())
+        else 0
+    )
     existing_ids: list[str] = []
     shuffled_local = list(local_pool)
     random.shuffle(shuffled_local)
@@ -1143,7 +1160,12 @@ def build_playlist_tracks(
                 log_msg(tr("breaker", fails=dl_counter["consecutive_failures"]), user=username)
                 halt_logged = True
             continue
-        if quota_limit_b > 0 and not dry_run and discovery_dir.exists() and get_managed_discovery_usage_bytes(username, discovery_dir) >= quota_limit_b:
+        u_loop_b = get_user(username)
+        if not u_loop_b or not u_loop_b.get("service_active") or not is_user_background_allowed(u_loop_b):
+            log_msg("Stopping discovery downloads: service paused or SSO/background access disabled", level="WARN", user=username)
+            downloads_halted = True
+            continue
+        if quota_limit_b > 0 and not dry_run and discovery_dir.exists() and used_bytes_b >= quota_limit_b:
             downloads_halted = True
             if not halt_logged:
                 log_msg(f"[QUOTA] Discovery quota reached ({float(quota_val_b):.2f} GB); checking remaining recommendations locally", level="WARN", user=username)
@@ -1170,6 +1192,8 @@ def build_playlist_tracks(
             if not dry_run:
                 for fp in res.downloaded_files:
                     register_managed_file(username, fp, norm, res.provider)
+                    with contextlib.suppress(OSError):
+                        used_bytes_b += int(Path(fp).stat().st_size)
             _reserve(norm, a_norm)
             downloaded_recs.append({"norm": norm, "dedup_key": dedup_key, "artist_norm": a_norm})
             dl_counter["consecutive_failures"] = 0

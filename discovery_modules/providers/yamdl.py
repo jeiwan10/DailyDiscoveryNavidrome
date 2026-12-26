@@ -200,6 +200,20 @@ def has_personal_proxy(identifier: str) -> bool:
     return pf.is_file() and pf.stat().st_size > 10
 
 
+def is_personal_proxy_blocked_by_policy(identifier: str) -> bool:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        return False
+    pf = get_user_state_dir_by_id(uid) / "yamdl_proxy.enc"
+    if not pf.is_file():
+        return False
+    val = read_encrypted_bytes_v3(pf, user_id=uid).decode("utf-8", errors="replace").strip()
+    if not val:
+        return False
+    ok_p, _ = validate_proxy_url(val)
+    return not ok_p
+
+
 def save_user_proxy(identifier: str, raw_proxy: str) -> tuple[bool, str]:
     val = (raw_proxy or "").strip()
     ok, err = validate_proxy_url(val)
@@ -244,18 +258,44 @@ def set_user_lossy_policy(identifier: str, policy: str) -> str:
     return val
 
 
+_YM_CLIENT_LOCK = threading.Lock()
+_YM_CLIENT_CACHE: dict[tuple[str, str, str], tuple[float, object]] = {}
+_YM_CLIENT_TTL_SEC = 300.0
+_YM_CLIENT_MAX = 64
+
+
 def create_ym_client(token: str, username: str = ""):
+    import hashlib
     from yandex_music import Client
     proxy = get_user_proxy(username) if username else env_str("YAMDL_PROXY", "").strip()
+    tok_hash = hashlib.sha256((token or "").encode("utf-8", errors="ignore")).hexdigest()[:16]
+    ckey = (username or "", tok_hash, proxy)
+    now_m = time.monotonic()
+    with _YM_CLIENT_LOCK:
+        cached = _YM_CLIENT_CACHE.get(ckey)
+        if cached is not None and now_m < cached[0]:
+            return cached[1]
     if proxy:
         try:
             from yandex_music.utils.request import Request as YMRequest
             req = YMRequest(proxy_url=proxy)
-            return Client(token, request=req).init()
+            client = Client(token, request=req).init()
         except Exception as exc:
+            with _YM_CLIENT_LOCK:
+                _YM_CLIENT_CACHE.pop(ckey, None)
             log_msg(f"[yamdl] Failed to initialize yandex-music proxy ({mask_proxy_url(proxy)}): {redact_secrets(str(exc), [token, proxy])}", level="WARN", user=username)
             raise RuntimeError("Failed to initialize Yandex Music client with configured proxy")
-    return Client(token).init()
+    else:
+        client = Client(token).init()
+    with _YM_CLIENT_LOCK:
+        if len(_YM_CLIENT_CACHE) >= _YM_CLIENT_MAX:
+            expired = [k for k, v in _YM_CLIENT_CACHE.items() if now_m >= v[0]]
+            for k in expired:
+                _YM_CLIENT_CACHE.pop(k, None)
+            if len(_YM_CLIENT_CACHE) >= _YM_CLIENT_MAX:
+                _YM_CLIENT_CACHE.clear()
+        _YM_CLIENT_CACHE[ckey] = (time.monotonic() + _YM_CLIENT_TTL_SEC, client)
+    return client
 
 
 def _public_ym_flow_state(st: dict | None) -> dict:
@@ -744,44 +784,46 @@ class YamdlProvider(BaseProvider):
         log_msg(f"[yamdl] No valid audio file appeared for {query.artist} - {query.title} ({last_err})", level="WARN", user=username)
         return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error=last_err)
 
+    _NATIVE_PLUGIN_LOCK = threading.Lock()
     _NATIVE_PLUGIN_CACHE: dict = {"sig": None, "mod": None}
 
     def _load_native_plugin(self):
         plugin_path = Path(env_str("YAMDL_NATIVE_PLUGIN", str(SCRIPT_DIR / "plugins" / "yamdl-native" / "yamdl_native.py")))
-        if not plugin_path.is_file():
-            self._NATIVE_PLUGIN_CACHE["sig"] = None
-            self._NATIVE_PLUGIN_CACHE["mod"] = None
-            return None
-        try:
-            st_p = plugin_path.stat()
-            sig = (str(plugin_path.resolve()), int(st_p.st_mtime_ns), int(st_p.st_size))
-        except OSError:
-            return None
-        if self._NATIVE_PLUGIN_CACHE["sig"] == sig:
-            return self._NATIVE_PLUGIN_CACHE["mod"]
-        try:
-            spec = importlib.util.spec_from_file_location("dd_yamdl_native_plugin", str(plugin_path))
-            if not spec or not spec.loader:
-                return None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            if int(getattr(mod, "PLUGIN_API_VERSION", 0)) != 1:
-                log_msg(f"[yamdl_native] Incompatible PLUGIN_API_VERSION={getattr(mod, 'PLUGIN_API_VERSION', None)}; falling back to CLI", level="WARN")
-                self._NATIVE_PLUGIN_CACHE["sig"] = sig
+        with self._NATIVE_PLUGIN_LOCK:
+            if not plugin_path.is_file():
+                self._NATIVE_PLUGIN_CACHE["sig"] = None
                 self._NATIVE_PLUGIN_CACHE["mod"] = None
                 return None
-            caps = mod.get_capabilities() if hasattr(mod, "get_capabilities") else {}
-            if not isinstance(caps, dict) or not caps.get("ready", False):
-                log_msg(f"[yamdl_native] Plugin not ready ({caps.get('reason', 'unknown')}); falling back to CLI", level="WARN")
-                self._NATIVE_PLUGIN_CACHE["sig"] = sig
-                self._NATIVE_PLUGIN_CACHE["mod"] = None
+            try:
+                st_p = plugin_path.stat()
+                sig = (str(plugin_path.resolve()), int(st_p.st_mtime_ns), int(st_p.st_size))
+            except OSError:
                 return None
-            self._NATIVE_PLUGIN_CACHE["sig"] = sig
-            self._NATIVE_PLUGIN_CACHE["mod"] = mod
-            return mod
-        except Exception as exc:
-            log_msg(f"[yamdl_native] Failed to load plugin: {exc}; falling back to CLI", level="WARN")
-            return None
+            if self._NATIVE_PLUGIN_CACHE["sig"] == sig:
+                return self._NATIVE_PLUGIN_CACHE["mod"]
+            try:
+                spec = importlib.util.spec_from_file_location("dd_yamdl_native_plugin", str(plugin_path))
+                if not spec or not spec.loader:
+                    return None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if int(getattr(mod, "PLUGIN_API_VERSION", 0)) != 1:
+                    log_msg(f"[yamdl_native] Incompatible PLUGIN_API_VERSION={getattr(mod, 'PLUGIN_API_VERSION', None)}; falling back to CLI", level="WARN")
+                    self._NATIVE_PLUGIN_CACHE["sig"] = sig
+                    self._NATIVE_PLUGIN_CACHE["mod"] = None
+                    return None
+                caps = mod.get_capabilities() if hasattr(mod, "get_capabilities") else {}
+                if not isinstance(caps, dict) or not caps.get("ready", False):
+                    log_msg(f"[yamdl_native] Plugin not ready ({caps.get('reason', 'unknown')}); falling back to CLI", level="WARN")
+                    self._NATIVE_PLUGIN_CACHE["sig"] = sig
+                    self._NATIVE_PLUGIN_CACHE["mod"] = None
+                    return None
+                self._NATIVE_PLUGIN_CACHE["sig"] = sig
+                self._NATIVE_PLUGIN_CACHE["mod"] = mod
+                return mod
+            except Exception as exc:
+                log_msg(f"[yamdl_native] Failed to load plugin: {exc}; falling back to CLI", level="WARN")
+                return None
 
     def _resolve_collection_track_urls(self, url: str, token: str, username: str) -> list[str]:
         """Resolves Yandex playlist or album URL into individual track URLs for paced downloading."""
@@ -987,7 +1029,7 @@ class YamdlProvider(BaseProvider):
                     bin_path, token, url, try_fmt, outdir, username, target_mode, folder_name,
                     proxy, env_int("YAMDL_URL_TIMEOUT_SEC", 900), job_id, cancel_event,
                 )
-                if ok_s or det_s == "cancelled":
+                if ok_s or det_s == "cancelled" or "ffprobe binary is required" in det_s:
                     break
             if created_files_out is not None and moved_s:
                 created_files_out.extend(moved_s)
@@ -1021,9 +1063,9 @@ class YamdlProvider(BaseProvider):
                         bin_path, token, turl, try_fmt, outdir, username, target_mode, folder_name,
                         proxy, track_timeout, job_id, cancel_event,
                     )
-                    if ok_t or det_t == "cancelled":
+                    if ok_t or det_t == "cancelled" or "ffprobe binary is required" in det_t:
                         break
-                if ok_t or det_t == "cancelled":
+                if ok_t or det_t == "cancelled" or "ffprobe binary is required" in det_t:
                     break
                 if attempt == 0:
                     if sleep_interruptible(random.uniform(3.0, 8.0), cancel_event):

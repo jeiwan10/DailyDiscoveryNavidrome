@@ -1515,11 +1515,18 @@ def list_active_zip_job_ids_for_user(user_id: str) -> list[str]:
         conn.close()
 
 
-def claim_next_job() -> dict | None:
+def claim_next_job(job_types: tuple[str, ...] | None = None) -> dict | None:
     with db_tx() as conn:
-        row = conn.execute(
-            "SELECT * FROM jobs_queue WHERE status='queued' ORDER BY created_at ASC LIMIT 1"
-        ).fetchone()
+        if job_types:
+            ph = ",".join("?" for _ in job_types)
+            row = conn.execute(
+                f"SELECT * FROM jobs_queue WHERE status='queued' AND job_type IN ({ph}) ORDER BY created_at ASC LIMIT 1",
+                tuple(job_types),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM jobs_queue WHERE status='queued' ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
         if not row:
             return None
         conn.execute(

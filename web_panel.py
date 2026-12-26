@@ -615,11 +615,16 @@ def check_auth(request: Request) -> dict:
             revoke_web_session(cookie_tok)
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=tr("sso_disabled"))
         if bool(u_cur.get("is_admin")) != nd_is_admin or (nd_info.get("username") and str(u_cur.get("username")) != str(nd_info["username"])):
-            ensure_user(
-                str(nd_info["username"] or u_cur.get("username") or sess["username"]),
-                user_id=str(sess["user_id"]),
-                is_admin=nd_is_admin,
-            )
+            try:
+                ensure_user(
+                    str(nd_info["username"] or u_cur.get("username") or sess["username"]),
+                    user_id=str(sess["user_id"]),
+                    is_admin=nd_is_admin,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
         return {
             "user_id": str(sess["user_id"]),
             "username": str(nd_info.get("username") or sess["username"]),
@@ -1171,18 +1176,19 @@ def _check_login_csrf_origin(request: Request) -> None:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Origin header")
         return
     sp_o = urlsplit(origin)
+    o_scheme = (sp_o.scheme or "").strip().lower()
     o_host = (sp_o.netloc or "").strip().lower()
-    allowed_hosts: set[str] = set()
-    for hdr in ("x-forwarded-host", "host"):
-        val = (request.headers.get(hdr) or "").split(",")[0].strip().lower()
-        if val:
-            allowed_hosts.add(val)
+    eff_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip().lower()
+    allowed_origins: set[tuple[str, str]] = set()
+    host_val = (request.headers.get("host") or "").split(",")[0].strip().lower()
+    if host_val and eff_proto in ("http", "https"):
+        allowed_origins.add((eff_proto, host_val))
     site_u = env_str("SITE_URL", "").strip()
     if site_u and site_u.rstrip("/") != "https://example.com":
         sp_s = urlsplit(site_u)
-        if sp_s.netloc:
-            allowed_hosts.add(sp_s.netloc.lower())
-    if o_host and allowed_hosts and o_host not in allowed_hosts:
+        if sp_s.scheme and sp_s.netloc:
+            allowed_origins.add((sp_s.scheme.lower(), sp_s.netloc.lower()))
+    if allowed_origins and (o_scheme, o_host) not in allowed_origins:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-origin login request rejected")
 
 
@@ -1354,7 +1360,11 @@ def auth_logout(request: Request) -> JSONResponse:
         if nd_tok_s:
             v_info = _verify_navidrome_token_uncached(nd_tok_s)
             ver_exp = (v_info or {}).get("exp")
-            revoke_bearer_token(nd_tok_s, float(ver_exp) if ver_exp else 0.0, verified=bool(v_info))
+            if ver_exp is None:
+                p_jwt = _decode_jwt_payload(nd_tok_s)
+                with contextlib.suppress(TypeError, ValueError):
+                    ver_exp = float(p_jwt.get("exp") or 0.0)
+            revoke_bearer_token(nd_tok_s, float(ver_exp or 0.0), verified=bool(v_info))
             _evict_auth_cache(nd_tok_s)
         increment_user_auth_version(verified_uid)
         revoke_all_web_sessions(verified_uid)
@@ -1569,6 +1579,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             eff_proxy = yamdl_mod.get_user_proxy(uname)
             p_item["has_proxy"] = bool(eff_proxy)
             p_item["has_personal_proxy"] = yamdl_mod.has_personal_proxy(uname)
+            p_item["proxy_blocked_by_policy"] = yamdl_mod.is_personal_proxy_blocked_by_policy(uname)
             p_item["proxy_masked"] = yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else ""
             p_item["lossy_policy"] = yamdl_mod.get_user_lossy_policy(uname)
             backend_mode = env_str("YAMDL_BACKEND", "auto").strip().lower()
@@ -2098,6 +2109,7 @@ def yamdl_proxy_get(user: dict = Depends(check_auth)) -> JSONResponse:
         "ok": True,
         "has_proxy": bool(eff_proxy),
         "has_personal_proxy": yamdl_mod.has_personal_proxy(uname),
+        "proxy_blocked_by_policy": yamdl_mod.is_personal_proxy_blocked_by_policy(uname),
         "proxy_masked": yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else "",
     })
 
@@ -2114,6 +2126,7 @@ def yamdl_proxy_save(proxy_url: str = Form(""), user: dict = Depends(check_auth)
         "ok": True,
         "has_proxy": bool(eff_proxy),
         "has_personal_proxy": yamdl_mod.has_personal_proxy(uname),
+        "proxy_blocked_by_policy": yamdl_mod.is_personal_proxy_blocked_by_policy(uname),
         "proxy_masked": yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else "",
     })
 
