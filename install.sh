@@ -898,7 +898,7 @@ check_navidrome_token() {
   local nd_url="$1" nd_user="$2" nd_token="$3" nd_salt="$4"
   [[ -n "$nd_url" && -n "$nd_user" && -n "$nd_token" && -n "$nd_salt" ]] || return 1
   local result
-  result="$(printf '%s\n%s\n' "$nd_token" "$nd_salt" | python3 - "$nd_url" "$nd_user" <<'PY_ND_CHK' 2>/dev/null || true
+  result="$(printf '%s\n%s\n' "$nd_token" "$nd_salt" | python3 -c '
 import json, sys, urllib.error, urllib.request
 from urllib.parse import urlencode
 nd_url, nd_user = sys.argv[1].rstrip("/"), sys.argv[2]
@@ -918,8 +918,7 @@ except urllib.error.HTTPError as e:
     print(f"http|{e.code}")
 except Exception:
     print("http|000")
-PY_ND_CHK
-)"
+' "$nd_url" "$nd_user" 2>/dev/null)" || result=""
   case "$result" in
     api\|ok\|*) ok "$(t "Navidrome Subsonic token verified" "Токен Navidrome Subsonic API подтверждён")"; return 0 ;;
     http\|*)   warn "$(t "Navidrome API unreachable or unauthorized (HTTP ${result#http|})" "Navidrome API недоступен или неверные данные (HTTP ${result#http|})")"; return 1 ;;
@@ -935,13 +934,12 @@ prompt_navidrome_token_auth() {
     nd_user="$(ask "Navidrome admin user" "$default_user")"
     nd_pass="$(ask_secret "Navidrome password (used only to generate Subsonic token, not stored)" "")"
     [[ -z "$nd_pass" ]] && { warn "$(t "Password cannot be empty" "Пароль не может быть пустым")"; continue; }
-    read -r nd_salt nd_token < <(printf '%s' "$nd_pass" | python3 - <<'PY_ND_GEN'
+    read -r nd_salt nd_token < <(printf '%s' "$nd_pass" | python3 -c '
 import hashlib, secrets, sys
 pw = sys.stdin.read()
 salt = secrets.token_hex(6)
 print(salt, hashlib.md5((pw + salt).encode("utf-8")).hexdigest())
-PY_ND_GEN
-)
+')
     unset nd_pass || true
     if check_navidrome_token "$nd_url" "$nd_user" "$nd_token" "$nd_salt"; then
       export ND_USER="$nd_user" ND_TOKEN="$nd_token" ND_SALT="$nd_salt"
@@ -1341,7 +1339,7 @@ detect_tidal_country_from_session() {
   fi
   [[ -s "$session_path" ]] || return 1
   local country
-  country="$(python3 - "$session_path" <<'PY' 2>/dev/null || true
+  country="$(python3 - "$session_path" <<'PY' 2>/dev/null
 import json, re, sys
 from pathlib import Path
 def find_cc(obj):
@@ -1362,7 +1360,7 @@ try:
 except Exception:
     pass
 PY
-)"
+)" || country=""
   if [[ -n "$country" ]]; then
     DETECTED_TIDAL_COUNTRY="$country"; TIDAL_COUNTRY="$country"; export TIDAL_COUNTRY
     ok "$(t "Detected TIDAL country from session: $TIDAL_COUNTRY" "Определён регион TIDAL из сессии: $TIDAL_COUNTRY")"
@@ -1756,7 +1754,7 @@ acquire_yamdl_native_plugin() {
 
   if [[ -f "$plugin_py" ]]; then
     is_installed=1
-    cur_ver="$(python3 - "$plugin_man" "$plugin_py" <<'PY_YN_VER' 2>/dev/null || true
+    cur_ver="$(python3 - "$plugin_man" "$plugin_py" <<'PY_YN_VER' 2>/dev/null
 import json, re, sys
 from pathlib import Path
 man_p, py_p = Path(sys.argv[1]), Path(sys.argv[2])
@@ -1773,7 +1771,7 @@ if py_p.is_file():
     if m:
         print(m.group(1).strip())
 PY_YN_VER
-)"
+)" || cur_ver=""
   fi
 
   repo_slug="${YAMDL_NATIVE_REPO_URL#https://github.com/}"
@@ -2048,7 +2046,7 @@ acquire_yamdl_binary() {
   local rel_json=""
   rel_json="$(curl -fsSL "https://api.github.com/repos/Stmol/yandex-music-downloader/releases/latest" 2>/dev/null || true)"
   if [[ -n "$rel_json" ]]; then
-    read -r latest_tag dl_url < <(REL_JSON="$rel_json" python3 - "$pkg_arch" <<'PY' 2>/dev/null || true
+    read -r latest_tag dl_url < <(REL_JSON="$rel_json" python3 - "$pkg_arch" <<'PY' 2>/dev/null
 import json, os, sys
 data = json.loads(os.environ.get("REL_JSON", "{}"))
 tag = data.get("tag_name", "")
