@@ -115,7 +115,7 @@ def get_user_session_files(identifier: str) -> list[str]:
     enc_p = get_user_state_dir_by_id(uid) / "yadal_session.enc"
     if enc_p.is_file():
         return [str(enc_p)]
-    u = get_user(username)
+    u = get_user(uid)
     if not (u and u.get("is_admin")):
         return []
     raw = env_str("TIDAL_SESSION_FILES", "")
@@ -484,9 +484,12 @@ class YadalProvider(BaseProvider):
                 log_msg(f"[yadal] Exited 0 but no audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
                 return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="No audio file produced")
             new_files: list[Path] = []
+            saw_probe_missing = False
             for src in staged_audio:
                 ok_v, v_info = verify_audio_file(src)
                 if not ok_v:
+                    if v_info == "ffprobe_missing":
+                        saw_probe_missing = True
                     log_msg(f"[yadal] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
                     continue
                 safe_stem = sanitize_filename_stem(src.stem, fallback="track")
@@ -494,7 +497,8 @@ class YadalProvider(BaseProvider):
                 ensure_media_permissions(dst)
                 new_files.append(dst)
             if not new_files:
-                return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error="Audio stream verification failed")
+                err_txt = "ffprobe binary is required for mandatory audio stream verification" if saw_probe_missing else "Audio stream verification failed"
+                return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error=err_txt)
             return DownloadResult(ok=True, provider=self.name, downloaded_files=new_files)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -550,6 +554,7 @@ class YadalProvider(BaseProvider):
                 return False, "No audio files were downloaded"
             ok_cnt = 0
             bad_cnt = 0
+            saw_probe_missing = False
             for src in staged_audio:
                 if cancel_event is not None and cancel_event.is_set():
                     return False, "cancelled"
@@ -560,6 +565,8 @@ class YadalProvider(BaseProvider):
                     return False, "cancelled"
                 if not ok_v:
                     bad_cnt += 1
+                    if v_info == "ffprobe_missing":
+                        saw_probe_missing = True
                     log_msg(f"[yadal] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
                     continue
                 rel = src.relative_to(stage)
@@ -571,7 +578,8 @@ class YadalProvider(BaseProvider):
                     created_files_out.append(dst)
                 ok_cnt += 1
             if ok_cnt == 0:
-                return False, "Downloaded files failed audio stream verification"
+                err_txt = "ffprobe binary is required for mandatory audio stream verification" if saw_probe_missing else "Downloaded files failed audio stream verification"
+                return False, err_txt
             if bad_cnt > 0:
                 return True, f"partial:{ok_cnt}/{ok_cnt + bad_cnt}"
             return True, "ok"

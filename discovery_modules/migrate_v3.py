@@ -798,41 +798,87 @@ def migrate_v2_to_v3(
             shutil.rmtree(stage_users_root, ignore_errors=True)
             return summary
 
-        # 14. Atomic swap (preserving original DB & legacy user dirs!)
+        # 14. Preflight ALL target paths BEFORE moving a single directory (#24)
+        staged_dirs = [p for p in sorted(stage_users_root.iterdir()) if p.is_dir()]
+        for staged_id_dir in staged_dirs:
+            final_id_dir = users_root / staged_id_dir.name
+            if final_id_dir.exists():
+                raise RuntimeError(f"Refusing to overwrite existing v3 user directory: {final_id_dir}")
+        if legacy_dirs_to_move and legacy_bak_root.exists():
+            raise RuntimeError(f"Legacy backup target already exists: {legacy_bak_root}")
+        if shadow_db.parent.resolve() != eff_db.parent.resolve():
+            raise RuntimeError("Shadow DB must reside on the same directory/filesystem as live DB for atomic replace")
+
         _backup_sqlite_single_file(eff_db, old_db_bak)
         _preserve_owner_like(ref_owner_path, old_db_bak)
         summary["old_db_backup"] = str(old_db_bak)
 
-        if legacy_dirs_to_move:
-            legacy_bak_root.mkdir(parents=True, exist_ok=True)
-            os.chmod(legacy_bak_root, 0o700)
-            _preserve_owner_like(users_root, legacy_bak_root)
-            for ldir in legacy_dirs_to_move:
-                dst_bak = legacy_bak_root / ldir.name
-                if dst_bak.exists():
-                    dst_bak = legacy_bak_root / f"{ldir.name}_{os.urandom(2).hex()}"
-                shutil.move(str(ldir), str(dst_bak))
-                summary["legacy_dirs_moved"].append(str(dst_bak))
-            summary["legacy_users_backup"] = str(legacy_bak_root)
+        journal_path = eff_state / f".v3_migration_journal_{ts}.json"
+        moved_legacy_pairs: list[tuple[Path, Path]] = []
+        moved_new_pairs: list[tuple[Path, Path]] = []
 
-        for staged_id_dir in sorted(stage_users_root.iterdir()):
-            if not staged_id_dir.is_dir():
-                continue
-            final_id_dir = users_root / staged_id_dir.name
-            if final_id_dir.exists():
-                raise RuntimeError(f"Refusing to overwrite existing v3 user directory: {final_id_dir}")
-            _copy_owner_tree(users_root, staged_id_dir)
-            shutil.move(str(staged_id_dir), str(final_id_dir))
-        shutil.rmtree(stage_users_root, ignore_errors=True)
-
-        # Remove stale WAL/SHM before replacing main DB file
-        for suf in ("-wal", "-shm"):
-            p_ws = eff_db.with_name(f"{eff_db.name}{suf}")
+        def _write_journal(phase: str) -> None:
+            jdata = {
+                "phase": phase,
+                "old_db_backup": str(old_db_bak),
+                "moved_legacy": [[str(s), str(d)] for s, d in moved_legacy_pairs],
+                "moved_new": [[str(s), str(d)] for s, d in moved_new_pairs],
+            }
+            journal_path.write_text(json.dumps(jdata, indent=2), encoding="utf-8")
             with contextlib.suppress(OSError):
-                p_ws.unlink(missing_ok=True)
-        os.chmod(shadow_db, 0o600)
-        _preserve_owner_like(ref_owner_path, shadow_db)
-        os.replace(shadow_db, eff_db)
+                os.chmod(journal_path, 0o600)
+
+        try:
+            _write_journal("moving_legacy")
+            if legacy_dirs_to_move:
+                legacy_bak_root.mkdir(parents=True, exist_ok=True)
+                os.chmod(legacy_bak_root, 0o700)
+                _preserve_owner_like(users_root, legacy_bak_root)
+                for ldir in legacy_dirs_to_move:
+                    dst_bak = legacy_bak_root / ldir.name
+                    if dst_bak.exists():
+                        dst_bak = legacy_bak_root / f"{ldir.name}_{os.urandom(2).hex()}"
+                    shutil.move(str(ldir), str(dst_bak))
+                    moved_legacy_pairs.append((ldir, dst_bak))
+                    summary["legacy_dirs_moved"].append(str(dst_bak))
+                    _write_journal("moving_legacy")
+                summary["legacy_users_backup"] = str(legacy_bak_root)
+
+            _write_journal("moving_new")
+            for staged_id_dir in staged_dirs:
+                final_id_dir = users_root / staged_id_dir.name
+                _copy_owner_tree(users_root, staged_id_dir)
+                shutil.move(str(staged_id_dir), str(final_id_dir))
+                moved_new_pairs.append((staged_id_dir, final_id_dir))
+                _write_journal("moving_new")
+
+            _write_journal("swapping_db")
+            # Remove stale WAL/SHM before replacing main DB file
+            for suf in ("-wal", "-shm"):
+                p_ws = eff_db.with_name(f"{eff_db.name}{suf}")
+                with contextlib.suppress(OSError):
+                    p_ws.unlink(missing_ok=True)
+            os.chmod(shadow_db, 0o600)
+            _preserve_owner_like(ref_owner_path, shadow_db)
+            os.replace(shadow_db, eff_db)
+        except BaseException:
+            # Reverse-order automatic rollback of all directory moves (#24)
+            for orig_stage, final_dir in reversed(moved_new_pairs):
+                with contextlib.suppress(Exception):
+                    if final_dir.exists() and not orig_stage.exists():
+                        shutil.move(str(final_dir), str(orig_stage))
+            for orig_legacy, bak_dir in reversed(moved_legacy_pairs):
+                with contextlib.suppress(Exception):
+                    if bak_dir.exists() and not orig_legacy.exists():
+                        shutil.move(str(bak_dir), str(orig_legacy))
+            with contextlib.suppress(OSError):
+                if legacy_bak_root.exists() and not any(legacy_bak_root.iterdir()):
+                    legacy_bak_root.rmdir()
+            raise
+
+        shutil.rmtree(stage_users_root, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            journal_path.unlink(missing_ok=True)
 
         summary["migrated"] = True
         return summary

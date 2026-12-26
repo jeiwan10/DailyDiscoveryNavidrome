@@ -29,7 +29,10 @@ from starlette.concurrency import run_in_threadpool
 
 from discovery_modules.config import LOCK_FILE, LOG_FILE, LOGS_DIR, SCRIPT_DIR, STATE_DIR, env_bool, env_float, env_str
 from discovery_modules.db import (
+    admin_bind_user_nd_identity,
+    cancel_user_background_jobs,
     cleanup_expired_zip_jobs,
+    create_web_session,
     count_apple_isrc_cache,
     count_job_files,
     count_mb_cache,
@@ -56,6 +59,7 @@ from discovery_modules.db import (
     get_user_storage,
     increment_user_auth_version,
     is_bearer_token_revoked,
+    is_user_background_allowed,
     list_active_zip_job_ids_for_user,
     list_jobs,
     list_users,
@@ -65,7 +69,9 @@ from discovery_modules.db import (
     migrate_legacy_json_if_needed,
     requeue_job_with_limits,
     resolve_effective_playlist_params,
+    revoke_all_web_sessions,
     revoke_bearer_token,
+    revoke_web_session,
     set_global_playlist_limits,
     set_jobs_retention_settings,
     set_playlist_schedule_settings,
@@ -75,6 +81,8 @@ from discovery_modules.db import (
     set_system_nd_creds,
     update_user_profile,
     upsert_user_storage,
+    verify_web_session,
+    verify_web_session_csrf,
 )
 from discovery_modules.i18n import SUPPORTED_LANGS, UI_LANG, lang_context, tr
 from discovery_modules.lb_warmup import (
@@ -110,7 +118,12 @@ from discovery_modules.storage import (
     confirm_and_setup_user_storage,
     detect_nextcloud_public_url,
     discover_navidrome_libraries,
+    discover_navidrome_user_libraries,
+    get_dedup_settings,
     get_dir_size_bytes,
+    probe_music_reflink_support,
+    set_dedup_settings,
+    get_managed_discovery_usage_bytes,
     get_trusted_occ_profiles,
     invalidate_nc_url_cache,
     is_path_inside,
@@ -455,6 +468,58 @@ def _update_env_navidrome_auth(user: str, token: str, salt: str, *, only_if_unse
         _try_update_env_keys({"ND_USER": user, "ND_TOKEN": token, "ND_SALT": salt}, drop_keys={"ND_PASS"})
 
 
+SESSION_COOKIE_NAME = "dd_session"
+CSRF_COOKIE_NAME = "dd_csrf"
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _cookie_ctx(request: Request | None) -> tuple[str, bool]:
+    prefix = ""
+    is_https = False
+    if request is not None:
+        raw_p = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/")
+        if raw_p and _PREFIX_RE.fullmatch(raw_p):
+            prefix = raw_p
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        is_https = (proto == "https" or request.url.scheme == "https")
+    return (f"{prefix}/" if prefix else "/"), is_https
+
+
+def _set_auth_cookies(resp: JSONResponse, request: Request | None, sess_tok: str, csrf_tok: str, exp_ts: float) -> None:
+    c_path, is_https = _cookie_ctx(request)
+    max_age = max(60, int(exp_ts - time.time()))
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=sess_tok,
+        max_age=max_age,
+        httponly=True,
+        samesite="strict",
+        secure=is_https,
+        path=c_path,
+    )
+    resp.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_tok,
+        max_age=max_age,
+        httponly=False,
+        samesite="strict",
+        secure=is_https,
+        path=c_path,
+    )
+
+
+def _clear_auth_cookies(resp: JSONResponse, request: Request | None) -> None:
+    c_path, is_https = _cookie_ctx(request)
+    paths = {c_path, "/"}
+    if request is not None:
+        raw_p = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/")
+        if raw_p and _PREFIX_RE.fullmatch(raw_p):
+            paths.add(raw_p)
+    for p in paths:
+        resp.delete_cookie(SESSION_COOKIE_NAME, path=p, samesite="strict", secure=is_https, httponly=True)
+        resp.delete_cookie(CSRF_COOKIE_NAME, path=p, samesite="strict", secure=is_https, httponly=False)
+
+
 def _extract_bearer_token(request: Request) -> str:
     nd_token = (request.headers.get("x-nd-token") or "").strip()
     if not nd_token:
@@ -469,7 +534,67 @@ def require_full_mode() -> None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=tr("standalone_disabled"))
 
 
+def _check_csrf_for_cookie(request: Request, sess_info: dict) -> None:
+    if request.method.upper() not in _MUTATING_METHODS:
+        return
+    supplied = (request.headers.get("x-csrf-token") or "").strip()
+    if not verify_web_session_csrf(supplied, str(sess_info.get("csrf_token_hash") or "")):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or missing CSRF token")
+
+
 def check_auth(request: Request) -> dict:
+    # 1. Preferred browser auth: opaque HttpOnly cookie session + CSRF enforcement
+    cookie_tok = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+    if cookie_tok:
+        sess = verify_web_session(cookie_tok)
+        if not sess:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or invalid")
+        _check_csrf_for_cookie(request, sess)
+        if sess.get("auth_type") == "local":
+            if not is_downloaders_only():
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Local session invalid in full mode")
+            if sess.get("must_change"):
+                req_path = request.url.path.rstrip("/")
+                if not req_path.endswith(("/api/auth/change-password", "/api/auth/logout", "/api/auth/me")):
+                    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Password change required before continuing.")
+            return {
+                "user_id": str(sess["user_id"]),
+                "username": str(sess["username"]),
+                "is_admin": bool(sess["is_admin"]),
+                "nd_token": "",
+                "auth_type": "local_cookie",
+                "must_change": bool(sess.get("must_change")),
+            }
+        # full mode cookie session: re-verify server-held Navidrome token via short cache (15s)
+        if is_downloaders_only():
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session invalid in standalone mode")
+        nd_tok_s = str(sess.get("nd_token") or "")
+        if not nd_tok_s:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Navidrome session expired")
+        nd_info = _verify_navidrome_token(nd_tok_s)
+        if not nd_info:
+            revoke_web_session(cookie_tok)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Navidrome session expired")
+        nd_is_admin = bool(nd_info["is_admin"])
+        u_cur = get_user(str(sess["user_id"])) or {}
+        if not nd_is_admin and (u_cur.get("sso_explicitly_blocked") or not u_cur.get("sso_enabled")):
+            revoke_web_session(cookie_tok)
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=tr("sso_disabled"))
+        if bool(u_cur.get("is_admin")) != nd_is_admin or (nd_info.get("username") and str(u_cur.get("username")) != str(nd_info["username"])):
+            ensure_user(
+                str(nd_info["username"] or u_cur.get("username") or sess["username"]),
+                user_id=str(sess["user_id"]),
+                is_admin=nd_is_admin,
+            )
+        return {
+            "user_id": str(sess["user_id"]),
+            "username": str(nd_info.get("username") or sess["username"]),
+            "is_admin": nd_is_admin,
+            "nd_token": nd_tok_s,
+            "auth_type": "navidrome_cookie",
+        }
+
+    # 2. Non-browser API/CLI fallback: Bearer / X-ND-Token header (not ambient, no CSRF needed)
     nd_token = _extract_bearer_token(request)
     if is_downloaders_only():
         local_info = verify_local_session(nd_token) if nd_token else None
@@ -728,13 +853,14 @@ def read_log_tail(
             def _user_matches(usr_val: str, uid_val: str) -> bool:
                 if not username_filter and not user_id_filter:
                     return True
-                if user_id_filter:
-                    if uid_val == user_id_filter or usr_val == user_id_filter:
-                        return True
-                    if usr_val.endswith(f" ({user_id_filter[:8]})"):
-                        return True
-                if username_filter and usr_val == username_filter:
-                    return True
+                eff_uid_f = user_id_filter.lower()
+                if uid_val:
+                    return bool(eff_uid_f and uid_val.lower() == eff_uid_f)
+                if usr_val and re.fullmatch(r"[0-9a-f]{32}", usr_val.lower()):
+                    return bool(eff_uid_f and usr_val.lower() == eff_uid_f)
+                if usr_val and re.search(r" \([0-9a-f]{8}\)$", usr_val.lower()):
+                    return bool(eff_uid_f and usr_val.lower().endswith(f" ({eff_uid_f[:8]})"))
+                # Lines without an authoritative user_id are visible only to admins.
                 return False
 
             def _match_log_line(ln_txt: str) -> bool:
@@ -870,17 +996,31 @@ def _check_activation_preconditions(
     u_projected: dict,
     *,
     is_admin_actor: bool = False,
+    require_storage: bool = False,
 ) -> tuple[bool, str]:
     """W08: Unified activation guard evaluated BEFORE mutating DB."""
-    if is_admin_actor:
-        return True, ""
-    pl_eff = resolve_effective_playlist_params(u_projected)["effective"]
-    if pl_eff.get("rec_count", 0) == 0:
-        return True, ""
-    if not str(u_projected.get("lb_user") or "").strip() or not str(u_projected.get("lb_token") or "").strip():
-        return False, "Set ListenBrainz user and token first (or set own library share to 100%)."
-    if not any(p.get_auth_status(user_id).get("authenticated") for p in get_all_providers()):
-        return False, "Authenticate at least one music downloader first (or set own library share to 100%)."
+    if not is_admin_actor:
+        if require_storage:
+            st = get_user_storage(user_id)
+            has_confirmed = bool(st.get("dirs_confirmed") and st.get("discovery_dir"))
+            has_assigned = bool((st.get("music_root") or "").strip())
+            if not has_confirmed and not has_assigned:
+                return False, "Storage folders are not assigned for your account yet. Contact your administrator."
+        pl_eff = resolve_effective_playlist_params(u_projected)["effective"]
+        if pl_eff.get("rec_count", 0) == 0:
+            return True, ""
+        if not str(u_projected.get("lb_user") or "").strip() or not str(u_projected.get("lb_token") or "").strip():
+            return False, "Set ListenBrainz user and token first (or set own library share to 100%)."
+        any_auth = False
+        for p in get_all_providers():
+            try:
+                if p.get_auth_status(user_id).get("authenticated"):
+                    any_auth = True
+                    break
+            except Exception as exc:
+                log_msg(f"Provider auth status check failed ({p.name}): {exc}", level="WARN", user=user_id)
+        if not any_auth:
+            return False, "Authenticate at least one music downloader first (or set own library share to 100%)."
     return True, ""
 
 
@@ -984,17 +1124,24 @@ def navidrome_login(request: Request, username: str = Form(...), password: str =
         ensure_user(uname, is_admin=is_admin, sso_enabled=True)
         ua = request.headers.get("user-agent") or ""
         try:
-            tok, exp = create_local_session(uname, ua, expected_auth_version=local_u.get("auth_version"))
+            sess_tok, csrf_tok, exp = create_web_session(
+                uname,
+                auth_type="local",
+                user_agent=ua,
+                expected_auth_version=local_u.get("auth_version"),
+            )
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
-        return JSONResponse({
+        resp = JSONResponse({
             "ok": True,
-            "token": tok,
+            "csrf_token": csrf_tok,
             "username": uname,
             "is_admin": is_admin,
             "app_mode": "downloaders_only",
             "expires_at": exp,
         })
+        _set_auth_cookies(resp, request, sess_tok, csrf_tok, exp)
+        return resp
 
     req = urllib.request.Request(
         f"{_navidrome_url()}/auth/login",
@@ -1069,14 +1216,32 @@ def navidrome_login(request: Request, username: str = Form(...), password: str =
     if is_admin and sub_ok:
         _update_env_navidrome_auth(str(u_row["username"]), sub_tok, sub_salt, only_if_unset_or_same=True)
 
-    return JSONResponse({
+    payload_jwt = _decode_jwt_payload(nd_tok_jwt)
+    jwt_exp = 0.0
+    with contextlib.suppress(TypeError, ValueError):
+        jwt_exp = float(payload_jwt.get("exp") or 0.0)
+    ua = request.headers.get("user-agent") or ""
+    try:
+        sess_tok, csrf_tok, exp = create_web_session(
+            str(u_row["user_id"]),
+            auth_type="navidrome",
+            nd_token=nd_tok_jwt,
+            user_agent=ua,
+            max_expires_at=jwt_exp,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    resp = JSONResponse({
         "ok": True,
-        "token": nd_tok_jwt,
+        "csrf_token": csrf_tok,
         "user_id": str(u_row["user_id"]),
         "username": str(u_row["username"]),
         "is_admin": is_admin,
         "app_mode": "full",
+        "expires_at": exp,
     })
+    _set_auth_cookies(resp, request, sess_tok, csrf_tok, exp)
+    return resp
 
 
 @router.get("/api/auth/me")
@@ -1093,14 +1258,34 @@ def auth_me(user: dict = Depends(check_auth)) -> JSONResponse:
 
 @router.post("/api/auth/logout")
 def auth_logout(request: Request) -> JSONResponse:
+    cookie_tok = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
     tok = _extract_bearer_token(request)
     verified_uid = ""
-    if tok:
+    if cookie_tok:
+        sess = verify_web_session(cookie_tok)
+        if not sess:
+            resp_stale = JSONResponse({"ok": True})
+            _clear_auth_cookies(resp_stale, request)
+            return resp_stale
+        _check_csrf_for_cookie(request, sess)
+        verified_uid = str(sess["user_id"])
+        nd_tok_s = str(sess.get("nd_token") or "")
+        revoke_web_session(cookie_tok)
+        if nd_tok_s:
+            v_info = _verify_navidrome_token_uncached(nd_tok_s)
+            ver_exp = (v_info or {}).get("exp")
+            revoke_bearer_token(nd_tok_s, float(ver_exp) if ver_exp else 0.0, verified=bool(v_info))
+            _evict_auth_cache(nd_tok_s)
+        increment_user_auth_version(verified_uid)
+        revoke_all_web_sessions(verified_uid)
+        gamdl_mod.revoke_pairing_tokens(verified_uid)
+    elif tok:
         if is_downloaders_only():
             linfo = verify_local_session(tok)
             if linfo and linfo.get("user_id"):
                 verified_uid = str(linfo["user_id"])
                 increment_user_auth_version(verified_uid)
+                revoke_all_web_sessions(verified_uid)
                 gamdl_mod.revoke_pairing_tokens(verified_uid)
             revoke_local_session(tok)
         else:
@@ -1110,7 +1295,11 @@ def auth_logout(request: Request) -> JSONResponse:
             with contextlib.suppress(TypeError, ValueError):
                 exp_val = float(payload.get("exp") or 0.0)
             v_info = _verify_navidrome_token_uncached(tok)
-            revoke_bearer_token(tok, exp_val)
+            if v_info:
+                ver_exp = v_info.get("exp")
+                revoke_bearer_token(tok, float(ver_exp) if ver_exp else exp_val, verified=True)
+            else:
+                revoke_bearer_token(tok, exp_val, verified=False)
             _evict_auth_cache(tok)
             if v_info:
                 nd_uid = str(v_info.get("nd_uid") or "").strip()
@@ -1118,10 +1307,12 @@ def auth_logout(request: Request) -> JSONResponse:
                 if u_obj:
                     verified_uid = str(u_obj["user_id"])
                     increment_user_auth_version(verified_uid)
+                    revoke_all_web_sessions(verified_uid)
                     gamdl_mod.revoke_pairing_tokens(verified_uid)
 
     resp = JSONResponse({"ok": True})
     resp.headers["Clear-Site-Data"] = '"cookies"'
+    _clear_auth_cookies(resp, request)
     prefix = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/")
     if prefix and not _PREFIX_RE.fullmatch(prefix):
         prefix = ""
@@ -1155,12 +1346,20 @@ def auth_change_password(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     revoke_all_local_sessions(uname)
+    revoke_all_web_sessions(uname)
     gamdl_mod.revoke_pairing_tokens(uname)
     ua = request.headers.get("user-agent") if request else ""
     ident_after = get_user_identity(uname)
-    new_tok, exp = create_local_session(uname, ua or "", expected_auth_version=ident_after.get("local_auth_version"))
+    sess_tok, csrf_tok, exp = create_web_session(
+        uname,
+        auth_type="local",
+        user_agent=ua or "",
+        expected_auth_version=ident_after.get("local_auth_version"),
+    )
     log_msg("Local password changed", user=uname)
-    return JSONResponse({"ok": True, "token": new_tok, "expires_at": exp})
+    resp = JSONResponse({"ok": True, "csrf_token": csrf_tok, "expires_at": exp})
+    _set_auth_cookies(resp, request, sess_tok, csrf_tok, exp)
+    return resp
 
 
 @router.get("/api/admin/local-users")
@@ -1255,7 +1454,8 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
     quota_gb = float(quota_val) if quota_val is not None else 5.0
 
     disc_dir = Path(storage.get("discovery_dir") or "") if storage.get("discovery_dir") else None
-    used_bytes = get_dir_size_bytes(disc_dir) if (disc_dir and disc_dir.exists()) else 0
+    used_bytes = get_managed_discovery_usage_bytes(user["user_id"], disc_dir) if (disc_dir and disc_dir.exists()) else 0
+    total_dir_bytes = get_dir_size_bytes(disc_dir) if (disc_dir and disc_dir.exists()) else 0
 
     providers_info = []
     for p in get_all_providers():
@@ -1352,6 +1552,7 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             "has_lb_token": bool(u.get("lb_token")),
             "quota_gb": quota_gb,
             "used_bytes": used_bytes,
+            "total_dir_bytes": total_dir_bytes,
             "provider_priority": u["provider_priority"] if u.get("provider_priority") is not None else ["yadal", "yamdl", "gamdl"],
             "weekly_playlists_enabled": bool(u.get("weekly_playlists_enabled", 1)),
             "weekly_download_missing": bool(u.get("weekly_download_missing", 1)),
@@ -1410,27 +1611,42 @@ def save_user_profile(
     if lb_token.strip():
         kwargs["lb_token"] = lb_token.strip()
 
-    # W08: Validate activation preconditions on the projected profile BEFORE writing DB
+    want_active_opt: bool | None = None
     if service_active is not None and not is_downloaders_only():
-        want_active = service_active in ("1", "true", "on")
-        if want_active:
+        want_active_opt = service_active in ("1", "true", "on")
+        if want_active_opt:
             projected = dict(prev_u)
             projected["lb_user"] = lb_user
             if lb_token.strip():
                 projected["lb_token"] = lb_token.strip()
-            ok_pre, err_pre = _check_activation_preconditions(uid, projected, is_admin_actor=bool(user["is_admin"]))
+            ok_pre, err_pre = _check_activation_preconditions(
+                uid, projected, is_admin_actor=bool(user["is_admin"]), require_storage=True
+            )
             if not ok_pre:
                 raise HTTPException(status_code=400, detail=err_pre)
+            st_cur = get_user_storage(uid)
+            if not (st_cur.get("dirs_confirmed") and st_cur.get("discovery_dir")):
+                ok_st, msg_st = _set_user_service_state(uid, True, is_admin_actor=bool(user["is_admin"]))
+                if not ok_st:
+                    raise HTTPException(status_code=400, detail=msg_st)
 
-    update_user_profile(uid, **kwargs)
-    if not is_downloaders_only() and lb_user.strip() and not prev_u.get("lb_user") and prev_u.get("service_active"):
-        _request_mb_prefetch_for_user(uid)
+    with db_tx() as conn:
+        if want_active_opt is not None:
+            kwargs["service_active"] = want_active_opt
+        update_user_profile(uid, conn=conn, **kwargs)
+        if want_active_opt is False:
+            cancel_user_background_jobs(
+                uid,
+                reason="Recommendations paused by user",
+                job_types=("discovery_run", "weekly_sync"),
+                conn=conn,
+            )
 
-    if service_active is not None and not is_downloaders_only():
-        want_active = service_active in ("1", "true", "on")
-        ok, msg = _set_user_service_state(uid, want_active, is_admin_actor=bool(user["is_admin"]))
-        if not ok:
-            raise HTTPException(status_code=400, detail=msg)
+    if not is_downloaders_only():
+        if want_active_opt is True and not bool(prev_u.get("service_active")):
+            _request_mb_prefetch_for_user(uid)
+        elif lb_user.strip() and not prev_u.get("lb_user") and prev_u.get("service_active"):
+            _request_mb_prefetch_for_user(uid)
 
     log_msg("User profile updated", user=uname)
     return JSONResponse({"ok": True})
@@ -1487,6 +1703,33 @@ def admin_save_playlist_schedule(
         f"Admin updated playlist auto-build schedule: enabled={sched['auto_enabled']}, interval={sched['interval_days']}d, jitter={sched['jitter_hours']}h"
     )
     return JSONResponse({"ok": True, "playlist_schedule": sched})
+
+
+@router.post("/api/admin/dedup-settings")
+def admin_save_dedup_settings(
+    dedup_cross_user: str = Form("0"),
+    space_saving_links: str = Form("0"),
+    mode: str = Form("copy"),
+    admin: dict = Depends(check_admin),
+) -> JSONResponse:
+    try:
+        saved = set_dedup_settings(
+            dedup_cross_user=(dedup_cross_user in ("1", "true", "on")),
+            space_saving_links=(space_saving_links in ("1", "true", "on")),
+            mode=mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(
+        f"Admin '{admin['username']}' updated space-saving dedup settings: "
+        f"cross_user={saved['dedup_cross_user']}, mode={saved['mode']}"
+    )
+    return JSONResponse({"ok": True, "dedup_settings": saved})
+
+
+@router.post("/api/admin/dedup-settings/probe")
+def admin_probe_dedup_fs(_: dict = Depends(check_admin)) -> JSONResponse:
+    return JSONResponse({"ok": True, "dedup_settings": get_dedup_settings(probe_fs=True, force_probe=True)})
 
 
 @router.post("/api/admin/jobs-retention")
@@ -2274,8 +2517,8 @@ def confirm_lossy_download(job_id: str, user: dict = Depends(check_auth)) -> JSO
     job = get_job(jid)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    if str(job.get("user_id") or "") != str(user["user_id"]) and not user["is_admin"]:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    if str(job.get("user_id") or "") != str(user["user_id"]):
+        raise HTTPException(status_code=403, detail="Only the job owner can confirm lossy fallback")
     res = json.loads(job.get("result_json") or "{}")
     resume_idx = max(1, int(res.get("resume_from_idx") or 1))
     ident = get_user_identity(user["username"])
@@ -2385,7 +2628,7 @@ def delete_downloaded_job_files(job_id: str, user: dict = Depends(check_auth)) -
 @router.get("/api/tidal/jobs")
 def tidal_jobs_list(user: dict = Depends(check_auth)) -> JSONResponse:
     cleanup_expired_zip_jobs(ZIP_ROOT)
-    rows = list_jobs(username=user["username"], limit=20)
+    rows = list_jobs(identifier=user["user_id"], limit=20)
     out = []
     for r in rows:
         if r.get("job_type") != "provider_download":
@@ -2753,14 +2996,20 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
     if not is_downloaders_only():
         _sync_navidrome_users_into_db(admin.get("nd_token") or "")
 
+    nd_user_libs = discover_navidrome_user_libraries() if not is_downloaders_only() else {}
     users_list = []
     for u in list_users():
         st = get_user_storage(u["username"])
         st.pop("nc_occ_cmd", None)
+        ext_id = str(u.get("nd_external_id") or "")
         users_list.append({
+            "user_id": str(u["user_id"]),
             "username": u["username"],
+            "nd_external_id": ext_id,
+            "nd_libraries": nd_user_libs.get(ext_id, []) if ext_id else [],
             "is_admin": bool(u["is_admin"]),
             "sso_enabled": bool(u["sso_enabled"]),
+            "sso_explicitly_blocked": bool(u.get("sso_explicitly_blocked")),
             "service_active": bool(u["service_active"]),
             "quota_gb": float(u["quota_gb"]) if u.get("quota_gb") is not None else 5.0,
             "last_run_at": float(u["last_run_at"]),
@@ -2784,6 +3033,7 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
         "playlist_schedule": None if is_downloaders_only() else get_playlist_schedule_status(),
         "zip_limits": get_server_zip_limits(),
         "jobs_retention": get_jobs_retention_settings(),
+        "dedup_settings": get_dedup_settings(probe_fs=True, force_probe=False),
         "zip_usage": (lambda b, f: {"used_mb": round(b / (1024 * 1024), 1), "files": f})(*_dir_usage_stats(ZIP_ROOT)),
         "users": users_list,
         "jobs": list_jobs(limit=25),
@@ -3066,7 +3316,7 @@ def admin_update_user(
     nc_path_discovery: str | None = Form(None),
     nc_path_various: str | None = Form(None),
     nc_path_various_albums: str | None = Form(None),
-    _: dict = Depends(check_admin),
+    admin: dict = Depends(check_admin),
 ) -> JSONResponse:
     target = username.strip()
     if not target:
@@ -3165,17 +3415,28 @@ def admin_update_user(
         prof_kwargs["pl_local_pct"] = v_loc
 
     prev_target = get_user(target) or {}
+    prev_sso = bool(prev_target.get("sso_enabled"))
+    prev_active = bool(prev_target.get("service_active"))
+    sso_report: dict | None = None
+    new_auth_ver = 0
+    t_uid = ""
     with db_tx() as conn:
         ensure_user(target, conn=conn)
         update_user_profile(target, conn=conn, **prof_kwargs)
-        if prof_kwargs.get("sso_enabled") is False:
-            increment_user_auth_version(target, conn=conn)
         t_uid = resolve_user_id(target, conn=conn)
-        if prof_kwargs.get("service_active") is False and t_uid:
-            conn.execute(
-                "UPDATE jobs_queue SET status='cancelled' "
-                "WHERE user_id=? AND job_type IN ('discovery_run', 'weekly_sync') AND status='queued'",
-                (t_uid,),
+        if prof_kwargs.get("sso_enabled") is False:
+            new_auth_ver = increment_user_auth_version(t_uid or target, conn=conn)
+            sso_report = cancel_user_background_jobs(
+                t_uid or target,
+                reason=f"SSO disabled by admin '{admin['username']}'",
+                conn=conn,
+            )
+        elif prof_kwargs.get("service_active") is False and t_uid:
+            cancel_user_background_jobs(
+                t_uid,
+                reason=f"Service paused by admin '{admin['username']}'",
+                job_types=("discovery_run", "weekly_sync"),
+                conn=conn,
             )
         if validated_storage is not None:
             upsert_user_storage(target, conn=conn, **validated_storage)
@@ -3195,14 +3456,74 @@ def admin_update_user(
             if nc_updates:
                 upsert_user_storage(target, conn=conn, **nc_updates)
 
+    revoked_pairing = 0
+    revoked_web_sess = 0
     if prof_kwargs.get("sso_enabled") is False:
-        gamdl_mod.revoke_pairing_tokens(target)
+        revoked_pairing = gamdl_mod.revoke_pairing_tokens(t_uid or target)
+        revoked_web_sess = revoke_all_web_sessions(t_uid or target)
+        if sso_report is not None:
+            sso_report["revoked_web_sessions"] = revoked_web_sess
+        if sso_report is not None:
+            sso_report["revoked_pairing_tokens"] = revoked_pairing
+            sso_report["auth_version"] = new_auth_ver
+            sso_report["prev_sso_enabled"] = prev_sso
+            sso_report["new_sso_enabled"] = False
+            sso_report["prev_service_active"] = prev_active
+            sso_report["new_service_active"] = bool(prof_kwargs.get("service_active", prev_active))
     if nc_fields_given or validated_storage is not None:
         invalidate_nc_url_cache()
     if not is_downloaders_only() and prof_kwargs.get("service_active") is True and not prev_target.get("service_active"):
         _request_mb_prefetch_for_user(target)
-    log_msg(f"Admin updated user config for '{target}'")
-    return JSONResponse({"ok": True})
+
+    if prof_kwargs.get("sso_enabled") is False and sso_report is not None:
+        log_msg(
+            f"[SSO DISABLED] admin='{admin['username']}' -> target='{target}' ({t_uid[:8]}): "
+            f"sso={int(prev_sso)}->0, service_active={int(prev_active)}->{int(sso_report['new_service_active'])}, "
+            f"auth_version={new_auth_ver}, revoked_web_sessions={revoked_web_sess}, revoked_pairing={revoked_pairing}, "
+            f"cancelled_total={sso_report['total']} "
+            f"(jobs_queue={sso_report['jobs_queue_by_type']}, job_ids={sso_report['job_ids']}, "
+            f"lb_warmup={sso_report['lb_warmup_count']}, warmup_ids={sso_report['lb_warmup_ids']}). "
+            f"Files, storage config, and encrypted provider sessions preserved.",
+            level="WARN",
+            user=target,
+        )
+    else:
+        log_msg(f"Admin '{admin['username']}' updated user config for '{target}'", user=target)
+    return JSONResponse({"ok": True, "sso_report": sso_report})
+
+
+@router.post("/api/admin/user/bind-nd-id")
+def admin_bind_nd_id(
+    username: str = Form(...),
+    nd_external_id: str = Form(...),
+    force: str = Form("0"),
+    admin: dict = Depends(check_admin),
+) -> JSONResponse:
+    require_full_mode()
+    inst_key = get_nd_instance_key()
+    try:
+        row = admin_bind_user_nd_identity(
+            username.strip(),
+            inst_key,
+            nd_external_id.strip(),
+            force=(force in ("1", "true", "on")),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(
+        f"[ADMIN BIND] admin='{admin['username']}' bound '{row['username']}' ({str(row['user_id'])[:8]}) "
+        f"to Navidrome external_id='{row['nd_external_id']}' (force={force in ('1', 'true', 'on')})",
+        level="WARN",
+        user=str(row["username"]),
+    )
+    return JSONResponse({
+        "ok": True,
+        "user_id": str(row["user_id"]),
+        "username": str(row["username"]),
+        "nd_external_id": str(row["nd_external_id"]),
+    })
 
 
 @router.post("/api/debug/toggle")

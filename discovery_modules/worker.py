@@ -39,6 +39,7 @@ from discovery_modules.db import (
     get_user_storage,
     init_db,
     is_job_cancel_requested,
+    is_user_background_allowed,
     list_users,
     mark_interrupted_jobs,
     mark_playlist_schedule_run,
@@ -96,6 +97,15 @@ def _dir_usage_stats(root: Path) -> tuple[int, int]:
     return total_bytes, file_count
 
 
+_ZIP_EOCD_RESERVE_BYTES = 128
+
+
+def _estimate_zip_entry_bytes(arcname_str: str, file_size: int) -> int:
+    """Conservative ZIP_STORED entry size including local header, central directory, UTF-8 name, ZIP64 extra, and margin."""
+    name_len = len(arcname_str.replace(os.sep, "/").encode("utf-8"))
+    return int(file_size) + 148 + (2 * name_len)
+
+
 def _build_multipart_zips(
     dl_dir: Path,
     job_dir: Path,
@@ -107,19 +117,25 @@ def _build_multipart_zips(
     cancel_event: threading.Event | None = None,
     min_free_bytes: int = 0,
 ) -> list[dict]:
-    """Splits files across one or more ZIP_STORED archives <= part_max_bytes each, respecting cancellation."""
+    """Splits files across one or more ZIP_STORED archives <= part_max_bytes each (including ZIP headers/CD/EOCD)."""
     ordered = sorted(files, key=lambda p: str(p.relative_to(dl_dir)))
     buckets: list[list[Path]] = []
     cur_bucket: list[Path] = []
-    cur_size = 0
+    cur_est = _ZIP_EOCD_RESERVE_BYTES
     for f in ordered:
         fsize = f.stat().st_size if f.exists() else 0
-        if part_max_bytes > 0 and cur_bucket and (cur_size + fsize) > part_max_bytes:
+        arcname_str = str(f.relative_to(dl_dir))
+        entry_est = _estimate_zip_entry_bytes(arcname_str, fsize)
+        if part_max_bytes > 0 and (_ZIP_EOCD_RESERVE_BYTES + entry_est) > part_max_bytes:
+            raise RuntimeError(
+                f"Single file '{arcname_str}' ({fsize} bytes + ZIP overhead) exceeds max ZIP part size ({part_max_bytes} bytes)"
+            )
+        if part_max_bytes > 0 and cur_bucket and (cur_est + entry_est) > part_max_bytes:
             buckets.append(cur_bucket)
             cur_bucket = []
-            cur_size = 0
+            cur_est = _ZIP_EOCD_RESERVE_BYTES
         cur_bucket.append(f)
-        cur_size += fsize
+        cur_est += entry_est
     if cur_bucket:
         buckets.append(cur_bucket)
 
@@ -138,12 +154,19 @@ def _build_multipart_zips(
                 if min_free_bytes > 0 and shutil.disk_usage(job_dir).free < min_free_bytes:
                     raise RuntimeError(f"Insufficient free disk space during ZIP packing (need >= {min_free_bytes // (1024 * 1024)} MB)")
                 zf.write(f, arcname=f.relative_to(dl_dir))
+        actual_size = zip_path.stat().st_size
+        if part_max_bytes > 0 and actual_size > part_max_bytes:
+            with contextlib.suppress(OSError):
+                zip_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Generated ZIP part '{zip_name}' ({actual_size} bytes) exceeded max ZIP part size ({part_max_bytes} bytes)"
+            )
         parts_meta.append({
             "part": idx,
             "total": total_parts,
             "zip_path": str(zip_path),
             "zip_filename": zip_name,
-            "size_bytes": zip_path.stat().st_size,
+            "size_bytes": actual_size,
             "ticket": secrets.token_urlsafe(24),
             "ticket_exp": exp_ts,
             "downloaded": False,
@@ -363,9 +386,24 @@ def _check_scheduled_playlist_runs() -> None:
     now = time.time()
     batch = get_active_schedule_batch()
 
+    if not sched.get("auto_enabled"):
+        if batch is not None:
+            pending_skipped = list(batch.get("pending_users") or [])
+            update_schedule_batch(
+                batch["batch_id"],
+                pending_users=[],
+                enqueued_users=list(batch.get("enqueued_users") or []),
+                failed_users=list(batch.get("failed_users") or []) + pending_skipped,
+                completed=True,
+            )
+            log_msg(
+                f"[SCHEDULER] Auto-build disabled; stopped active batch {batch['batch_id']} "
+                f"({len(pending_skipped)} pending user(s) skipped)",
+                level="WARN",
+            )
+        return
+
     if batch is None:
-        if not sched.get("auto_enabled"):
-            return
         next_at = float(sched.get("next_run_at") or 0.0)
         if next_at <= 0.0 or now < next_at:
             return
@@ -381,7 +419,7 @@ def _check_scheduled_playlist_runs() -> None:
         for u in list_users():
             uid_u = str(u.get("user_id") or "")
             st = get_user_storage(uid_u)
-            if u.get("service_active") and st.get("dirs_confirmed") and uid_u and uid_u not in already_active:
+            if u.get("service_active") and st.get("dirs_confirmed") and is_user_background_allowed(u) and uid_u and uid_u not in already_active:
                 eligible.append(uid_u)
         if not eligible:
             mark_playlist_schedule_run(when=now)
@@ -414,7 +452,7 @@ def _check_scheduled_playlist_runs() -> None:
             continue
         uid_u = str(u_row["user_id"])
         st = get_user_storage(uid_u)
-        if not u_row.get("service_active") or not st.get("dirs_confirmed"):
+        if not u_row.get("service_active") or not st.get("dirs_confirmed") or not is_user_background_allowed(u_row):
             failed_users.append(uid_u)
             continue
         if uid_u in already_active:

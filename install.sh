@@ -528,40 +528,40 @@ create_snapshot_backup() {
   chmod 0700 "$stage_dir"
   mkdir -p "$stage_dir/app" "$stage_dir/systemd"
 
+  local -a ps=()
   tar -C "$APP_DIR"     --exclude='./venv'     --exclude='./logs/*.gz'     --exclude='./state/daily_discovery.db*'     --exclude='./state/dailydiscoveryjobs'     --exclude='./state/dailydiscoveryjobs/*'     -cf - . | tar -C "$stage_dir/app" -xf -
+  ps=("${PIPESTATUS[@]}")
+  if [[ "${ps[0]:-1}" -ne 0 || "${ps[1]:-1}" -ne 0 ]]; then
+    err "$(t 'Failed to copy application files into backup staging!' 'Ошибка копирования файлов приложения в staging бэкапа!')"
+    return 1
+  fi
 
   master_key_path="${DD_MASTER_KEY_FILE:-$STATE_DIR/.master.key}"
-  local has_mk=0 has_ext_st=0 app_st_real="" ext_st_real=""
+  local has_mk=0 has_ext_st=0 has_db=0 app_st_real="" ext_st_real=""
   if [[ -f "$master_key_path" ]]; then
-    mkdir -p "$stage_dir/app/state"
-    install -m 0600 -o root -g root "$master_key_path" "$stage_dir/app/state/.master.key"
-    printf "%s\n" "$master_key_path" > "$stage_dir/master_key.path"
+    mkdir -p "$stage_dir/app/state" || { err "Failed to create staging state dir"; return 1; }
+    install -m 0600 -o root -g root "$master_key_path" "$stage_dir/app/state/.master.key" || { err "Failed to copy .master.key into backup!"; return 1; }
+    printf "%s\n" "$master_key_path" > "$stage_dir/master_key.path" || return 1
     has_mk=1
   fi
   app_st_real="$(readlink -f "$APP_DIR/state" 2>/dev/null || echo "$APP_DIR/state")"
   ext_st_real="$(readlink -f "$STATE_DIR" 2>/dev/null || echo "$STATE_DIR")"
   if [[ "$ext_st_real" != "$app_st_real" && -d "$STATE_DIR/users" ]]; then
-    mkdir -p "$stage_dir/external_state_users"
+    mkdir -p "$stage_dir/external_state_users" || return 1
     tar -C "$STATE_DIR/users" -cf - . | tar -C "$stage_dir/external_state_users" -xf -
-    printf "%s\n" "$STATE_DIR" > "$stage_dir/state_dir.path"
+    ps=("${PIPESTATUS[@]}")
+    if [[ "${ps[0]:-1}" -ne 0 || "${ps[1]:-1}" -ne 0 ]]; then
+      err "$(t 'Failed to copy external state users into backup!' 'Ошибка копирования внешнего каталога пользователей в бэкап!')"
+      return 1
+    fi
+    printf "%s\n" "$STATE_DIR" > "$stage_dir/state_dir.path" || return 1
     has_ext_st=1
   fi
-  python3 - "$stage_dir/manifest.json" "$ts" "$has_mk" "$has_ext_st" <<'PY_MAN_EOF'
-import json, sys
-from pathlib import Path
-Path(sys.argv[1]).write_text(json.dumps({
-    "created_at": sys.argv[2],
-    "has_master_key": sys.argv[3] == "1",
-    "has_external_state": sys.argv[4] == "1",
-    "excludes_temp_zips": True,
-}, indent=2), encoding="utf-8")
-PY_MAN_EOF
 
   db_path="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
-  printf "%s
-" "$db_path" > "$stage_dir/db_file.path"
+  printf "%s\n" "$db_path" > "$stage_dir/db_file.path" || return 1
   if [[ -f "$db_path" ]]; then
-    python3 - "$db_path" "$stage_dir/db.sqlite" <<'PY'
+    if ! python3 - "$db_path" "$stage_dir/db.sqlite" <<'PY'
 import sqlite3, sys
 from pathlib import Path
 src_p, dst_p = Path(sys.argv[1]), Path(sys.argv[2])
@@ -570,10 +570,31 @@ src = sqlite3.connect(str(src_p), timeout=30.0)
 dst = sqlite3.connect(str(dst_p))
 with dst:
     src.backup(dst)
+res = dst.execute("PRAGMA integrity_check;").fetchone()
 dst.close()
 src.close()
+if not res or str(res[0]) != "ok":
+    sys.exit(2)
 PY
+    then
+      err "$(t 'SQLite backup failed or failed integrity check!' 'Ошибка резервного копирования SQLite или проверки целостности!')"
+      return 1
+    fi
+    [[ -s "$stage_dir/db.sqlite" ]] || { err "Backup db.sqlite is missing or empty!"; return 1; }
+    has_db=1
   fi
+
+  python3 - "$stage_dir/manifest.json" "$ts" "$has_mk" "$has_ext_st" "$has_db" <<'PY_MAN_EOF' || { err "Failed to write backup manifest.json"; return 1; }
+import json, sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({
+    "created_at": sys.argv[2],
+    "has_master_key": sys.argv[3] == "1",
+    "has_external_state": sys.argv[4] == "1",
+    "has_db": sys.argv[5] == "1",
+    "excludes_temp_zips": True,
+}, indent=2), encoding="utf-8")
+PY_MAN_EOF
   [[ -f "$APP_DIR/requirements.txt" ]] && cp -f "$APP_DIR/requirements.txt" "$stage_dir/requirements.txt"
   cp -a /etc/systemd/system/discovery-web.service "$stage_dir/systemd/" 2>/dev/null || true
   cp -a /etc/systemd/system/discovery-mb-prefetch.service "$stage_dir/systemd/" 2>/dev/null || true
@@ -599,24 +620,49 @@ PY
     fi
   fi
 
+  local -a enc_ps=()
+  local toc_list=""
   if [[ -n "$BACKUP_ENC_PASS" ]]; then
     out_archive="${BACKUP_SNAPSHOTS_DIR}/${ts}.tar.gz.enc"
     tmp_archive="${out_archive}.tmp.$$"
     ACTIVE_BACKUP_OUT_FILE="$tmp_archive"
     tar -C "$stage_dir" -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass fd:3 -out "$tmp_archive" 3<<<"$BACKUP_ENC_PASS"
-    chmod 0600 "$tmp_archive"
-    mv -f "$tmp_archive" "$out_archive"
-    ACTIVE_BACKUP_OUT_FILE=""
-    ok "$(t "Created ENCRYPTED full backup: $out_archive" "Создан ЗАШИФРОВАННЫЙ полный бэкап: $out_archive")"
+    enc_ps=("${PIPESTATUS[@]}")
+    if [[ "${enc_ps[0]:-1}" -ne 0 || "${enc_ps[1]:-1}" -ne 0 || ! -s "$tmp_archive" ]]; then
+      err "$(t 'Encrypted backup archive creation failed!' 'Не удалось создать зашифрованный архив бэкапа!')"
+      return 1
+    fi
+    toc_list="$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass fd:3 -in "$tmp_archive" 3<<<"$BACKUP_ENC_PASS" | tar -tzf - 2>/dev/null || true)"
   else
     out_archive="${BACKUP_SNAPSHOTS_DIR}/${ts}.tar.gz"
     tmp_archive="${out_archive}.tmp.$$"
     ACTIVE_BACKUP_OUT_FILE="$tmp_archive"
-    tar -C "$stage_dir" -czf "$tmp_archive" .
-    chmod 0600 "$tmp_archive"
-    mv -f "$tmp_archive" "$out_archive"
-    ACTIVE_BACKUP_OUT_FILE=""
-    ok "$(t "Created full backup archive: $out_archive" "Создан полный архив бэкапа: $out_archive")"
+    if ! tar -C "$stage_dir" -czf "$tmp_archive" . || [[ ! -s "$tmp_archive" ]]; then
+      err "$(t 'Backup archive creation failed!' 'Не удалось создать архив бэкапа!')"
+      return 1
+    fi
+    toc_list="$(tar -tzf "$tmp_archive" 2>/dev/null || true)"
+  fi
+
+  # Verify required archive entries BEFORE replacing/pruning previous backups!
+  for req_ent in "./app/web_panel.py" "./app/daily_discovery.py" "./app/discovery_modules" "./manifest.json"; do
+    if ! printf "%s\n" "$toc_list" | grep -qE "^(${req_ent}|${req_ent#./})(/|$)"; then
+      err "$(t "Backup archive verification failed (missing ${req_ent})!" "Проверка архива бэкапа не пройдена (отсутствует ${req_ent})!")"
+      return 1
+    fi
+  done
+  if [[ "$has_db" -eq 1 ]] && ! printf "%s\n" "$toc_list" | grep -qE "^(\./)?db\.sqlite$"; then
+    err "$(t 'Backup archive verification failed (missing db.sqlite)!' 'Проверка архива бэкапа не пройдена (отсутствует db.sqlite)!')"
+    return 1
+  fi
+
+  chmod 0600 "$tmp_archive" || { err "Failed to chmod backup archive"; return 1; }
+  mv -f "$tmp_archive" "$out_archive" || { err "Failed to finalize backup archive"; return 1; }
+  ACTIVE_BACKUP_OUT_FILE=""
+  if [[ -n "$BACKUP_ENC_PASS" ]]; then
+    ok "$(t "Created and verified ENCRYPTED full backup: $out_archive" "Создан и проверен ЗАШИФРОВАННЫЙ полный бэкап: $out_archive")"
+  else
+    ok "$(t "Created and verified full backup archive: $out_archive" "Создан и проверен полный архив бэкапа: $out_archive")"
   fi
   rm -rf "$stage_dir"
   ACTIVE_BACKUP_STAGE_DIR=""
@@ -716,11 +762,18 @@ restore_from_snapshot() {
   fi
   log "$(t "Restoring from snapshot: $snap_ref (note: temporary ZIP archives are excluded from backups)" "Восстановление из бэкапа: $snap_ref (временные ZIP-архивы исключаются из бэкапов)")"
 
-  local snap_db=""
+  local snap_db="" manifest_expects_db=0
+  if [[ -f "$snap_dir/manifest.json" ]]; then
+    manifest_expects_db="$(python3 -c 'import json,sys; print("1" if json.load(open(sys.argv[1])).get("has_db") else "0")' "$snap_dir/manifest.json" 2>/dev/null || echo 0)"
+  fi
   if [[ -f "$snap_dir/db.sqlite" ]]; then snap_db="$snap_dir/db.sqlite"
   elif [[ -f "$snap_dir/app/state/daily_discovery.db" ]]; then snap_db="$snap_dir/app/state/daily_discovery.db"; fi
+  if [[ -z "$snap_db" && ( "$manifest_expects_db" -eq 1 || -f "${DB_FILE:-$STATE_DIR/daily_discovery.db}" ) ]]; then
+    err "$(t "Snapshot is missing SQLite database! Aborting restore before touching live files." "В бэкапе отсутствует база SQLite! Восстановление отменено до изменения рабочих файлов.")"
+    return 1
+  fi
   if [[ -n "$snap_db" ]]; then
-    python3 - "$snap_db" <<'PY'
+    if ! python3 - "$snap_db" <<'PY'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 res = c.execute("PRAGMA integrity_check;").fetchone()
@@ -728,21 +781,35 @@ c.close()
 if not res or res[0] != "ok":
     sys.exit(1)
 PY
-    if [[ $? -ne 0 ]]; then
+    then
       err "$(t "Snapshot SQLite integrity check failed!" "Проверка целостности SQLite в бэкапе не пройдена!")"
       return 1
     fi
     if [[ -f "$snap_dir/app/state/.master.key" && -f "$snap_dir/app/discovery_modules/security.py" ]]; then
-      if ! PYTHONPATH="$snap_dir/app" python3 - "$snap_db" "$snap_dir/app/state/.master.key" <<'PY_KEY_CHK_EOF'
+      local key_chk_py="$APP_DIR/venv/bin/python"
+      [[ -x "$key_chk_py" ]] || key_chk_py="python3"
+      local key_rc=0
+      set +e
+      PYTHONPATH="$snap_dir/app" "$key_chk_py" - "$snap_db" "$snap_dir/app/state/.master.key" <<'PY_KEY_CHK_EOF'
 import sys
 from pathlib import Path
+try:
+    import cryptography  # noqa: F401
+except ImportError as exc:
+    print(f"Missing cryptography in {sys.executable}: {exc}", file=sys.stderr)
+    sys.exit(3)
 from discovery_modules.security import verify_master_key_sentinel
 ok, st = verify_master_key_sentinel(Path(sys.argv[1]), Path(sys.argv[2]))
 if not ok:
     print(f"Master key check failed: {st}", file=sys.stderr)
     sys.exit(1)
 PY_KEY_CHK_EOF
-      then
+      key_rc=$?
+      set -e
+      if [[ "$key_rc" -eq 3 ]]; then
+        err "$(t "Python environment ($key_chk_py) lacks 'cryptography'! Install venv/dependencies before restoring." "В окружении Python ($key_chk_py) отсутствует библиотека 'cryptography'! Подготовьте venv перед восстановлением.")"
+        return 1
+      elif [[ "$key_rc" -ne 0 ]]; then
         err "$(t "Snapshot master key cannot decrypt snapshot database! Aborting restore before touching live files." "Мастер-ключ из бэкапа не подходит к БД из бэкапа! Восстановление отменено до изменения рабочих файлов.")"
         return 1
       fi
@@ -834,6 +901,9 @@ PY_KEY_CHK_EOF
       err "$(t "pip check failed after restore!" "Проверка pip check не пройдена после восстановления!")"
       pip_ok=0
     fi
+  else
+    err "$(t "Cannot verify Python environment during restore (missing venv/bin/pip or requirements.txt)!" "Невозможно проверить Python-окружение при восстановлении (отсутствует venv/bin/pip или requirements.txt)!")"
+    pip_ok=0
   fi
 
   if [[ -d "$snap_dir/external_state_users" && -s "$snap_dir/state_dir.path" ]]; then
@@ -1208,6 +1278,9 @@ PY
     fi
   done
   echo "Maintenance lock: ${DD_MAINT_LOCK:-/var/lock/daily_discovery_maint.lock}"
+  if [[ -x "${APP_DIR}/venv/bin/python" ]]; then
+    PYTHONPATH="${APP_DIR}" "${APP_DIR}/venv/bin/python" -c "from discovery_modules.storage import probe_music_reflink_support; print('reflink_probe:', probe_music_reflink_support(force=False))" 2>/dev/null || true
+  fi
   if [[ -x "${APP_DIR}/venv/bin/python" && -f "${APP_DIR}/plugins/yamdl-native/yamdl_native.py" ]]; then
     "${APP_DIR}/venv/bin/python" - "${APP_DIR}/plugins/yamdl-native/yamdl_native.py" <<'PY_CHK_YN' 2>/dev/null || true
 import importlib.util, sys
@@ -2672,17 +2745,19 @@ sync_admin_db_from_env() {
 }
 
 collect_env() {
-  local current_svc_user="$SVC_USER" chosen_lang="$UI_LANG"
+  local current_svc_user="$SVC_USER" chosen_lang="$UI_LANG" desired_app_mode="${APP_MODE:-full}"
   load_env_safe "$APP_DIR/.env"
-  SVC_USER="$current_svc_user"; UI_LANG="$chosen_lang"
+  SVC_USER="$current_svc_user"; UI_LANG="$chosen_lang"; export APP_MODE="$desired_app_mode"
   [[ -n "$DETECTED_TIDAL_COUNTRY" ]] && TIDAL_COUNTRY="$DETECTED_TIDAL_COUNTRY"
 
   explain "Address of your Navidrome server (used for SSO login and Subsonic API)." "Адрес вашего сервера Navidrome (используется для SSO-входа и Subsonic API)."
   local nd_url; nd_url="$(ask "Navidrome URL" "${NAVIDROME_URL:-http://127.0.0.1:4533}")"
   if [[ -n "${ND_TOKEN:-}" && -n "${ND_SALT:-}" ]] && check_navidrome_token "$nd_url" "${ND_USER:-admin}" "$ND_TOKEN" "$ND_SALT"; then
-    ask_yn "$(t 'Re-authenticate Navidrome Subsonic token anyway?' 'Перевыпустить Subsonic-токен Navidrome заново?')" "n" && prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}" || true
+    if ask_yn "$(t 'Re-authenticate Navidrome Subsonic token anyway?' 'Перевыпустить Subsonic-токен Navidrome заново?')" "n"; then
+      prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}" || { [[ "$ACTIVATE_NAVIDROME" -eq 1 ]] && return 1 || true; }
+    fi
   else
-    prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}" || true
+    prompt_navidrome_token_auth "$nd_url" "${ND_USER:-admin}" || { [[ "$ACTIVATE_NAVIDROME" -eq 1 ]] && return 1 || true; }
   fi
 
   explain "Optional path to navidrome.db (opened strictly Read-Only to auto-suggest library paths)." "Необязательный путь к navidrome.db (открывается строго Read-Only для автоподсказки библиотек)."
@@ -2960,16 +3035,31 @@ activate_navidrome_flow() {
   prev_local_admin="$(run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.db import init_db; from discovery_modules.local_auth import get_primary_local_admin; init_db(); print(get_primary_local_admin())" 2>/dev/null || true)"
   log "$(t 'Activating full Navidrome SSO mode...' 'Активация полного режима с Navidrome SSO...')"
   export APP_MODE="full"
-  collect_env
-  write_env_file "$APP_DIR/.env" "1"
+  collect_env || { err "$(t 'Navidrome activation aborted; local authentication kept intact.' 'Активация Navidrome прервана; локальный вход сохранён без изменений.')"; return 1; }
+  export APP_MODE="full"
+  write_env_file "$APP_DIR/.env" "1" || { err "Failed to write .env"; return 1; }
   chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"
+
+  if ! grep -qE '^APP_MODE="full"$' "$APP_DIR/.env"; then
+    err "$(t 'APP_MODE="full" verification failed in .env; refusing to disable local auth!' 'Проверка APP_MODE="full" в .env не пройдена; отказ от отключения локальной авторизации!')"
+    return 1
+  fi
+  if ! check_navidrome_token "${NAVIDROME_URL:-http://127.0.0.1:4533}" "${ND_USER:-}" "${ND_TOKEN:-}" "${ND_SALT:-}"; then
+    err "$(t 'Navidrome admin token verification failed; refusing to disable local auth!' 'Проверка токена администратора Navidrome не пройдена; отказ от отключения локальной авторизации!')"
+    return 1
+  fi
+
   if [[ -n "$prev_local_admin" && -n "${ND_USER:-}" && "$prev_local_admin" != "$ND_USER" ]]; then
     log "$(t "Migrating storage & encrypted provider sessions: $prev_local_admin -> $ND_USER" "Перенос хранилища и перешифровка сессий провайдеров: $prev_local_admin -> $ND_USER")"
-    run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" - "$prev_local_admin" "$ND_USER" <<'PYMIG'
+    if ! run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" - "$prev_local_admin" "$ND_USER" <<'PYMIG'
 import json, sys
 from discovery_modules.local_auth import migrate_user_identity
 print(json.dumps(migrate_user_identity(sys.argv[1], sys.argv[2]), ensure_ascii=False))
 PYMIG
+    then
+      err "$(t 'Identity migration failed; refusing to disable local auth!' 'Перенос учётной записи не удался; отказ от отключения локальной авторизации!')"
+      return 1
+    fi
   fi
   run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -c "from discovery_modules.local_auth import disable_local_auth; disable_local_auth()"
   ok "$(t 'Built-in local authentication disabled; all local sessions revoked. Navidrome SSO is now active.' 'Встроенная локальная аутентификация отключена; все локальные сессии отозваны. Активен Navidrome SSO.')"

@@ -16,8 +16,10 @@ from typing import Any, Iterator
 
 from discovery_modules.config import DB_FILE, SCRIPT_DIR, STATE_DIR, env_float, env_int, env_str
 from discovery_modules.logger import log_msg
+from discovery_modules.logger import invalidate_user_map_cache
 from discovery_modules.security import (
     decrypt_secret,
+    decrypt_secret_detailed,
     decrypt_user_secret,
     encrypt_secret,
     encrypt_user_secret,
@@ -43,7 +45,6 @@ ERR_TERMINAL_JOB_STATUSES = (
     "partial_error",
     "done_partial_error",
     "done_scan_failed",
-    "awaiting_lossy_confirm",
     "cancelled",
     "expired",
     "interrupted",
@@ -368,6 +369,21 @@ def create_v3_schema(conn: sqlite3.Connection) -> None:
             started_at REAL NOT NULL DEFAULT 0.0,
             completed_at REAL NOT NULL DEFAULT 0.0
         );
+
+        CREATE TABLE IF NOT EXISTS web_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            auth_type TEXT NOT NULL DEFAULT 'navidrome',
+            auth_version INTEGER NOT NULL DEFAULT 1,
+            csrf_token_hash TEXT NOT NULL,
+            nd_token_enc TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL DEFAULT 0.0,
+            expires_at REAL NOT NULL DEFAULT 0.0,
+            last_seen_at REAL NOT NULL DEFAULT 0.0,
+            user_agent TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_web_sess_exp ON web_sessions(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_web_sess_user ON web_sessions(user_id);
         """
     )
     conn.execute(
@@ -386,8 +402,7 @@ def init_db() -> None:
     conn = get_conn()
     try:
         create_v3_schema(conn)
-        with contextlib.suppress(Exception):
-            ensure_master_key_sentinel(conn)
+        ensure_master_key_sentinel(conn)
     finally:
         conn.close()
 
@@ -445,9 +460,26 @@ def _decrypt_user_row(row: sqlite3.Row | dict) -> dict:
     d = dict(row)
     uid = str(d.get("user_id") or "")
     uname = str(d.get("username") or "")
-    d["lb_token"] = decrypt_user_secret(d.get("lb_token_enc") or "", uid, legacy_username=uname)
-    d["nd_token"] = decrypt_user_secret(d.get("nd_token_enc") or "", uid, legacy_username=uname)
-    d["nd_salt"] = decrypt_user_secret(d.get("nd_salt_enc") or "", uid, legacy_username=uname)
+    dec_errors: list[str] = []
+    for plain_k, enc_k in (("lb_token", "lb_token_enc"), ("nd_token", "nd_token_enc"), ("nd_salt", "nd_salt_enc")):
+        ct = str(d.get(enc_k) or "")
+        if not ct:
+            d[plain_k] = ""
+            d[f"{plain_k}_decrypt_status"] = "empty"
+            continue
+        if ct.startswith("u3enc:"):
+            val, st = decrypt_secret_detailed(ct, "", user_id=uid)
+        elif ct.startswith("uenc:") and uname:
+            val, st = decrypt_secret_detailed(ct, uname)
+        elif ct.startswith(("uenc:", "enc:")):
+            val, st = "", "unsupported_prefix"
+        else:
+            val, st = ct, "ok_legacy_plain"
+        d[plain_k] = val
+        d[f"{plain_k}_decrypt_status"] = st
+        if st not in ("ok", "ok_legacy_plain", "empty"):
+            dec_errors.append(f"{enc_k}:{st}")
+    d["secret_decrypt_errors"] = dec_errors
     d["quota_gb"] = float(d["quota_gb"]) if d.get("quota_gb") is not None else 5.0
     d["ui_lang"] = (d.get("ui_lang") or "").strip()
     d["ui_theme"] = (d.get("ui_theme") or "").strip()
@@ -532,6 +564,170 @@ def get_user(identifier: str) -> dict | None:
     return get_user_by_username(val)
 
 
+def is_user_background_allowed(
+    user_row: dict | None,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> bool:
+    """Checks whether a user is allowed to execute background jobs (SSO/local auth)."""
+    if not user_row:
+        return False
+    mode_raw = env_str("APP_MODE", "full").strip().lower()
+    if mode_raw in ("downloaders_only", "standalone", "downloaders"):
+        uid = str(user_row.get("user_id") or "").strip()
+        if not uid:
+            return False
+        own = conn is None
+        c = get_conn() if own else conn
+        try:
+            row = c.execute("SELECT 1 FROM local_auth WHERE user_id=?", (uid,)).fetchone()
+            return row is not None
+        finally:
+            if own:
+                c.close()
+    if bool(user_row.get("is_admin")):
+        return True
+    return bool(user_row.get("sso_enabled")) and not bool(user_row.get("sso_explicitly_blocked"))
+
+
+def is_profile_non_empty(user_id: str, *, conn: sqlite3.Connection | None = None) -> bool:
+    """Returns True if an unbound user_id already owns secrets, storage, playlists, jobs, or .enc files."""
+    uid = str(user_id or "").strip().lower()
+    if not is_valid_user_id(uid):
+        return False
+    own = conn is None
+    c = get_conn() if own else conn
+    try:
+        urow = c.execute(
+            "SELECT lb_user, lb_token_enc, nd_token_enc, nd_salt_enc FROM users WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+        if urow:
+            if any(str(urow[k] or "").strip() for k in ("lb_user", "lb_token_enc", "nd_token_enc", "nd_salt_enc")):
+                return True
+        st_row = c.execute(
+            "SELECT dirs_confirmed, music_root FROM user_storage WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+        if st_row and (int(st_row["dirs_confirmed"] or 0) == 1 or str(st_row["music_root"] or "").strip()):
+            return True
+        for tbl in ("playlist_state", "managed_files", "jobs_queue", "lb_warmup_jobs"):
+            try:
+                if c.execute(f"SELECT 1 FROM {tbl} WHERE user_id=? LIMIT 1", (uid,)).fetchone() is not None:
+                    return True
+            except sqlite3.Error:
+                continue
+    finally:
+        if own:
+            c.close()
+    udir = (STATE_DIR / "users" / f"id_{uid}")
+    if udir.is_dir():
+        for enc_f in udir.rglob("*.enc"):
+            if enc_f.is_file() and enc_f.stat().st_size > 0:
+                return True
+    return False
+
+
+def cancel_user_background_jobs(
+    identifier: str,
+    *,
+    reason: str = "SSO disabled by administrator",
+    job_types: tuple[str, ...] | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> dict:
+    """Cancels queued background tasks (and active/queued lb_warmup) for a user and returns report dict."""
+    now = time.time()
+    target_types = job_types or ("discovery_run", "weekly_sync", "provider_download")
+
+    def _run(c: sqlite3.Connection) -> dict:
+        uid = resolve_user_id(identifier, conn=c)
+        if not uid:
+            return {"jobs_queue_by_type": {}, "job_ids": [], "lb_warmup_ids": [], "lb_warmup_count": 0, "total": 0}
+        ph = ",".join("?" for _ in target_types)
+        rows = c.execute(
+            f"SELECT job_id, job_type FROM jobs_queue "
+            f"WHERE user_id=? AND job_type IN ({ph}) AND status IN ('queued', 'awaiting_lossy_confirm')",
+            (uid, *target_types),
+        ).fetchall()
+        by_type: dict[str, int] = {}
+        jids: list[str] = []
+        for r in rows:
+            jt = str(r["job_type"])
+            by_type[jt] = by_type.get(jt, 0) + 1
+            jids.append(str(r["job_id"]))
+        if jids:
+            jph = ",".join("?" for _ in jids)
+            c.execute(
+                f"UPDATE jobs_queue SET status='cancelled', cancel_requested=1, progress_stage='cancelled', "
+                f"error=?, finished_at=? WHERE job_id IN ({jph})",
+                (reason[:160], now, *jids),
+            )
+        w_ids: list[str] = []
+        try:
+            wrows = c.execute(
+                "SELECT job_id FROM lb_warmup_jobs WHERE user_id=? AND status IN ('queued', 'running')",
+                (uid,),
+            ).fetchall()
+            w_ids = [str(r["job_id"]) for r in wrows]
+            if w_ids:
+                wph = ",".join("?" for _ in w_ids)
+                c.execute(
+                    f"UPDATE lb_warmup_jobs SET status='cancelled', error=?, finished_at=? WHERE job_id IN ({wph})",
+                    (reason[:160], now, *w_ids),
+                )
+        except sqlite3.Error:
+            pass
+        return {
+            "jobs_queue_by_type": by_type,
+            "job_ids": jids,
+            "lb_warmup_ids": w_ids,
+            "lb_warmup_count": len(w_ids),
+            "total": len(jids) + len(w_ids),
+        }
+
+    if conn is not None:
+        return _run(conn)
+    with db_tx() as tx_conn:
+        return _run(tx_conn)
+
+
+def admin_bind_user_nd_identity(
+    identifier: str,
+    nd_instance_key: str,
+    nd_external_id: str,
+    *,
+    force: bool = False,
+) -> dict:
+    """Explicit admin binding of an unbound (or forced) user_id to (nd_instance_key, nd_external_id)."""
+    inst = str(nd_instance_key or "").strip()
+    ext = str(nd_external_id or "").strip()
+    if not (inst and ext):
+        raise ValueError("nd_instance_key and nd_external_id are required")
+    with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            raise ValueError("User not found")
+        row = conn.execute("SELECT user_id, username, nd_instance_key, nd_external_id FROM users WHERE user_id=?", (uid,)).fetchone()
+        if not row:
+            raise ValueError("User not found")
+        cur_ext = str(row["nd_external_id"] or "").strip()
+        cur_inst = str(row["nd_instance_key"] or "").strip()
+        if cur_ext and (cur_ext != ext or (cur_inst and cur_inst != inst)) and not force:
+            raise PermissionError(f"User already bound to a different Navidrome ID ({cur_ext})")
+        clash = conn.execute(
+            "SELECT user_id, username FROM users WHERE nd_instance_key=? AND nd_external_id=? AND user_id != ?",
+            (inst, ext, uid),
+        ).fetchone()
+        if clash is not None:
+            raise ValueError(f"Navidrome ID '{ext}' is already bound to '{clash['username']}' ({clash['user_id'][:8]})")
+        conn.execute(
+            "UPDATE users SET nd_instance_key=?, nd_external_id=?, auth_version=COALESCE(auth_version, 1) + 1 WHERE user_id=?",
+            (inst, ext, uid),
+        )
+        invalidate_user_map_cache()
+        return dict(conn.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone())
+
+
 def ensure_user(
     username: str,
     *,
@@ -539,6 +735,7 @@ def ensure_user(
     nd_instance_key: str = "",
     nd_external_id: str = "",
     allow_legacy_bind: bool = False,
+    allow_non_empty_bind: bool = False,
     is_admin: bool | None = None,
     sso_enabled: bool | None = None,
     sso_explicitly_blocked: bool | None = None,
@@ -620,6 +817,7 @@ def ensure_user(
                 "INSERT OR IGNORE INTO user_storage(user_id, updated_at) VALUES (?, ?)",
                 (new_uid, now),
             )
+            invalidate_user_map_cache()
             return dict(c.execute("SELECT * FROM users WHERE user_id=?", (new_uid,)).fetchone())
 
         uid = str(row["user_id"])
@@ -645,6 +843,9 @@ def ensure_user(
             if cur_ext and (cur_ext != ext_in or (cur_inst and cur_inst != inst_in)):
                 raise PermissionError("external_identity_mismatch")
             if not cur_ext:
+                eff_admin = bool(is_admin) if is_admin is not None else bool(row["is_admin"])
+                if not eff_admin and not allow_non_empty_bind and is_profile_non_empty(uid, conn=c):
+                    raise PermissionError("unbound_non_empty_profile_requires_admin")
                 updates.append("nd_instance_key=?")
                 params.append(inst_in)
                 updates.append("nd_external_id=?")
@@ -687,6 +888,8 @@ def ensure_user(
         if updates:
             params.append(uid)
             c.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id=?", params)
+            if "username=?" in updates:
+                invalidate_user_map_cache()
         c.execute("INSERT OR IGNORE INTO user_storage(user_id, updated_at) VALUES (?, ?)", (uid, now))
         return dict(c.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone())
 
@@ -1533,8 +1736,13 @@ def cleanup_old_jobs(retention_hours: int | None = None, max_history: int | None
                 (*terminal, keep_max),
             )
             deleted += cur_w2.rowcount or 0
-        conn.execute("DELETE FROM job_files WHERE job_id NOT IN (SELECT job_id FROM jobs_queue)")
+        conn.execute(
+            "DELETE FROM job_files "
+            "WHERE status NOT IN ('conflict', 'io_error') "
+            "AND job_id NOT IN (SELECT job_id FROM jobs_queue)"
+        )
         conn.execute("DELETE FROM revoked_tokens WHERE expires_at > 0 AND expires_at <= ?", (now,))
+        conn.execute("DELETE FROM web_sessions WHERE expires_at > 0 AND expires_at <= ?", (now,))
         conn.execute("DELETE FROM blacklist WHERE expires_at > 0 AND expires_at <= ?", (now,))
         conn.execute("DELETE FROM apple_isrc_cache WHERE expires_at > 0 AND expires_at <= ?", (now,))
     return deleted
@@ -1606,8 +1814,7 @@ def migrate_legacy_json_if_needed(
     init_db()
     if get_setting("legacy_migrated") != "1":
         set_setting("legacy_migrated", "1")
-    with contextlib.suppress(Exception):
-        ensure_master_key_sentinel()
+    ensure_master_key_sentinel()
     return {"repaired": [], "corrupted": [], "migrated": []}
 
 
@@ -2049,13 +2256,14 @@ def increment_user_auth_version(identifier: str, *, conn: sqlite3.Connection | N
         return _run(tx_conn)
 
 
-def revoke_bearer_token(raw_token: str, expires_at: float = 0.0) -> None:
-    """W03: caps attacker-controlled JWT exp to server REVOKED_TOKEN_MAX_DAYS."""
+def revoke_bearer_token(raw_token: str, expires_at: float = 0.0, *, verified: bool = False) -> None:
+    """W03: verified tokens stay revoked up to their real exp (cap 365d); unverified capped to REVOKED_TOKEN_MAX_DAYS."""
     tok = (raw_token or "").strip()
     if not tok:
         return
     now = time.time()
-    max_ttl = max(3600.0, float(env_int("REVOKED_TOKEN_MAX_DAYS", 7)) * 86400.0)
+    cap_days = env_int("REVOKED_VERIFIED_TOKEN_MAX_DAYS", 365) if verified else env_int("REVOKED_TOKEN_MAX_DAYS", 7)
+    max_ttl = max(3600.0, float(cap_days) * 86400.0)
     try:
         cand_exp = float(expires_at) if expires_at else 0.0
     except (TypeError, ValueError):
@@ -2068,6 +2276,159 @@ def revoke_bearer_token(raw_token: str, expires_at: float = 0.0) -> None:
             "INSERT OR REPLACE INTO revoked_tokens(token_hash, expires_at, revoked_at) VALUES (?, ?, ?)",
             (thash, exp, now),
         )
+
+
+def _hash_session_value(raw_val: str) -> str:
+    return hashlib.sha256((raw_val or "").encode("utf-8", errors="ignore")).hexdigest()
+
+
+def create_web_session(
+    identifier: str,
+    *,
+    auth_type: str = "navidrome",
+    nd_token: str = "",
+    user_agent: str = "",
+    ttl_sec: float | None = None,
+    max_expires_at: float = 0.0,
+    expected_auth_version: int | None = None,
+) -> tuple[str, str, float]:
+    """Creates an opaque server-side web session + CSRF token bound to immutable user_id."""
+    import secrets
+    now = time.time()
+    def_hours = env_int("LOCAL_SESSION_TTL_HOURS", 168) if auth_type == "local" else env_int("WEB_SESSION_TTL_HOURS", 168)
+    eff_ttl = max(300.0, float(ttl_sec) if ttl_sec is not None else float(def_hours) * 3600.0)
+    exp = now + eff_ttl
+    if max_expires_at and max_expires_at > now:
+        exp = min(exp, float(max_expires_at))
+    raw_sess = secrets.token_urlsafe(32)
+    raw_csrf = secrets.token_urlsafe(32)
+    s_hash = _hash_session_value(raw_sess)
+    c_hash = _hash_session_value(raw_csrf)
+    ua = (user_agent or "")[:200]
+    with db_tx() as conn:
+        uid = resolve_user_id(identifier, conn=conn)
+        if not uid:
+            raise PermissionError("User not found for web session.")
+        if auth_type == "local":
+            arow = conn.execute("SELECT auth_version FROM local_auth WHERE user_id=?", (uid,)).fetchone()
+            if not arow:
+                raise PermissionError("Local account not found.")
+            av = int(arow["auth_version"] or 1)
+            if expected_auth_version is not None and av != int(expected_auth_version):
+                raise PermissionError("Credentials were updated during sign-in; please retry.")
+            enc_nd = ""
+        else:
+            urow = conn.execute("SELECT auth_version FROM users WHERE user_id=?", (uid,)).fetchone()
+            if not urow:
+                raise PermissionError("User not found.")
+            av = int(urow["auth_version"] or 1)
+            if expected_auth_version is not None and av != int(expected_auth_version):
+                raise PermissionError("Account state changed during sign-in; please retry.")
+            enc_nd = encrypt_user_secret(nd_token, uid) if nd_token else ""
+        conn.execute("DELETE FROM web_sessions WHERE expires_at > 0 AND expires_at <= ?", (now,))
+        conn.execute(
+            """
+            INSERT INTO web_sessions(
+                token_hash, user_id, auth_type, auth_version, csrf_token_hash,
+                nd_token_enc, created_at, expires_at, last_seen_at, user_agent
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (s_hash, uid, auth_type, av, c_hash, enc_nd, now, exp, now, ua),
+        )
+    return raw_sess, raw_csrf, exp
+
+
+def verify_web_session(raw_token: str) -> dict | None:
+    """Verifies opaque session cookie, auth_version, and account eligibility."""
+    tok = (raw_token or "").strip()
+    if not tok or len(tok) > 256:
+        return None
+    s_hash = _hash_session_value(tok)
+    now = time.time()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT s.user_id, s.auth_type, s.auth_version AS sess_av, s.csrf_token_hash,
+                   s.nd_token_enc, s.expires_at, s.last_seen_at,
+                   u.username, u.is_admin, u.sso_enabled, u.sso_explicitly_blocked,
+                   u.auth_version AS user_av
+            FROM web_sessions s
+            JOIN users u ON u.user_id = s.user_id
+            WHERE s.token_hash=? AND s.expires_at > ?
+            """,
+            (s_hash, now),
+        ).fetchone()
+        if not row:
+            return None
+        uid = str(row["user_id"])
+        atype = str(row["auth_type"] or "navidrome")
+        must_change = False
+        is_admin = bool(row["is_admin"])
+        if atype == "local":
+            lrow = conn.execute(
+                "SELECT is_admin, must_change, auth_version FROM local_auth WHERE user_id=?",
+                (uid,),
+            ).fetchone()
+            if not lrow or int(lrow["auth_version"] or 1) != int(row["sess_av"] or 0):
+                return None
+            is_admin = bool(lrow["is_admin"])
+            must_change = bool(lrow["must_change"])
+            nd_tok = ""
+        else:
+            if int(row["user_av"] or 1) != int(row["sess_av"] or 0):
+                return None
+            if not is_admin and (bool(row["sso_explicitly_blocked"]) or not bool(row["sso_enabled"])):
+                return None
+            ct_nd = str(row["nd_token_enc"] or "")
+            nd_tok = decrypt_user_secret(ct_nd, uid) if ct_nd else ""
+            if ct_nd and not nd_tok:
+                return None
+        last_seen = float(row["last_seen_at"] or 0.0)
+    finally:
+        conn.close()
+    if (now - last_seen) >= 60.0:
+        with contextlib.suppress(Exception):
+            with db_tx() as wconn:
+                wconn.execute("UPDATE web_sessions SET last_seen_at=? WHERE token_hash=?", (now, s_hash))
+    return {
+        "user_id": uid,
+        "username": str(row["username"]),
+        "is_admin": is_admin,
+        "auth_type": atype,
+        "must_change": must_change,
+        "csrf_token_hash": str(row["csrf_token_hash"] or ""),
+        "nd_token": nd_tok,
+        "expires_at": float(row["expires_at"] or 0.0),
+    }
+
+
+def verify_web_session_csrf(raw_csrf: str, expected_hash: str) -> bool:
+    import secrets
+    tok = (raw_csrf or "").strip()
+    if not tok or not expected_hash or len(tok) > 256:
+        return False
+    return secrets.compare_digest(_hash_session_value(tok), str(expected_hash))
+
+
+def revoke_web_session(raw_token: str) -> None:
+    tok = (raw_token or "").strip()
+    if not tok:
+        return
+    with db_tx() as conn:
+        conn.execute("DELETE FROM web_sessions WHERE token_hash=?", (_hash_session_value(tok),))
+
+
+def revoke_all_web_sessions(identifier: str | None = None) -> int:
+    with db_tx() as conn:
+        if identifier:
+            uid = resolve_user_id(identifier, conn=conn)
+            if not uid:
+                return 0
+            cur = conn.execute("DELETE FROM web_sessions WHERE user_id=?", (uid,))
+        else:
+            cur = conn.execute("DELETE FROM web_sessions")
+        return int(cur.rowcount or 0)
 
 
 def is_bearer_token_revoked(raw_token: str) -> bool:

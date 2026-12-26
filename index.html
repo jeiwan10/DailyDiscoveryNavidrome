@@ -557,6 +557,31 @@
               </div>
             </form>
           </fieldset>
+          <fieldset id="admin-dedup-fieldset">
+            <legend><span data-i18n="sec_admin_dedup">Space Saving &amp; Cross-User Libraries</span> <button type="button" class="help-tip" data-tip="tip_dedup_settings" aria-label="?">?</button></legend>
+            <form id="adminDedupForm" method="post">
+              <div class="form-row">
+                <label data-i18n="lbl_dedup_cross">Use local files from other users' libraries when building recommendations?</label>
+                <input type="checkbox" id="dd-cross-en" name="dedup_cross_user" value="1" class="switch-input">
+              </div>
+              <div class="form-row" id="dd-space-saving-row">
+                <label data-i18n="lbl_dedup_links">Save disk space with shared links (instead of copying)?</label>
+                <input type="checkbox" id="dd-space-saving" name="space_saving_links" value="1" class="switch-input">
+              </div>
+              <div class="form-row" id="dd-mode-row">
+                <label for="dd-link-mode" data-i18n="lbl_dedup_mode">Link mode:</label>
+                <select id="dd-link-mode" name="mode" class="select-retro">
+                  <option value="hardlink" data-i18n="opt_dedup_hardlink">hardlink (same inode, any POSIX FS)</option>
+                  <option value="reflink" data-i18n="opt_dedup_reflink">reflink (CoW clone, Btrfs/XFS reflink)</option>
+                </select>
+              </div>
+              <div id="dd-fs-probe-info" class="status-meta" style="margin-bottom:6px;"></div>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_dedup">Save Space-Saving Settings</button>
+                <button type="button" class="btn-retro btn-tonal" data-action="dedup-probe-fs" data-i18n="btn_probe_fs">Re-check FS</button>
+              </div>
+            </form>
+          </fieldset>
           <fieldset>
             <legend data-i18n="sec_admin_nc_global">Global Server Nextcloud OCC</legend>
             <form id="globalNcForm" method="post">
@@ -579,6 +604,7 @@
               <div class="form-row full-only"><label data-i18n="lbl_adm_pl_artist">Max per artist (0=unlim):</label><input type="number" min="0" step="1" id="adm-pl-artist" name="pl_max_per_artist" class="input-retro" placeholder="default"></div>
               <div class="form-row full-only"><label data-i18n="lbl_adm_pl_local">Own library (%):</label><input type="number" min="0" max="100" step="1" id="adm-pl-local" name="pl_local_pct" class="input-retro" placeholder="default"></div>
               <div class="form-row"><label>music_root:</label><input type="text" id="adm-mr" name="music_root" class="input-retro"></div>
+              <div id="adm-nd-libs-hint" class="status-meta" style="margin-bottom:6px;"></div>
               <div class="form-row"><label>discovery_dir:</label><input type="text" id="adm-dd" name="discovery_dir" class="input-retro"></div>
               <div class="form-row"><label>various_dir:</label><input type="text" id="adm-vd" name="various_dir" class="input-retro"></div>
               <div class="form-row"><label>various_albums_dir:</label><input type="text" id="adm-vad" name="various_albums_dir" class="input-retro"></div>
@@ -891,6 +917,6 @@
 
   <div id="dd-toast-container" class="dd-toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=y8"></script>
+  <script src="./static/app.js?v=y10"></script>
 </body>
 </html>

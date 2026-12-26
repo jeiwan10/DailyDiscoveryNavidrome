@@ -41,7 +41,11 @@ def download_with_fallback(
         if not prov or not prov.is_available():
             log_debug(f"Provider {pname} unavailable; skipping", user=username)
             continue
-        status = prov.get_auth_status(username)
+        try:
+            status = prov.get_auth_status(username)
+        except Exception as exc:
+            log_msg(f"Provider {pname} auth status error ({exc}); skipping", level="WARN", user=username)
+            continue
         if not status.get("authenticated"):
             log_debug(f"Provider {pname} not authenticated for {username}; skipping", user=username)
             continue

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 import contextlib
 import errno
+import fcntl
+import json
 import os
+import stat
 import re
 import shlex
 import shutil
@@ -29,6 +32,291 @@ from discovery_modules.i18n import tr
 from discovery_modules.logger import log_debug, log_msg
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wave", ".alac", ".aiff", ".aif", ".ape", ".wv", ".tta", ".wma", ".mka", ".dsf", ".dff"}
+
+
+_FICLONE_IOCTL = 0x40049409  # Linux _IOW(0x94, 9, int)
+_REFLINK_MEM_CACHE: dict[tuple[str, int], dict] = {}
+_REFLINK_FAIL_PAIRS: set[tuple[int, int]] = set()
+
+
+def _probe_single_dir_reflink(target_dir: Path) -> dict:
+    """Runs a ~1ms Linux FICLONE ioctl probe on target_dir without leaving temp files."""
+    res = {"path": str(target_dir), "st_dev": 0, "supported": False, "reason": "missing"}
+    if not target_dir.is_dir():
+        return res
+    try:
+        st_info = os.stat(str(target_dir))
+        res["st_dev"] = int(st_info.st_dev)
+    except OSError as exc:
+        res["reason"] = f"stat_error:{exc.errno}"
+        return res
+
+    src_p = target_dir / f".dd_rf_src_{os.getpid()}_{os.urandom(3).hex()}"
+    dst_p = target_dir / f".dd_rf_dst_{os.getpid()}_{os.urandom(3).hex()}"
+    src_fd = -1
+    dst_fd = -1
+    try:
+        src_fd = os.open(str(src_p), os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.write(src_fd, b"dd-reflink-probe")
+        dst_fd = os.open(str(dst_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fcntl.ioctl(dst_fd, _FICLONE_IOCTL, src_fd)
+        res["supported"] = True
+        res["reason"] = "ok"
+    except OSError as exc:
+        if exc.errno in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
+            res["reason"] = "unsupported_fs"
+        elif exc.errno == errno.EXDEV:
+            res["reason"] = "cross_device"
+        elif exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            res["reason"] = "not_writable"
+        else:
+            res["reason"] = f"os_error:{exc.errno}"
+    finally:
+        if dst_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dst_fd)
+        if src_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(src_fd)
+        with contextlib.suppress(OSError):
+            dst_p.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            src_p.unlink(missing_ok=True)
+    return res
+
+
+def _confirmed_music_roots() -> list[Path]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT music_root FROM user_storage WHERE dirs_confirmed=1 AND music_root != ''"
+        ).fetchall()
+    finally:
+        conn.close()
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for r in rows:
+        raw = str(r["music_root"] or "").strip()
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.is_dir():
+            rp = str(p.resolve())
+            if rp not in seen:
+                seen.add(rp)
+                roots.append(Path(rp))
+    if not roots:
+        env_mr = env_str("MUSIC_ROOT", "")
+        if env_mr and Path(env_mr).is_dir():
+            roots.append(Path(env_mr).resolve())
+    return roots
+
+
+def probe_music_reflink_support(*, force: bool = False, extra_root: Path | None = None) -> dict:
+    """Checks FICLONE support cached by (resolved_path, st_dev) across confirmed music roots."""
+    from discovery_modules.db import get_setting, set_setting
+
+    roots = _confirmed_music_roots()
+    if extra_root is not None and extra_root.is_dir():
+        ep = extra_root.resolve()
+        if ep not in roots:
+            roots.append(ep)
+
+    persisted: dict = {}
+    if not force:
+        with contextlib.suppress(Exception):
+            raw_c = get_setting("dedup_reflink_probe_cache", "")
+            if raw_c:
+                persisted = json.loads(raw_c) if isinstance(json.loads(raw_c), dict) else {}
+
+    details: list[dict] = []
+    seen_devs: set[int] = set()
+    dirty = False
+    for rpath in roots:
+        try:
+            dev_id = int(os.stat(str(rpath)).st_dev)
+        except OSError as exc:
+            details.append({"path": str(rpath), "st_dev": 0, "supported": False, "reason": f"stat_error:{exc.errno}"})
+            continue
+        seen_devs.add(dev_id)
+        ckey_mem = (str(rpath), dev_id)
+        ckey_db = f"{rpath}::{dev_id}"
+        if not force and ckey_mem in _REFLINK_MEM_CACHE:
+            details.append(dict(_REFLINK_MEM_CACHE[ckey_mem]))
+            continue
+        if not force and ckey_db in persisted and isinstance(persisted[ckey_db], dict):
+            entry = dict(persisted[ckey_db])
+            _REFLINK_MEM_CACHE[ckey_mem] = entry
+            details.append(entry)
+            continue
+        probed = _probe_single_dir_reflink(rpath)
+        _REFLINK_MEM_CACHE[ckey_mem] = probed
+        persisted[ckey_db] = probed
+        details.append(probed)
+        dirty = True
+
+    if dirty or force:
+        with contextlib.suppress(Exception):
+            set_setting("dedup_reflink_probe_cache", json.dumps(persisted, ensure_ascii=False))
+        if force:
+            _REFLINK_FAIL_PAIRS.clear()
+
+    any_ok = any(bool(d.get("supported")) for d in details)
+    all_ok = bool(details) and all(bool(d.get("supported")) for d in details)
+    cross_dev = len(seen_devs) > 1
+    return {
+        "reflink_supported": all_ok if details else False,
+        "reflink_any_supported": any_ok,
+        "cross_device_roots": cross_dev,
+        "mounts": details,
+    }
+
+
+def get_dedup_settings(*, probe_fs: bool = False, force_probe: bool = False) -> dict:
+    """Returns effective cross-user dedup settings (DB overrides .env defaults)."""
+    from discovery_modules.db import get_setting
+
+    raw_en = get_setting("dedup_cross_user", "").strip()
+    if raw_en in ("0", "1"):
+        cross_en = (raw_en == "1")
+    else:
+        cross_en = env_bool("DEDUP_CROSS_USER", False)
+
+    raw_mode = get_setting("dedup_cross_user_mode", "").strip().lower()
+    if raw_mode not in ("copy", "hardlink", "reflink"):
+        raw_mode = env_str("DEDUP_CROSS_USER_MODE", "copy" if not cross_en else "hardlink").strip().lower()
+    if raw_mode not in ("copy", "hardlink", "reflink"):
+        raw_mode = "hardlink" if cross_en else "copy"
+
+    out = {
+        "dedup_cross_user": cross_en,
+        "mode": raw_mode,
+        "space_saving_links": raw_mode in ("hardlink", "reflink"),
+    }
+    if probe_fs:
+        out["fs_probe"] = probe_music_reflink_support(force=force_probe)
+    return out
+
+
+def set_dedup_settings(*, dedup_cross_user: bool, space_saving_links: bool, mode: str) -> dict:
+    """Validates and saves cross-user dedup & space-saving mode; rejects reflink if FS lacks FICLONE."""
+    from discovery_modules.db import db_tx, set_setting
+
+    eff_mode = (mode or "copy").strip().lower()
+    if not dedup_cross_user or not space_saving_links:
+        eff_mode = "copy"
+    if eff_mode not in ("copy", "hardlink", "reflink"):
+        raise ValueError("Invalid dedup mode (must be copy, hardlink, or reflink)")
+    if eff_mode == "reflink":
+        probe = probe_music_reflink_support(force=True)
+        if not probe.get("reflink_supported"):
+            bad = [f"{m['path']} ({m['reason']})" for m in probe.get("mounts", []) if not m.get("supported")]
+            raise ValueError(f"Filesystem does not support reflink (FICLONE): {', '.join(bad) or 'no confirmed music_root'}")
+    with db_tx() as conn:
+        set_setting("dedup_cross_user", "1" if dedup_cross_user else "0", conn=conn)
+        set_setting("dedup_cross_user_mode", eff_mode, conn=conn)
+    return get_dedup_settings(probe_fs=True, force_probe=False)
+
+
+def _try_reflink_copy(src: Path, dst: Path) -> tuple[bool, int]:
+    """Creates a CoW reflink via Linux FICLONE without following symlinks."""
+    src_fd = -1
+    dst_fd = -1
+    try:
+        src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        dst_fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        fcntl.ioctl(dst_fd, _FICLONE_IOCTL, src_fd)
+        return True, 0
+    except OSError as exc:
+        err_no = int(exc.errno or 0)
+        if dst_fd >= 0:
+            with contextlib.suppress(OSError):
+                dst.unlink(missing_ok=True)
+        return False, err_no
+    finally:
+        if dst_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dst_fd)
+        if src_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(src_fd)
+
+
+def _safe_copy_regular_nofollow(src: Path, dst: Path) -> None:
+    src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st_s = os.fstat(src_fd)
+        if not os.path.samestat(st_s, os.lstat(str(src))) or not stat.S_ISREG(st_s.st_mode):
+            raise OSError(errno.ELOOP, "Source must be a regular non-symlink file")
+        tmp_dst = dst.parent / f".dd_cp_{os.getpid()}_{os.urandom(3).hex()}{dst.suffix}"
+        dst_fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        try:
+            while True:
+                chunk = os.read(src_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                os.write(dst_fd, chunk)
+            os.fsync(dst_fd)
+        except BaseException:
+            os.close(dst_fd)
+            with contextlib.suppress(OSError):
+                tmp_dst.unlink(missing_ok=True)
+            raise
+        os.close(dst_fd)
+        try:
+            os.link(str(tmp_dst), str(dst))
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_dst.unlink(missing_ok=True)
+    finally:
+        os.close(src_fd)
+
+
+def discover_navidrome_user_libraries() -> dict[str, list[dict]]:
+    """Read-only lookup of per-user library mappings from navidrome.db (supports multi-library user_library table)."""
+    db_path_str = env_str("NAVIDROME_DB_PATH", "")
+    candidates = [Path(db_path_str)] if db_path_str else [
+        Path("/var/lib/navidrome/navidrome.db"),
+        Path("/opt/navidrome/navidrome.db"),
+    ]
+    out: dict[str, list[dict]] = {}
+    for db_path in candidates:
+        try:
+            if not db_path.is_file():
+                continue
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "library" not in tables:
+                    continue
+                if "user_library" in tables:
+                    rows = conn.execute(
+                        "SELECT ul.user_id, l.id, l.name, l.path "
+                        "FROM user_library ul JOIN library l ON l.id = ul.library_id "
+                        "ORDER BY l.id ASC"
+                    ).fetchall()
+                    for r in rows:
+                        if r["path"]:
+                            out.setdefault(str(r["user_id"]), []).append(
+                                {"id": r["id"], "name": r["name"], "path": r["path"]}
+                            )
+                else:
+                    all_libs = [
+                        {"id": r["id"], "name": r["name"], "path": r["path"]}
+                        for r in conn.execute("SELECT id, name, path FROM library ORDER BY id ASC").fetchall()
+                        if r["path"]
+                    ]
+                    if all_libs and "user" in tables:
+                        for ur in conn.execute("SELECT id FROM user").fetchall():
+                            out[str(ur["id"])] = list(all_libs)
+            finally:
+                conn.close()
+            if out:
+                return out
+        except Exception as exc:
+            log_debug(f"Could not read user libraries from navidrome.db ({db_path}): {exc}")
+    return out
 
 
 def discover_navidrome_libraries() -> list[dict]:
@@ -623,6 +911,8 @@ def confirm_and_setup_user_storage(
             )
         if nextcloud_enabled:
             invalidate_nc_url_cache()
+        with contextlib.suppress(Exception):
+            probe_music_reflink_support(force=False, extra_root=root_p)
         ok_msg = "Storage confirmed and configured (1775)."
         _report("done", 100, ok_msg)
         return True, ok_msg
@@ -664,6 +954,18 @@ def get_dir_size_bytes(
     return total
 
 
+def get_managed_discovery_usage_bytes(username: str, discovery_dir: Path) -> int:
+    """Returns logical byte usage of managed_files inside discovery_dir (matches enforce_user_quota)."""
+    if not discovery_dir or not discovery_dir.exists():
+        return 0
+    managed_rows = list_managed_files_fifo(username)
+    managed_set = {str(r["file_path"]) for r in managed_rows}
+    if not managed_set:
+        return 0
+    _, inode_size, _ = _scan_managed_scope_inodes(discovery_dir, managed_set)
+    return int(sum(inode_size.values()))
+
+
 def _scan_managed_scope_inodes(
     discovery_dir: Path,
     managed_paths: set[str],
@@ -689,7 +991,13 @@ def _scan_managed_scope_inodes(
     return inode_paths, inode_size, path_to_inode
 
 
-def verify_managed_file_identity(rec: dict | None, full_path: Path, username: str = "") -> tuple[bool, str]:
+def verify_managed_file_identity(
+    rec: dict | None,
+    full_path: Path,
+    username: str = "",
+    *,
+    persist_conflict: bool = True,
+) -> tuple[bool, str]:
     """F01: Verifies managed_files fingerprint before move/unlink; blocks conflicts & unverified legacy rows."""
     if not rec:
         return False, "not_in_managed_files"
@@ -719,9 +1027,11 @@ def verify_managed_file_identity(rec: dict | None, full_path: Path, username: st
         or (not c_sym and str(rec.get("sha256_prefix") or "") and c_sha != str(rec.get("sha256_prefix") or ""))
     )
     if mismatch:
-        mark_managed_file_status(full_path, "conflict")
+        if persist_conflict:
+            mark_managed_file_status(full_path, "conflict")
+        suffix_note = "marked identity_status=conflict" if persist_conflict else "dry-run: DB unchanged"
         log_msg(
-            f"[F01] Refusing action on replaced/modified managed file '{full_path.name}' (marked identity_status=conflict)",
+            f"[F01] Refusing action on replaced/modified managed file '{full_path.name}' ({suffix_note})",
             level="WARN",
             user=username,
         )
@@ -777,7 +1087,7 @@ def enforce_user_quota(
             if not fp.exists() and not fp.is_symlink() and not dry_run:
                 unregister_managed_file(fp)
             continue
-        ok_id, id_reason = verify_managed_file_identity(entry, fp, username)
+        ok_id, id_reason = verify_managed_file_identity(entry, fp, username, persist_conflict=not dry_run)
         if not ok_id:
             if id_reason == "missing" and not dry_run:
                 unregister_managed_file(fp)
@@ -851,24 +1161,29 @@ def find_and_link_from_global_index(
 ) -> Path | None:
     if not norm or not discovery_dir.exists():
         return None
-    allow_cross = env_bool("DEDUP_CROSS_USER", False)
+    dedup_cfg = get_dedup_settings(probe_fs=False)
+    allow_cross = bool(dedup_cfg["dedup_cross_user"])
+    link_mode = str(dedup_cfg["mode"])  # copy | hardlink | reflink
     mr_str = str(music_root.resolve()) if (music_root and music_root.exists()) else ""
+    if mr_str and not is_path_inside(discovery_dir, Path(mr_str)):
+        log_msg(tr("dd_path_guard", path=str(discovery_dir), reason="discovery_outside_music_root"), level="WARN", user=username)
+        return None
     conn = get_conn()
     try:
         uid = resolve_user_id(username, conn=conn)
         if allow_cross:
             rows = conn.execute(
-                "SELECT file_path, dev_id FROM global_library_index WHERE norm=?",
+                "SELECT file_path, dev_id, user_id, music_root FROM global_library_index WHERE norm=?",
                 (norm,),
             ).fetchall()
         elif mr_str:
             rows = conn.execute(
-                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND (user_id=? OR music_root=?)",
+                "SELECT file_path, dev_id, user_id, music_root FROM global_library_index WHERE norm=? AND user_id=? AND music_root=?",
                 (norm, uid, mr_str),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT file_path, dev_id FROM global_library_index WHERE norm=? AND user_id=?",
+                "SELECT file_path, dev_id, user_id, music_root FROM global_library_index WHERE norm=? AND user_id=?",
                 (norm, uid),
             ).fetchall()
     finally:
@@ -877,40 +1192,74 @@ def find_and_link_from_global_index(
     if not rows:
         return None
 
+    allowed_cross_roots = _confirmed_music_roots() if allow_cross else []
     target_dev = discovery_dir.stat().st_dev
+    disc_res = discovery_dir.resolve()
     for r in rows:
         src = Path(r["file_path"])
-        if not src.is_file() or not os.access(src, os.R_OK):
+        try:
+            lst = os.lstat(str(src))
+        except OSError:
             continue
-        if mr_str and not allow_cross and not is_path_inside(src, Path(mr_str)):
+        if not stat.S_ISREG(lst.st_mode) or not os.access(src, os.R_OK):
+            continue
+        if _is_forbidden_storage_dir(src.parent):
+            continue
+        src_res = src.resolve()
+        if mr_str and not allow_cross and not is_path_inside(src_res, Path(mr_str)):
+            continue
+        if allow_cross and allowed_cross_roots and not any(is_path_inside(src_res, rt) for rt in allowed_cross_roots):
             continue
         with contextlib.suppress(ValueError):
-            src.resolve().relative_to(discovery_dir.resolve())
+            src_res.relative_to(disc_res)
             continue
 
+        is_foreign = bool(uid and str(r["user_id"] or "") and str(r["user_id"]) != uid)
+        eff_mode = link_mode if (allow_cross and is_foreign) else ("reflink" if link_mode == "reflink" else "hardlink")
         dst = pick_free_target(discovery_dir, src)
-        src_dev = src.stat().st_dev
-        if src_dev == target_dev:
+        src_dev = int(lst.st_dev)
+
+        if eff_mode == "copy":
+            log_msg(tr("dedup_copy", name=src.name), user=username)
+            if not dry_run:
+                _safe_copy_regular_nofollow(src, dst)
+                register_managed_file(username, dst, norm, "dedup_copy")
+            return dst
+
+        if eff_mode == "reflink" and src_dev == target_dev and (src_dev, target_dev) not in _REFLINK_FAIL_PAIRS:
+            if dry_run:
+                log_msg(f"[DEDUP] Reflink (CoW) from library: {src.name}", user=username)
+                return dst
+            ok_rf, rf_err = _try_reflink_copy(src, dst)
+            if ok_rf:
+                log_msg(f"[DEDUP] Reflink (CoW) from library: {src.name}", user=username)
+                register_managed_file(username, dst, norm, "dedup_reflink")
+                return dst
+            _REFLINK_FAIL_PAIRS.add((src_dev, target_dev))
+            log_msg(f"[DEDUP] FICLONE reflink failed (errno={rf_err}) for {src.name}; falling back to copy", level="WARN", user=username)
+            _safe_copy_regular_nofollow(src, dst)
+            register_managed_file(username, dst, norm, "dedup_copy")
+            return dst
+
+        if eff_mode == "hardlink" and src_dev == target_dev:
             log_msg(tr("dedup_hardlink", name=src.name), user=username)
             if not dry_run:
                 os.link(src, dst)
                 register_managed_file(username, dst, norm, "dedup_hardlink")
             return dst
-        elif not nextcloud_enabled:
+
+        if not nextcloud_enabled and eff_mode == "hardlink":
             log_msg(tr("dedup_symlink", name=src.name), user=username)
             if not dry_run:
                 os.symlink(src, dst)
-                register_managed_file(username, dst, norm, "dedup_symlink", target_path=str(src.resolve()))
+                register_managed_file(username, dst, norm, "dedup_symlink", target_path=str(src_res))
             return dst
-        else:
-            log_msg(tr("dedup_copy", name=src.name), user=username)
-            if not dry_run:
-                shutil.copy2(src, dst)
-                with contextlib.suppress(OSError):
-                    if not dst.is_symlink() and dst.is_file():
-                        os.chmod(dst, 0o644)
-                register_managed_file(username, dst, norm, "dedup_copy")
-            return dst
+
+        log_msg(tr("dedup_copy", name=src.name), user=username)
+        if not dry_run:
+            _safe_copy_regular_nofollow(src, dst)
+            register_managed_file(username, dst, norm, "dedup_copy")
+        return dst
     return None
 
 

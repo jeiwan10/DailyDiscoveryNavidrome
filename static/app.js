@@ -338,7 +338,24 @@ const I18N = {
     zip_limits_saved: "Server ZIP limits saved.",
     zip_usage_lbl: "Current ZIP storage used:",
     yamdl_probe_missing: "⚠ ffprobe missing (strict lossless verification unavailable)",
-    yamdl_tag_missing: "⚠ ffmpeg missing (tracks saved without remux/tags)"
+    yamdl_tag_missing: "⚠ ffmpeg missing (tracks saved without remux/tags)",
+    logout_incomplete_warn: "Server logout could not be confirmed; your local browser token was removed, but the server session may remain active until expiry.",
+    sso_disable_confirm: "Disable SSO access for user '{user}'?\n\nWhat will happen:\n• Web access is blocked immediately (auth_version bumped, sessions, pairing tokens, and ZIP grants revoked).\n• Queued background tasks (discovery, weekly, downloads, warm-up) will be cancelled and background runs suspended.\n• Music files, folder settings, and encrypted downloader sessions (TIDAL/Yandex/Apple) are NOT deleted and remain intact if you re-enable SSO later.",
+    sso_disable_summary: "SSO disabled for '{user}': cancelled {total} queued task(s), revoked {pair} pairing token(s). Files and downloader sessions preserved.",
+    sec_admin_dedup: "Space Saving & Cross-User Libraries",
+    lbl_dedup_cross: "Use local files from other users' libraries when building recommendations?",
+    lbl_dedup_links: "Save disk space with shared links (instead of copying)?",
+    lbl_dedup_mode: "Link mode:",
+    opt_dedup_hardlink: "hardlink (same inode, any POSIX FS)",
+    opt_dedup_reflink: "reflink (CoW clone, Btrfs/XFS reflink)",
+    btn_save_dedup: "Save Space-Saving Settings",
+    btn_probe_fs: "Re-check FS",
+    dedup_saved: "Space-saving settings saved.",
+    dedup_fs_ok: "FS supports reflink (FICLONE).",
+    dedup_fs_no: "reflink disabled: filesystem does not support FICLONE.",
+    dedup_cross_dev_note: "Libraries are on different mounts — cross-mount tracks will use copy.",
+    dedup_copy_note: "Mode: copy (matching tracks from other libraries are copied independently).",
+    tip_dedup_settings: "• OFF (default): strictly isolated per user (user_id + music_root).\n• ON + links OFF → copy: finds matching tracks in other libraries and makes an independent copy.\n• ON + hardlink: 0 extra space on same FS; deleting/moving one copy never deletes the other, but in-place tag edits affect both users.\n• ON + reflink: 0 extra space via CoW (Btrfs / XFS with reflink=1 / bcachefs). Safe for Nextcloud and fully isolates in-place edits. Automatically disabled if FS lacks FICLONE."
   },
   ru: {
     title: "Daily Discovery – Веб-портал",
@@ -675,7 +692,24 @@ const I18N = {
     zip_limits_saved: "Серверные лимиты ZIP сохранены.",
     zip_usage_lbl: "Сейчас занято ZIP-архивами:",
     yamdl_probe_missing: "⚠ не найден ffprobe (строгая проверка потока недоступна)",
-    yamdl_tag_missing: "⚠ не найден ffmpeg (файлы сохраняются без тегов)"
+    yamdl_tag_missing: "⚠ не найден ffmpeg (файлы сохраняются без тегов)",
+    logout_incomplete_warn: "Не удалось подтвердить выход на сервере: токен из браузера удалён, но серверная сессия может действовать до истечения срока.",
+    sso_disable_confirm: "Отключить доступ SSO для пользователя «{user}»?\n\nЧто произойдёт:\n• Вход в веб-панель будет сразу заблокирован (auth_version увеличится, активные сессии, pairing-токены и ZIP-grants будут отозваны).\n• Задачи в очереди (плейлисты, weekly, загрузки, прогрев LB) будут отменены, фоновые запуски приостановятся.\n• Музыкальные файлы, настройки папок и зашифрованные авторизации загрузчиков (TIDAL/Яндекс/Apple) НЕ удаляются и сохранятся при повторном включении SSO.",
+    sso_disable_summary: "SSO отключён для «{user}»: отменено задач в очереди — {total}, отозвано pairing-токенов — {pair}. Файлы и авторизации загрузчиков сохранены.",
+    sec_admin_dedup: "Экономия места и чужие библиотеки",
+    lbl_dedup_cross: "Использовать локальные файлы чужих библиотек при подготовке плейлиста по рекомендации?",
+    lbl_dedup_links: "Экономить место (общие ссылки вместо копирования)?",
+    lbl_dedup_mode: "Режим ссылки:",
+    opt_dedup_hardlink: "hardlink (общий inode, любая POSIX ФС)",
+    opt_dedup_reflink: "reflink (CoW-клон, Btrfs/XFS reflink)",
+    btn_save_dedup: "Сохранить настройки экономии",
+    btn_probe_fs: "Проверить ФС заново",
+    dedup_saved: "Настройки экономии места сохранены.",
+    dedup_fs_ok: "ФС поддерживает reflink (FICLONE).",
+    dedup_fs_no: "reflink недоступен: ФС не поддерживает FICLONE.",
+    dedup_cross_dev_note: "Библиотеки на разных разделах — между дисками будет использоваться copy.",
+    dedup_copy_note: "Режим: copy (подходящие треки из чужих библиотек копируются независимо).",
+    tip_dedup_settings: "• ВЫКЛ (по умолчанию): строгая изоляция (user_id + music_root).\n• ВКЛ + ссылки ВЫКЛ → copy: ищет трек в чужих библиотеках и делает независимую копию.\n• ВКЛ + hardlink: 0 доп. места на одной ФС; удаление/перенос одной ссылки не трогает оригинал, но правка тегов «на месте» затронет оба файла.\n• ВКЛ + reflink: 0 доп. места через CoW (Btrfs / XFS с reflink=1 / bcachefs). Безопасен для Nextcloud и изолирует любые правки. Автоматически блокируется на неподходящих ФС."
   }
 };
 
@@ -732,21 +766,35 @@ const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
   } catch (e) {}
 })();
 
-function getNdToken() {
-  try {
-    return localStorage.getItem("token") || "";
-  } catch (e) {
-    return "";
+let cachedCsrfToken = "";
+
+// Purge legacy plaintext token from localStorage (migrated to HttpOnly cookie sessions).
+try { localStorage.removeItem("token"); } catch (e) {}
+
+function getCookie(name) {
+  const parts = String(document.cookie || "").split(";");
+  for (let i = 0; i < parts.length; i++) {
+    const kv = parts[i].trim();
+    const idx = kv.indexOf("=");
+    if (idx > 0 && kv.slice(0, idx) === name) {
+      return decodeURIComponent(kv.slice(idx + 1));
+    }
   }
+  return "";
+}
+
+function getCsrfToken() {
+  return getCookie("dd_csrf") || cachedCsrfToken || "";
 }
 
 function apiFetch(url, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
-  const tok = getNdToken();
-  if (tok) {
-    headers["X-ND-Token"] = tok;
+  const method = String(opts.method || "GET").toUpperCase();
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
   }
-  return fetch(url, Object.assign({}, opts, { headers }));
+  return fetch(url, Object.assign({}, opts, { headers, credentials: "same-origin" }));
 }
 
 function handleUnauthorized(res) {
@@ -1138,12 +1186,25 @@ function toggleWindow(id) {
 }
 
 async function logoutUser() {
+  let serverOk = false;
+  let errDetail = "";
   try {
-    await apiFetch("./api/auth/logout", { method: "POST" });
-  } catch (e) {}
+    const res = await apiFetch("./api/auth/logout", { method: "POST" });
+    serverOk = Boolean(res && res.ok);
+    if (!serverOk && res) {
+      const d = await res.json().catch(() => ({}));
+      errDetail = d.detail || `HTTP ${res.status}`;
+    }
+  } catch (e) {
+    errDetail = String(e && e.message ? e.message : e);
+  }
+  cachedCsrfToken = "";
   try {
     localStorage.removeItem("token");
   } catch (e) {}
+  if (!serverOk) {
+    showToast(t("logout_incomplete_warn") + (errDetail ? ` (${errDetail})` : ""), "warn", 9000);
+  }
   clearInterval(yadalPoll);
   clearInterval(yamdlPoll);
   clearInterval(gamdlPoll);
@@ -2543,6 +2604,7 @@ function renderAdminPrefetchStatus(pf) {
 }
 
 let cachedAdminJobs = [];
+let adminUsersByName = {};
 
 function syncAdminJobFilterOptions(jobs) {
   const uSel = document.getElementById("aj-filter-user");
@@ -2735,6 +2797,7 @@ async function loadAdminOverview() {
     const jrOk = document.getElementById("jr-ok-days"); if (jrOk && document.activeElement !== jrOk) jrOk.value = d.jobs_retention.ok_days;
     const jrErr = document.getElementById("jr-err-days"); if (jrErr && document.activeElement !== jrErr) jrErr.value = d.jobs_retention.err_days;
   }
+  if (d.dedup_settings) renderAdminDedupSettings(d.dedup_settings);
   const zuEl = document.getElementById("admin-zip-usage");
   if (zuEl && d.zip_usage) {
     zuEl.textContent = `${t("zip_usage_lbl")} ${d.zip_usage.used_mb} MB (${d.zip_usage.files} files)`;
@@ -2753,9 +2816,11 @@ async function loadAdminOverview() {
   document.getElementById("admin-disk-info").textContent =
     `Disk: ${d.disk.free_gb || "?"} GB free / ${d.disk.total_gb || "?"} GB total | MB Cache: ${d.mb_cache_count}`;
 
+  adminUsersByName = {};
   const usersWrap = document.getElementById("admin-users-wrap");
   const uTbl = buildAdminTable(["User", "SSO", "Active", "Dirs", "OCC", "Quota", "PL", "Status", "Root"]);
   (d.users || []).forEach((u) => {
+    adminUsersByName[String(u.username || "").toLowerCase()] = u;
     const st = u.storage || {};
     const tr = document.createElement("tr");
     tr.style.cursor = "pointer";
@@ -2821,6 +2886,29 @@ function fillAdminUser(u, st, occProfileNames = []) {
   const _pa = document.getElementById("adm-pl-artist"); if (_pa) _pa.value = _ps.max_per_artist ?? "";
   const _pl = document.getElementById("adm-pl-local"); if (_pl) _pl.value = _ps.local_pct ?? "";
   document.getElementById("adm-mr").value = st.music_root || "";
+  const ndLibsEl = document.getElementById("adm-nd-libs-hint");
+  if (ndLibsEl) {
+    ndLibsEl.replaceChildren();
+    const libs = Array.isArray(u.nd_libraries) ? u.nd_libraries : [];
+    if (libs.length) {
+      ndLibsEl.appendChild(document.createTextNode("Navidrome libraries: "));
+      libs.forEach((lb) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-retro btn-tonal";
+        btn.style.cssText = "padding:1px 6px;font-size:10px;margin:2px;";
+        btn.textContent = `${lb.name} (${lb.path})`;
+        btn.addEventListener("click", () => {
+          const base = String(lb.path || "").replace(/\/+$/, "");
+          document.getElementById("adm-mr").value = base;
+          if (!document.getElementById("adm-dd").value.trim()) document.getElementById("adm-dd").value = base + "/DailyDiscovery";
+          if (!document.getElementById("adm-vd").value.trim()) document.getElementById("adm-vd").value = base + "/Various";
+          if (!document.getElementById("adm-vad").value.trim()) document.getElementById("adm-vad").value = base + "/Various Albums";
+        });
+        ndLibsEl.appendChild(btn);
+      });
+    }
+  }
   document.getElementById("adm-dd").value = st.discovery_dir || "";
   document.getElementById("adm-vd").value = st.various_dir || "";
   document.getElementById("adm-vad").value = st.various_albums_dir || "";
@@ -2858,15 +2946,14 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
   errEl.textContent = "";
   const fd = new FormData(e.target);
   passEl.value = "";
-  const res = await fetch("./api/auth/login", { method: "POST", body: fd });
+  const res = await fetch("./api/auth/login", { method: "POST", body: fd, credentials: "same-origin" });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.token) {
+  if (!res.ok || !data.ok) {
     errEl.textContent = data.detail || t("login_failed");
     return;
   }
-  try {
-    localStorage.setItem("token", data.token);
-  } catch (_) {}
+  cachedCsrfToken = data.csrf_token || "";
+  try { localStorage.removeItem("token"); } catch (_) {}
   await checkAuthAndBoot();
 });
 
@@ -2907,8 +2994,8 @@ document.getElementById("localPwdForm")?.addEventListener("submit", async (e) =>
     showToast(d.detail || "Error", "err");
     return;
   }
-  if (d.token) {
-    try { localStorage.setItem("token", d.token); } catch (_) {}
+  if (d.csrf_token) {
+    cachedCsrfToken = d.csrf_token;
   }
   showToast(t("pwd_changed"), "ok");
   await checkAuthAndBoot();
@@ -3097,6 +3184,84 @@ document.getElementById("adminPlLimitsForm")?.addEventListener("submit", async (
   loadConfig({ preserveForms: true });
 });
 
+let lastDedupProbe = null;
+
+function syncDedupFormVisibility() {
+  const crossOn = Boolean(document.getElementById("dd-cross-en")?.checked);
+  const linksOn = Boolean(document.getElementById("dd-space-saving")?.checked);
+  const linkRow = document.getElementById("dd-space-saving-row");
+  const modeRow = document.getElementById("dd-mode-row");
+  const modeSel = document.getElementById("dd-link-mode");
+  if (linkRow) linkRow.style.display = crossOn ? "" : "none";
+  if (modeRow) modeRow.style.display = (crossOn && linksOn) ? "" : "none";
+  if (modeSel) {
+    const rfOpt = modeSel.querySelector('option[value="reflink"]');
+    const rfOk = Boolean(lastDedupProbe && lastDedupProbe.reflink_supported);
+    if (rfOpt) {
+      rfOpt.disabled = !rfOk;
+      if (!rfOk && modeSel.value === "reflink") modeSel.value = "hardlink";
+    }
+  }
+}
+
+function renderAdminDedupSettings(ds) {
+  if (!ds) return;
+  lastDedupProbe = ds.fs_probe || null;
+  const crossEl = document.getElementById("dd-cross-en");
+  const linksEl = document.getElementById("dd-space-saving");
+  const modeEl = document.getElementById("dd-link-mode");
+  const infoEl = document.getElementById("dd-fs-probe-info");
+  if (crossEl) crossEl.checked = Boolean(ds.dedup_cross_user);
+  if (linksEl) linksEl.checked = Boolean(ds.space_saving_links);
+  if (modeEl && (ds.mode === "hardlink" || ds.mode === "reflink")) modeEl.value = ds.mode;
+  syncDedupFormVisibility();
+  if (infoEl) {
+    const parts = [];
+    if (ds.dedup_cross_user && !ds.space_saving_links) parts.push(t("dedup_copy_note"));
+    if (lastDedupProbe) {
+      parts.push(lastDedupProbe.reflink_supported ? t("dedup_fs_ok") : t("dedup_fs_no"));
+      if (lastDedupProbe.cross_device_roots) parts.push(t("dedup_cross_dev_note"));
+      const mList = Array.isArray(lastDedupProbe.mounts) ? lastDedupProbe.mounts : [];
+      if (mList.length) parts.push(mList.map((m) => `${m.path}: ${m.supported ? "reflink OK" : m.reason}`).join(" • "));
+    }
+    infoEl.textContent = parts.join(" | ");
+  }
+}
+
+document.getElementById("dd-cross-en")?.addEventListener("change", syncDedupFormVisibility);
+document.getElementById("dd-space-saving")?.addEventListener("change", syncDedupFormVisibility);
+
+async function triggerAdminDedupProbe() {
+  const res = await apiFetch("./api/admin/dedup-settings/probe", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || "Probe failed", "err");
+    return;
+  }
+  renderAdminDedupSettings(d.dedup_settings);
+}
+
+document.getElementById("adminDedupForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData();
+  const crossOn = Boolean(document.getElementById("dd-cross-en")?.checked);
+  const linksOn = Boolean(document.getElementById("dd-space-saving")?.checked);
+  const modeVal = (crossOn && linksOn) ? (document.getElementById("dd-link-mode")?.value || "hardlink") : "copy";
+  fd.set("dedup_cross_user", crossOn ? "1" : "0");
+  fd.set("space_saving_links", (crossOn && linksOn) ? "1" : "0");
+  fd.set("mode", modeVal);
+  const res = await apiFetch("./api/admin/dedup-settings", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || "Error", "err");
+    return;
+  }
+  renderAdminDedupSettings(d.dedup_settings);
+  showToast(t("dedup_saved"), "ok");
+});
+
 document.getElementById("adminJobsRetentionForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   const res = await apiFetch("./api/admin/jobs-retention", { method: "POST", body: new FormData(e.target) });
@@ -3165,9 +3330,19 @@ document.getElementById("globalNcForm").addEventListener("submit", async (e) => 
 
 document.getElementById("adminUserForm").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const targetUser = (document.getElementById("adm-u")?.value || "").trim();
+  const prevUser = adminUsersByName[targetUser.toLowerCase()];
+  const ssoChecked = Boolean(document.getElementById("adm-sso")?.checked);
+  if (prevUser && prevUser.sso_enabled && !ssoChecked) {
+    const confirmed = await openUiConfirm(
+      t("sso_disable_confirm").replace("{user}", targetUser),
+      { danger: true },
+    );
+    if (!confirmed) return;
+  }
   if (document.getElementById("adm-nc").checked) prefillAdminUserNcIfChecked();
   const fd = new FormData(e.target);
-  if (!document.getElementById("adm-sso").checked) fd.set("sso_enabled", "0");
+  if (!ssoChecked) fd.set("sso_enabled", "0");
   if (!document.getElementById("adm-active").checked) fd.set("service_active", "0");
   if (!document.getElementById("adm-nc").checked) fd.set("nextcloud_enabled", "0");
   ["music_root", "discovery_dir", "various_dir", "various_albums_dir", "pl_total_tracks", "pl_max_per_artist", "pl_local_pct"].forEach((k) => {
@@ -3176,7 +3351,16 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
   const res = await apiFetch("./api/admin/user", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
-  showToast(data.ok ? "User updated" : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
+  if (res.ok && data.ok && data.sso_report) {
+    const sr = data.sso_report;
+    const msg = t("sso_disable_summary")
+      .replace("{user}", targetUser)
+      .replace("{total}", String(sr.total ?? 0))
+      .replace("{pair}", String(sr.revoked_pairing_tokens ?? 0));
+    showToast(msg, "warn", 7500);
+  } else {
+    showToast(data.ok ? "User updated" : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
+  }
   loadAdminOverview();
   loadConfig({ preserveForms: true });
 });
@@ -4000,6 +4184,7 @@ document.addEventListener("click", (e) => {
     case "debug-toggle": toggleDebugMode(); break;
     case "run-diag": runDiagnostics(); break;
     case "prefetch-run": triggerAdminPrefetchRun(); break;
+    case "dedup-probe-fs": triggerAdminDedupProbe(); break;
     case "copy-logs": copyLogs(); break;
     case "dl-logs": downloadLogs(); break;
     case "refresh-logs": refreshLogs(true); break;

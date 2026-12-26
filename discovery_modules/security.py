@@ -39,6 +39,68 @@ class MasterKeyMissingError(RuntimeError):
     """Raised when .master.key is missing/empty while encrypted state already exists."""
 
 
+class MasterKeyMismatchError(MasterKeyMissingError):
+    """Raised when .master.key does not match the encrypted database sentinel or secrets."""
+
+
+class SecretDecryptError(RuntimeError):
+    """Raised in strict decryption mode when a non-empty ciphertext cannot be decrypted."""
+
+
+_KEY_VERIFY_LOCK = threading.Lock()
+_VERIFIED_KEY_STATE: dict[str, object] = {"sig": None, "blocked": False, "reason": ""}
+
+
+def reset_master_key_verification() -> None:
+    """Clears cached sentinel verification state (used after offline key rotation or tests)."""
+    with _KEY_VERIFY_LOCK:
+        _VERIFIED_KEY_STATE["sig"] = None
+        _VERIFIED_KEY_STATE["blocked"] = False
+        _VERIFIED_KEY_STATE["reason"] = ""
+
+
+def _resolve_db_file() -> Path:
+    custom = (os.getenv("DB_FILE") or "").strip()
+    return Path(custom) if custom else DB_FILE
+
+
+def require_verified_master_key(
+    raw_key: bytes | None = None,
+    *,
+    db_file: Path | None = None,
+    key_file: Path | None = None,
+) -> None:
+    """Fail-closed guard blocking encryption/writes if .master.key does not match DB."""
+    eff_db = Path(db_file) if db_file is not None else _resolve_db_file()
+    eff_key = Path(key_file) if key_file is not None else get_master_key_file()
+    if raw_key is None:
+        if not eff_key.is_file():
+            raise MasterKeyMissingError(f"Master key file is missing ({eff_key}).")
+        raw_key = eff_key.read_bytes().strip()
+    if not raw_key:
+        raise MasterKeyMissingError(f"Master key file is empty ({eff_key}).")
+    key_sha = hashlib.sha256(raw_key).hexdigest()
+    sig = (str(eff_db.resolve()), str(eff_key.resolve()), key_sha)
+    with _KEY_VERIFY_LOCK:
+        if _VERIFIED_KEY_STATE["sig"] == sig:
+            if _VERIFIED_KEY_STATE["blocked"]:
+                raise MasterKeyMismatchError(str(_VERIFIED_KEY_STATE["reason"] or "master_key_mismatch"))
+            return
+    ok, status = verify_master_key_sentinel(db_file=eff_db, key_file=eff_key)
+    with _KEY_VERIFY_LOCK:
+        _VERIFIED_KEY_STATE["sig"] = sig
+        if not ok and status in ("mismatch", "corrupt_sentinel", "corrupt_key", "missing_key", "empty_key"):
+            msg = (
+                f"Master key verification failed (status={status}) for DB {eff_db}. "
+                "Writes are blocked to prevent corrupting secrets. Use an offline key rotation procedure."
+            )
+            _VERIFIED_KEY_STATE["blocked"] = True
+            _VERIFIED_KEY_STATE["reason"] = msg
+            raise MasterKeyMismatchError(msg)
+        _VERIFIED_KEY_STATE["blocked"] = False
+        _VERIFIED_KEY_STATE["reason"] = ""
+
+
 def is_valid_user_id(value: str) -> bool:
     return bool(_USER_ID_RE.fullmatch(str(value or "").strip()))
 
@@ -162,14 +224,27 @@ def _ensure_master_key(*, allow_create: bool = True) -> bytes:
 
 
 def ensure_master_key_sentinel(conn: sqlite3.Connection | None = None) -> str:
-    """Creates master_key_check sentinel in app_settings if missing; verifies if present."""
-    token = encrypt_secret(SENTINEL_PLAINTEXT, "")
+    """Verifies existing DB sentinel/samples before creating sentinel; fails closed on mismatch."""
+    eff_db = _resolve_db_file()
+    eff_key = get_master_key_file()
+    raw_key = _ensure_master_key()
+    key_sha = hashlib.sha256(raw_key).hexdigest()
+    sig = (str(eff_db.resolve()), str(eff_key.resolve()), key_sha)
+    try:
+        sys_fernet = Fernet(raw_key)
+    except Exception as exc:
+        with _KEY_VERIFY_LOCK:
+            _VERIFIED_KEY_STATE["sig"] = sig
+            _VERIFIED_KEY_STATE["blocked"] = True
+            _VERIFIED_KEY_STATE["reason"] = "corrupt_key"
+        raise MasterKeyMismatchError(f"Master key is corrupted ({eff_key}): {exc}")
+
     own_conn = conn is None
     eff_conn = conn
     if own_conn:
-        if not DB_FILE.is_file():
+        if not eff_db.is_file():
             return "db_missing"
-        eff_conn = sqlite3.connect(str(DB_FILE), timeout=15.0, isolation_level=None)
+        eff_conn = sqlite3.connect(str(eff_db), timeout=15.0, isolation_level=None)
     try:
         tables = {
             str(r[0])
@@ -181,18 +256,78 @@ def ensure_master_key_sentinel(conn: sqlite3.Connection | None = None) -> str:
             "SELECT value FROM app_settings WHERE key=?", (SENTINEL_SETTING_KEY,)
         ).fetchone()
         if row and str(row[0] or "").strip():
-            plain, status = decrypt_secret_detailed(str(row[0]).strip(), "")
-            if status == "ok" and plain == SENTINEL_PLAINTEXT:
+            val = str(row[0]).strip()
+            ok_s = False
+            status_s = "corrupt_sentinel"
+            if val.startswith("enc:"):
+                try:
+                    plain = sys_fernet.decrypt(val[4:].encode("ascii")).decode("utf-8")
+                    ok_s = (plain == SENTINEL_PLAINTEXT)
+                    status_s = "ok" if ok_s else "mismatch"
+                except (InvalidToken, ValueError):
+                    status_s = "mismatch"
+            if ok_s:
+                with _KEY_VERIFY_LOCK:
+                    _VERIFIED_KEY_STATE["sig"] = sig
+                    _VERIFIED_KEY_STATE["blocked"] = False
+                    _VERIFIED_KEY_STATE["reason"] = ""
                 return "ok"
-            raise MasterKeyMissingError(
-                f"Master key sentinel verification failed (status={status}). "
+            msg = (
+                f"Master key sentinel verification failed (status={status_s}). "
                 "Current .master.key does not match encrypted database."
             )
+            with _KEY_VERIFY_LOCK:
+                _VERIFIED_KEY_STATE["sig"] = sig
+                _VERIFIED_KEY_STATE["blocked"] = True
+                _VERIFIED_KEY_STATE["reason"] = msg
+            raise MasterKeyMismatchError(msg)
+
+        # Sentinel missing: verify any pre-existing encrypted samples BEFORE creating sentinel.
+        for sys_k in ("system_nd_token_enc", "system_nd_salt_enc"):
+            srow = eff_conn.execute("SELECT value FROM app_settings WHERE key=?", (sys_k,)).fetchone()
+            if srow and str(srow[0] or "").startswith("enc:"):
+                try:
+                    sys_fernet.decrypt(str(srow[0])[4:].encode("ascii")).decode("utf-8")
+                except (InvalidToken, ValueError):
+                    msg = f"Master key does not match existing {sys_k} in database."
+                    with _KEY_VERIFY_LOCK:
+                        _VERIFIED_KEY_STATE["sig"] = sig
+                        _VERIFIED_KEY_STATE["blocked"] = True
+                        _VERIFIED_KEY_STATE["reason"] = msg
+                    raise MasterKeyMismatchError(msg)
+        if "users" in tables:
+            ucols = {str(r[1]) for r in eff_conn.execute("PRAGMA table_info(users)").fetchall()}
+            has_uid = "user_id" in ucols
+            sel = "user_id, username, lb_token_enc, nd_token_enc, nd_salt_enc" if has_uid else "'' AS user_id, username, lb_token_enc, nd_token_enc, nd_salt_enc"
+            for urow in eff_conn.execute(f"SELECT {sel} FROM users").fetchall():
+                uid, uname = str(urow[0] or ""), str(urow[1] or "")
+                for ct in urow[2:]:
+                    cts = str(ct or "").strip()
+                    if not cts:
+                        continue
+                    try:
+                        if cts.startswith("u3enc:") and is_valid_user_id(uid):
+                            _derive_fernet(raw_key, f"uid:{uid}".encode("utf-8")).decrypt(cts[6:].encode("ascii"))
+                        elif cts.startswith("uenc:") and uname:
+                            _derive_fernet(raw_key, uname.encode("utf-8")).decrypt(cts[5:].encode("ascii"))
+                    except (InvalidToken, ValueError):
+                        msg = f"Master key does not match encrypted user secret in database (user={uname or uid})."
+                        with _KEY_VERIFY_LOCK:
+                            _VERIFIED_KEY_STATE["sig"] = sig
+                            _VERIFIED_KEY_STATE["blocked"] = True
+                            _VERIFIED_KEY_STATE["reason"] = msg
+                        raise MasterKeyMismatchError(msg)
+
+        token = f"enc:{sys_fernet.encrypt(SENTINEL_PLAINTEXT.encode('utf-8')).decode('ascii')}"
         eff_conn.execute(
             "INSERT INTO app_settings(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO NOTHING",
             (SENTINEL_SETTING_KEY, token),
         )
+        with _KEY_VERIFY_LOCK:
+            _VERIFIED_KEY_STATE["sig"] = sig
+            _VERIFIED_KEY_STATE["blocked"] = False
+            _VERIFIED_KEY_STATE["reason"] = ""
         return "created"
     finally:
         if own_conn and eff_conn is not None:
@@ -306,6 +441,7 @@ def encrypt_user_secret(plaintext: str, user_id: str) -> str:
     """v3 UUID-scoped encryption (prefix u3enc:, HKDF salt=b'uid:<user_id>')."""
     if not plaintext:
         return ""
+    require_verified_master_key()
     token = _get_fernet_v3(user_id).encrypt(plaintext.encode("utf-8"))
     return f"u3enc:{token.decode('ascii')}"
 
@@ -361,17 +497,29 @@ def decrypt_secret_detailed(
     return ciphertext, "ok_legacy_plain"
 
 
-def decrypt_user_secret(ciphertext: str, user_id: str, *, legacy_username: str = "") -> str:
-    """Decrypts u3enc: strictly using user_id; falls back to uenc: only if legacy_username provided."""
+def decrypt_user_secret(
+    ciphertext: str,
+    user_id: str,
+    *,
+    legacy_username: str = "",
+    strict: bool = False,
+) -> str:
+    """Decrypts u3enc: strictly using user_id; distinguishes empty vs error when strict=True."""
     if not ciphertext:
         return ""
     if ciphertext.startswith("u3enc:"):
-        val, _ = decrypt_secret_detailed(ciphertext, "", user_id=user_id)
+        val, st = decrypt_secret_detailed(ciphertext, "", user_id=user_id)
+        if strict and st not in ("ok", "empty"):
+            raise SecretDecryptError(f"Failed to decrypt u3enc secret for user_id={user_id} (status={st})")
         return val
     if ciphertext.startswith("uenc:") and legacy_username:
-        val, _ = decrypt_secret_detailed(ciphertext, legacy_username)
+        val, st = decrypt_secret_detailed(ciphertext, legacy_username)
+        if strict and st not in ("ok", "empty"):
+            raise SecretDecryptError(f"Failed to decrypt uenc secret for user={legacy_username} (status={st})")
         return val
     if ciphertext.startswith(("uenc:", "enc:")):
+        if strict:
+            raise SecretDecryptError("Unsupported or mismatched secret prefix for user decryption")
         return ""
     return ciphertext
 
@@ -379,6 +527,7 @@ def decrypt_user_secret(ciphertext: str, user_id: str, *, legacy_username: str =
 def encrypt_secret(plaintext: str, username: str = "") -> str:
     if not plaintext:
         return ""
+    require_verified_master_key()
     token = _get_fernet(username).encrypt(plaintext.encode("utf-8"))
     prefix = "uenc:" if username else "enc:"
     return f"{prefix}{token.decode('ascii')}"

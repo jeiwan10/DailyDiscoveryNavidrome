@@ -527,7 +527,7 @@ Every downloaded file across all providers passes `verify_audio_file()` (`ffprob
 - **Sanitized Subprocesses:** `build_sanitized_subprocess_env()` strips `ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN`, and `.env` exports; `build_sanitized_media_env()` strips proxies too for `ffmpeg`/`ffprobe`.
 - **Trusted OCC Commands:** `resolve_occ_cmd()` ignores legacy `user_storage.nc_occ_cmd` and uses only admin-configured global/preset commands validated by strict allowlist.
 - **Systemd Sandboxing:** `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `LockPersonality=true`, `NoNewPrivileges=true`, `CapabilityBoundingSet=`, `UMask=0027`, explicit `ReadWritePaths=`.
-- **Strict CSP Frontend:** `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Zero inline handlers, zero `innerHTML`. Deploy on a dedicated origin/subdomain due to `localStorage` trust boundary.
+- **Strict CSP & Cookie Sessions Frontend:** `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Zero inline handlers, zero `innerHTML`. Browser sessions use `HttpOnly; SameSite=Strict` cookies (`dd_session`) + `X-CSRF-Token` (`dd_csrf`); deploying on a dedicated origin/subdomain is still recommended for internet exposure.
 - **Readable & Isolated Logs (`logger.py` + `web_panel.py`):** `log_msg()` maintains a lightweight RO SQLite user map (`_USER_MAP_CACHE`, 10s TTL) and formats `[user:<username> (<uid[:8]>)]` (plus separate `"user"` & `"user_id"` fields in JSON) so admins see real usernames even on `[DL_RAW]` lines. `read_log_tail()` matches `(username_filter, user_id_filter)` across new, raw UUID, legacy, and JSON lines.
 - **Split Task History Auto-Cleanup (`cleanup_old_jobs()`):** terminal statuses are split into `OK_TERMINAL_JOB_STATUSES` (`done`, `downloaded`, `done_no_tracks`, `skipped_busy`, `skipped_lock_busy`, default `30` days) and `ERR_TERMINAL_JOB_STATUSES` (`error`, `partial_error`, `done_partial_error`, `done_scan_failed`, `awaiting_lossy_confirm`, `cancelled`, `expired`, `interrupted`, default `60` days), both minimum `10` days. Pruned every 60s in `dd-worker` (music files on disk are never touched).
 
@@ -582,7 +582,10 @@ The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 respon
 | `DEFAULT_USER_QUOTA_GB` | `5.0` | Default `DailyDiscovery` quota (`0` = unlimited) |
 | `TOTAL_TRACKS` / `MAX_PER_ARTIST` | `150` / `3` | Default playlist sizing |
 | `RETENTION_DAYS` | `30` | Unstarred track retention period |
-| `DEDUP_CROSS_USER` | `0` | `0` restricts dedup strictly to user's `user_id`/`music_root` |
+| `DEDUP_CROSS_USER` | `0` | `0` restricts dedup strictly to user's `user_id` AND `music_root`; `1` allows cross-user library reuse |
+| `DEDUP_CROSS_USER_MODE` | `copy` | Cross-user linking mode: `copy`, `hardlink`, or `reflink` (CoW `FICLONE`) |
+| `WEB_SESSION_TTL_HOURS` | `168` | Server-side `HttpOnly` web session TTL in full mode (hours) |
+| `REVOKED_VERIFIED_TOKEN_MAX_DAYS` | `365` | Maximum revocation retention period for verified Navidrome JWT tokens |
 | `CRON_SLEEP_MAX_SEC` | `129600` | Max random cron jitter (36 h) |
 | `LISTENBRAINZ_LIMIT` | `150` | CF recommendations fetched per query |
 | `MB_PREFETCH_INTERVAL_HOURS` | `12` | Full prefetch cycle interval (`1..168`) |
@@ -621,7 +624,10 @@ All protected endpoints require `X-ND-Token` or `Authorization: Bearer <token>`.
 | `/` | `GET` | Public | `index.html` |
 | `/static/{path}` | `GET` | Public | Static assets (`app.js`, `styles.css`, `footer_link.js`, `favicon.svg`) |
 | `/api/auth/login` | `POST` | Public | Rate-limited login; binds `(nd_instance_key, nd_external_id)` |
-| `/api/auth/logout` | `POST` | Authed | **W03/Z02**: verifies token in ND before revoking account grants; `Clear-Site-Data: "cookies"` + exact path delete |
+| `/api/auth/logout` | `POST` | Authed | **W03/A2**: deletes `web_sessions`, revokes verified ND token up to `exp` (cap 365d), clears `dd_session`/`dd_csrf`/`dd_zip_*` cookies |
+| `/api/admin/user/bind-nd-id` | `POST` | Admin | Explicitly binds an unbound user profile to `(nd_instance_key, nd_external_id)` |
+| `/api/admin/dedup-settings` | `POST` | Admin | Updates cross-user deduplication & space-saving settings (`copy`, `hardlink`, `reflink`) |
+| `/api/admin/dedup-settings/probe` | `POST` | Admin | Forces re-checking of `FICLONE` reflink support across confirmed music mounts |
 | `/api/auth/me` | `GET` | Authed | `{ok, username, is_admin, app_mode, app_version, must_change}` |
 | `/api/auth/change-password` | `POST` | User (Standalone) | Password update + revokes old sessions + issues fresh token |
 | `/api/config` | `GET` | Authed | Config, quotas, provider states, `provider_priority` (preserves `[]`), `playlist_params`, `playlist_schedule` |

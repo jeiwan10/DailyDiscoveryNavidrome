@@ -20,6 +20,7 @@ from discovery_modules.db import (
     get_mb_cache_bulk,
     get_mb_retry_queue,
     get_setting,
+    is_user_background_allowed,
     list_users,
     migrate_legacy_json_if_needed,
     put_mb_cache_entries,
@@ -267,7 +268,7 @@ def main() -> None:
 
         lb_pairs: list[tuple[str, str, str]] = []
         for u in list_users():
-            if u.get("service_active") and u.get("lb_user"):
+            if u.get("service_active") and u.get("lb_user") and is_user_background_allowed(u):
                 lb_pairs.append((u["username"], u["lb_user"], decrypt_user_secret(u.get("lb_token_enc") or "", u["user_id"], legacy_username=u["username"])))
         if not lb_pairs and env_str("LISTENBRAINZ_USER"):
             lb_pairs.append(("", env_str("LISTENBRAINZ_USER"), env_str("LISTENBRAINZ_TOKEN")))

@@ -428,7 +428,7 @@ def run_cancellable_media_cmd(
 def verify_audio_file(
     path: Path,
     *,
-    require_probe: bool = False,
+    require_probe: bool = True,
     cancel_event: threading.Event | None = None,
 ) -> tuple[bool, str]:
     """Verifies real audio stream via ffprobe (+ 0.25s ffmpeg decode check when available)."""

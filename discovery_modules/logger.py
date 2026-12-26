@@ -31,6 +31,14 @@ _USER_MAP_CACHE: dict = {"ts": 0.0, "by_uid": {}, "by_name": {}}
 _USER_MAP_TTL = 10.0
 
 
+def invalidate_user_map_cache() -> None:
+    """Clears cached username <-> user_id map after account creation or rename."""
+    with _USER_MAP_LOCK:
+        _USER_MAP_CACHE["ts"] = 0.0
+        _USER_MAP_CACHE["by_uid"] = {}
+        _USER_MAP_CACHE["by_name"] = {}
+
+
 def _resolve_log_user(raw_user: str) -> tuple[str, str]:
     """Returns (display_username, full_user_id) via lightweight RO SQLite cache."""
     val = str(raw_user or "").strip()
@@ -59,9 +67,8 @@ def _resolve_log_user(raw_user: str) -> tuple[str, str]:
             pass
         with _USER_MAP_LOCK:
             _USER_MAP_CACHE["ts"] = now
-            if by_uid:
-                _USER_MAP_CACHE["by_uid"] = by_uid
-                _USER_MAP_CACHE["by_name"] = by_name
+            _USER_MAP_CACHE["by_uid"] = by_uid
+            _USER_MAP_CACHE["by_name"] = by_name
 
     with _USER_MAP_LOCK:
         low = val.lower()

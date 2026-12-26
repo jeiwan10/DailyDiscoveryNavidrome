@@ -165,8 +165,9 @@ def _move_staged_audio_flat(
     cancel_event: threading.Event | None = None,
     username: str = "",
     rejected_out: list[str] | None = None,
+    moved_out: list[Path] | None = None,
 ) -> list[Path]:
-    """Verify and move audio files produced in staging into outdir atomically without colliding."""
+    """Verify and move audio files produced in staging into outdir atomically, recording immediately."""
     audio_files = [p for p in sorted(stage_dir.rglob("*")) if is_valid_audio_file(p)]
     moved: list[Path] = []
     for src in audio_files:
@@ -177,14 +178,17 @@ def _move_staged_audio_flat(
             break
         if not ok_v:
             if rejected_out is not None:
-                rejected_out.append(src.name)
+                rejected_out.append(f"{v_info}:{src.name}")
             log_msg(f"[gamdl] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
             continue
         stem = _clean_part(src.stem, "track")
         dst = move_file_unique_atomic(src, outdir, stem, src.suffix)
         if is_valid_audio_file(dst):
             ensure_media_permissions(dst)
-            moved.append(dst.resolve())
+            r_dst = dst.resolve()
+            moved.append(r_dst)
+            if moved_out is not None:
+                moved_out.append(r_dst)
     return moved
 
 
@@ -635,9 +639,10 @@ def start_api_auth(
         _GAMDL_API[username] = state
 
     def worker() -> None:
-        tmp_dir = _make_ram_tempdir("dd_gamdl_api_")
-        ap_tmp = tmp_dir / "apple-auth.json"
+        tmp_dir: Path | None = None
         try:
+            tmp_dir = _make_ram_tempdir("dd_gamdl_api_")
+            ap_tmp = tmp_dir / "apple-auth.json"
             # Reuse existing device identity (identity.json / store/adi.pb) unless reset requested
             # to avoid burning Apple's offline device authorization limit (failureType=3058).
             if not reset_device and enc_p.is_file() and enc_p.stat().st_size > 10:
@@ -738,7 +743,8 @@ def start_api_auth(
             _drain_queue(two_fa_q)
             state["active"] = False
             state["done"] = True
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     threading.Thread(target=worker, daemon=True, name=f"gamdl-auth-{os.getpid()}").start()
     time.sleep(0.25)
@@ -1420,7 +1426,10 @@ class GamdlProvider(BaseProvider):
             new_files = _move_staged_audio_flat(stage, outdir, username=username, rejected_out=rejected)
             if not new_files:
                 log_msg(f"[gamdl] Exited 0 but no valid audio file appeared for {query.artist} - {query.title}", level="WARN", user=username)
-                err_msg = "Audio stream verification failed" if rejected else "No audio file produced"
+                if any(r.startswith("ffprobe_missing:") for r in rejected):
+                    err_msg = "ffprobe binary is required for mandatory audio stream verification"
+                else:
+                    err_msg = "Audio stream verification failed" if rejected else "No audio file produced"
                 return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error=err_msg)
             d_min = env_float("GAMDL_DELAY_MIN_SEC", 2.0)
             d_max = env_float("GAMDL_DELAY_MAX_SEC", 6.0)
@@ -1495,14 +1504,15 @@ class GamdlProvider(BaseProvider):
             if use_flat_staging:
                 rejected_flat: list[str] = []
                 moved = _move_staged_audio_flat(
-                    stage, dest, cancel_event=cancel_event, username=username, rejected_out=rejected_flat
+                    stage, dest, cancel_event=cancel_event, username=username,
+                    rejected_out=rejected_flat, moved_out=created_files_out,
                 )
                 if cancel_event is not None and cancel_event.is_set():
                     return False, "cancelled"
                 if not moved:
+                    if any(r.startswith("ffprobe_missing:") for r in rejected_flat):
+                        return False, "ffprobe binary is required for mandatory audio stream verification"
                     return False, ("Downloaded files failed audio stream verification" if rejected_flat else "No audio files were downloaded")
-                if created_files_out is not None:
-                    created_files_out.extend(moved)
                 if rejected_flat:
                     return True, f"partial:{len(moved)}/{len(moved) + len(rejected_flat)}"
                 return True, "ok"
@@ -1512,6 +1522,7 @@ class GamdlProvider(BaseProvider):
                 return False, "No audio files were downloaded"
             final_audio_paths: list[Path] = []
             bad_cnt = 0
+            saw_probe_missing = False
             for src in staged_audio:
                 if cancel_event is not None and cancel_event.is_set():
                     return False, "cancelled"
@@ -1522,6 +1533,8 @@ class GamdlProvider(BaseProvider):
                     return False, "cancelled"
                 if not ok_v:
                     bad_cnt += 1
+                    if v_info == "ffprobe_missing":
+                        saw_probe_missing = True
                     log_msg(f"[gamdl] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
                     continue
                 rel = src.relative_to(stage)
@@ -1530,11 +1543,14 @@ class GamdlProvider(BaseProvider):
                 dst = move_file_unique_atomic(src, dest / safe_rel_dir, safe_stem, src.suffix)
                 ensure_media_permissions(dst)
                 if is_valid_audio_file(dst):
-                    final_audio_paths.append(dst.resolve())
+                    r_dst = dst.resolve()
+                    final_audio_paths.append(r_dst)
+                    if created_files_out is not None:
+                        created_files_out.append(r_dst)
             if not final_audio_paths:
+                if saw_probe_missing:
+                    return False, "ffprobe binary is required for mandatory audio stream verification"
                 return False, ("Downloaded files failed audio stream verification" if bad_cnt > 0 else "No audio files were downloaded")
-            if created_files_out is not None:
-                created_files_out.extend(final_audio_paths)
             if bad_cnt > 0:
                 return True, f"partial:{len(final_audio_paths)}/{len(final_audio_paths) + bad_cnt}"
             return True, "ok"
@@ -1580,7 +1596,15 @@ def start_pty_auth(username: str) -> dict:
         }
         _GAMDL_PTY[username] = state
 
-    tmp_dir = _make_ram_tempdir("dd_gamdl_auth_")
+    try:
+        tmp_dir = _make_ram_tempdir("dd_gamdl_auth_")
+    except Exception as exc:
+        with _GAMDL_LOCK:
+            if _GAMDL_PTY.get(username) is state and state["_gen"] == gen:
+                state["status"] = "done"
+                state["done"] = True
+                state["output"] = f"Failed to prepare ephemeral directory: {exc}"
+            return _snapshot_gamdl_pty(_GAMDL_PTY.get(username))
     ap_tmp = tmp_dir / "apple-auth.json"
     enc_p = _enc_auth_path(username)
     if enc_p.is_file() and enc_p.stat().st_size > 10:

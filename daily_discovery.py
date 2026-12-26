@@ -23,6 +23,7 @@ from discovery_modules.db import (
     get_system_nd_creds,
     get_user,
     get_user_storage,
+    is_user_background_allowed,
     list_managed_files_fifo,
     list_users,
     migrate_legacy_json_if_needed,
@@ -41,6 +42,7 @@ from discovery_modules.providers.base import normalize_dedup_text
 from discovery_modules.storage import (
     enforce_user_quota,
     find_and_link_from_global_index,
+    get_managed_discovery_usage_bytes,
     index_library_songs,
     run_nextcloud_scan_for_user,
     safe_handle_managed_file,
@@ -775,6 +777,7 @@ def sync_listenbrainz_weekly(
     run_deadline: float | None = None,
     no_download: bool = False,
     job_id: str = "",
+    status_out: dict | None = None,
 ) -> int:
     if not lb_user:
         log_msg(tr("lb_no_user"), level="WARN", user=username)
@@ -838,8 +841,11 @@ def sync_listenbrainz_weekly(
     max_dl = env_int("MAX_DOWNLOADS_PER_RUN", 20)
     max_fails = env_int("YADAL_MAX_FAILURES", 3)
 
+    quota_val_w = u_row.get("quota_gb")
+    quota_limit_w = int(max(0.0, float(quota_val_w)) * (1024 ** 3)) if (quota_val_w is not None and float(quota_val_w) > 0) else 0
     owned_map = owned_by_id if owned_by_id is not None else get_owned_playlists_by_id(creds)
     updated_slots = 0
+    total_api_errors = 0
     slot_items = list(latest_by_slot.items())
     for s_idx, (slot_name, pl) in enumerate(slot_items):
         if job_id:
@@ -927,6 +933,11 @@ def sync_listenbrainz_weekly(
                 ordered_items.append(("norm", norm_key))
                 continue
 
+            if quota_limit_w > 0 and not dry_run and get_managed_discovery_usage_bytes(username, discovery_dir) >= quota_limit_w:
+                log_msg(f"[QUOTA] Discovery quota reached ({float(quota_val_w):.2f} GB); stopping weekly downloads", level="WARN", user=username)
+                dl_halted = True
+                continue
+
             mbid = _extract_lb_track_mbid(trk)
             raw_isrcs = (cached_mb.get(mbid) or {}).get("isrcs") or []
             valid_isrcs = [str(c).strip().upper() for c in raw_isrcs if _ISRC_RE.fullmatch(str(c).strip().upper())]
@@ -969,7 +980,11 @@ def sync_listenbrainz_weekly(
             if resolved_sid and resolved_sid not in song_ids:
                 song_ids.append(resolved_sid)
 
-        if api_errors > 0 and not song_ids:
+        if api_errors > 0:
+            total_api_errors += api_errors
+            if status_out is not None:
+                status_out["partial_error"] = True
+                status_out["api_errors"] = total_api_errors
             log_msg(tr("weekly_api_partial", name=slot_name, errors=api_errors), level="WARN", user=username)
             continue
         if not song_ids:
@@ -983,6 +998,10 @@ def sync_listenbrainz_weekly(
                 continue
             if is_playlist_currently_playing(bound_id, active_now, creds):
                 log_msg(tr("pl_busy", name=slot_name), user=username)
+                continue
+            u_chk_w = get_user(username)
+            if not u_chk_w or not is_user_background_allowed(u_chk_w):
+                log_msg(f"Aborting weekly playlist update '{slot_name}': SSO/background access revoked", level="WARN", user=username)
                 continue
             target_pid = resolve_managed_playlist_id(username, slot_name, owned_map, creds, create_if_missing=True)
             pid = sync_playlist(slot_name, song_ids, existing_map, creds, playlist_id=target_pid)
@@ -1062,6 +1081,9 @@ def build_playlist_tracks(
         if a:
             pending_artists[a] = pending_artists.get(a, 0) + 1
 
+    id_meta: dict[str, tuple[str, str]] = {}
+    quota_val_b = user_obj.get("quota_gb")
+    quota_limit_b = int(max(0.0, float(quota_val_b)) * (1024 ** 3)) if (quota_val_b is not None and float(quota_val_b) > 0) else 0
     existing_ids: list[str] = []
     shuffled_local = list(local_pool)
     random.shuffle(shuffled_local)
@@ -1072,6 +1094,7 @@ def build_playlist_tracks(
             continue
         _commit(s["norm"], s["artist_norm"])
         existing_ids.append(s["id"])
+        id_meta[s["id"]] = (s["norm"], s["artist_norm"])
 
     new_ids: list[str] = []
     downloaded_recs: list[dict] = []
@@ -1102,6 +1125,7 @@ def build_playlist_tracks(
             if _can_take(a_norm):
                 _commit(norm, a_norm)
                 new_ids.append(matched_sid)
+                id_meta[matched_sid] = (norm, a_norm)
             continue
 
         if downloads_halted or norm in blacklist or not _can_take(a_norm):
@@ -1117,6 +1141,12 @@ def build_playlist_tracks(
             downloads_halted = True
             if not halt_logged:
                 log_msg(tr("breaker", fails=dl_counter["consecutive_failures"]), user=username)
+                halt_logged = True
+            continue
+        if quota_limit_b > 0 and not dry_run and discovery_dir.exists() and get_managed_discovery_usage_bytes(username, discovery_dir) >= quota_limit_b:
+            downloads_halted = True
+            if not halt_logged:
+                log_msg(f"[QUOTA] Discovery quota reached ({float(quota_val_b):.2f} GB); checking remaining recommendations locally", level="WARN", user=username)
                 halt_logged = True
             continue
 
@@ -1174,6 +1204,7 @@ def build_playlist_tracks(
             sid = refreshed_exact.get(drec["dedup_key"]) or refreshed_norm.get(drec["norm"])
             if sid and sid not in new_ids and sid not in existing_ids:
                 new_ids.append(sid)
+                id_meta[sid] = (drec["norm"], drec["artist_norm"])
                 _commit(drec["norm"], drec["artist_norm"])
             else:
                 log_debug(f"Downloaded/linked track pending Navidrome indexing (not committing artist slot): {drec['norm']}", user=username)
@@ -1188,21 +1219,29 @@ def build_playlist_tracks(
                 continue
             _commit(s["norm"], s["artist_norm"])
             existing_ids.append(s["id"])
+            id_meta[s["id"]] = (s["norm"], s["artist_norm"])
             added_extra += 1
         if added_extra > 0:
             log_msg(tr("extra_local", added=added_extra, cur=len(existing_ids) + len(new_ids), total=total), user=username)
 
-    # G03: Re-verify recommendation share ceiling on actual final length
+    # G03 / #11: Enforce recommendation share ceiling EVEN when existing_ids is empty (0 local -> 0 recs if max_rec_pct < 100)
     max_rec_pct = int((pl_eff.get("limits") or {}).get("max_rec_pct", 100)) if "limits" in pl_eff else int(resolve_effective_playlist_params(user_obj)["limits"]["max_rec_pct"])
-    if max_rec_pct < 100 and new_ids and existing_ids:
+    if max_rec_pct < 100 and new_ids:
         max_recs_final = (len(existing_ids) * max_rec_pct) // (100 - max_rec_pct)
         if len(new_ids) > max_recs_final:
             log_msg(f"Trimming recommendations {len(new_ids)} -> {max_recs_final} to respect max_rec_pct={max_rec_pct}%", level="WARN", user=username)
             new_ids = new_ids[:max_recs_final]
 
-    shared_picked_norms.update(confirmed_norms)
-    shared_artist_counts.clear()
-    shared_artist_counts.update(confirmed_artists)
+    # Commit ONLY final surviving song_ids into shared_* so trimmed entries never pollute cross-slot limits.
+    for final_sid in existing_ids + new_ids:
+        meta_pair = id_meta.get(final_sid)
+        if not meta_pair:
+            continue
+        f_norm, f_artist = meta_pair
+        if f_norm:
+            shared_picked_norms.add(f_norm)
+        if f_artist:
+            shared_artist_counts[f_artist] = shared_artist_counts.get(f_artist, 0) + 1
     combined_ids = existing_ids + new_ids
     random.shuffle(combined_ids)
     return combined_ids, downloaded_any
@@ -1264,6 +1303,9 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
     user_obj = get_user(username)
     if not user_obj or not user_obj.get("service_active"):
         return "skipped"
+    if not is_user_background_allowed(user_obj):
+        log_msg("Skipping discovery run: user SSO/background access is disabled", level="WARN", user=str(user_obj["username"]))
+        return "skipped"
     uid = str(user_obj["user_id"])
     username = str(user_obj["username"])
 
@@ -1296,7 +1338,8 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
             return "error"
 
         music_root = Path(storage["music_root"]) if dirs_ok else Path()
-        if dirs_ok and not weekly_only:
+        want_weekly_quota = bool(weekly_only and dirs_ok and user_obj.get("weekly_download_missing", 1) and not no_download)
+        if dirs_ok and (not weekly_only or want_weekly_quota):
             discovery_dir = Path(storage["discovery_dir"])
             active_abs_paths = {normalize_managed_path(music_root / p) for p in active_rel_paths}
             _report_progress(job_id, 15.0, "feedback", "Processing starred & expired tracks")
@@ -1355,8 +1398,10 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         run_deadline = time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60)
         dl_counter = {"count": 0, "consecutive_failures": 0}
 
+        weekly_partial_error = False
         if weekly_only or user_obj.get("weekly_playlists_enabled"):
             _report_progress(job_id, 45.0, "weekly", "Syncing ListenBrainz weekly playlists")
+            w_status: dict = {}
             w_updated = sync_listenbrainz_weekly(
                 username,
                 user_obj.get("lb_user") or "",
@@ -1374,8 +1419,13 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 run_deadline=run_deadline,
                 no_download=no_download,
                 job_id=job_id if weekly_only else "",
+                status_out=w_status,
             )
+            weekly_partial_error = bool(w_status.get("partial_error"))
             if weekly_only:
+                if weekly_partial_error:
+                    _report_progress(job_id, 100.0, "partial_error", f"Weekly sync skipped slot(s) due to API errors (updated={w_updated})")
+                    return "partial_error"
                 _report_progress(job_id, 100.0, "ok" if w_updated > 0 else "no_tracks", f"Weekly sync finished (updated={w_updated})")
                 return "ok" if w_updated > 0 else "no_tracks"
 
@@ -1427,6 +1477,10 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 updated_count += 1
                 continue
             try:
+                u_chk_d = get_user(uid)
+                if not u_chk_d or not u_chk_d.get("service_active") or not is_user_background_allowed(u_chk_d):
+                    log_msg(f"Aborting playlist update '{pl_name}': service paused or SSO access revoked", level="WARN", user=username)
+                    break
                 _report_progress(job_id, min(97.0, 50.0 + ((t_idx + 0.85) / total_targets) * 45.0), "syncing", f"Syncing {pl_name}")
                 target_pid = resolve_managed_playlist_id(username, pl_name, owned_by_id, creds, create_if_missing=True)
                 pid = sync_playlist(pl_name, track_ids, existing_map, creds, playlist_id=target_pid)
@@ -1442,7 +1496,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         if new_bl and not dry_run:
             add_blacklist(username, new_bl)
 
-        total_errors = sync_errors + api_errors
+        total_errors = sync_errors + api_errors + (1 if weekly_partial_error else 0)
         if updated_count > 0:
             res_status = "partial_error" if total_errors > 0 else "ok"
         elif total_errors > 0:
@@ -1535,7 +1589,7 @@ def main() -> None:
             any_error = False
             for u in list_users():
                 st = get_user_storage(u["user_id"])
-                if u.get("service_active") and st.get("dirs_confirmed"):
+                if u.get("service_active") and st.get("dirs_confirmed") and is_user_background_allowed(u):
                     try:
                         res_status = run_for_user(
                             u["user_id"],

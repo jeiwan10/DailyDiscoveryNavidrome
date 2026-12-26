@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from discovery_modules.config import env_str
-from discovery_modules.db import db_tx, get_conn, get_user, init_db, resolve_user_id
+from discovery_modules.db import db_tx, get_conn, get_user, init_db, is_user_background_allowed, resolve_user_id
 from discovery_modules.logger import log_msg
 from discovery_modules.providers.base import normalize_text, redact_secrets
 
@@ -319,7 +319,9 @@ def enqueue_warmup_job(username: str, source: str, items: list[dict]) -> dict:
     if src_clean not in _ALLOWED_WARMUP_SOURCES:
         src_clean = "text"
     u = get_user(username)
-    if not u or not u.get("lb_token"):
+    if not u or not is_user_background_allowed(u):
+        raise PermissionError("Account access is disabled.")
+    if not u.get("lb_token"):
         raise PermissionError("ListenBrainz token is required. Save it in your Profile first.")
     uid = str(u["user_id"])
     snap_name = str(u["username"])
@@ -536,6 +538,14 @@ def _warmup_loop() -> None:
             username = str(job["username"])
             try:
                 u = get_user(job_uid)
+                if not u or not is_user_background_allowed(u):
+                    with db_tx() as tx:
+                        tx.execute(
+                            "UPDATE lb_warmup_jobs SET status='cancelled', error=?, finished_at=? WHERE job_id=?",
+                            ("Account SSO/background access disabled", time.time(), job_id),
+                        )
+                    log_msg(f"[LB-WARMUP {job_id}] Cancelled: account SSO/background access disabled", level="WARN", user=username)
+                    continue
                 lb_token = (u.get("lb_token") or "") if u else ""
                 if not lb_token:
                     with db_tx() as tx:
@@ -577,6 +587,15 @@ def _warmup_loop() -> None:
 
                     if _is_cancelled(job_id):
                         log_msg(f"[LB-WARMUP {job_id}] Cancelled before submitting batch", user=username)
+                        break
+                    u_chk = get_user(job_uid)
+                    if not u_chk or not is_user_background_allowed(u_chk):
+                        with db_tx() as tx:
+                            tx.execute(
+                                "UPDATE lb_warmup_jobs SET status='cancelled', error=?, finished_at=? WHERE job_id=?",
+                                ("Account SSO/background access disabled", time.time(), job_id),
+                            )
+                        log_msg(f"[LB-WARMUP {job_id}] Cancelled mid-run: account SSO/background access disabled", level="WARN", user=username)
                         break
                     ok, wait_sec, err_msg = _submit_lb_batch(lb_token, payload_items)
                     last_label = f"{rows[-1]['artist']} - {rows[-1]['title']}"[:120]

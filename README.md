@@ -35,7 +35,7 @@
 
 Daily Discovery brings automated discovery playlists to your self-hosted Navidrome server:
 1. **Understands your taste:** Connects to **ListenBrainz** and uses Collaborative Filtering to discover tracks matching your listening habits.
-2. **Reuses what you already have:** If recommended songs exist in your library, they are instantly linked via hardlinks or symlinks without redownloading.
+2. **Reuses what you already have:** If recommended songs exist in your library, they are instantly reused via Copy-on-Write clones (`reflink`), hardlinks, symlinks, or independent copies without re-downloading.
 3. **Pulls missing recommendations:** Missing tracks are downloaded via authenticated lossless adapters (**TIDAL**, **Yandex Music**, **Apple Music**) directly into your `DailyDiscovery` directory.
 4. **Builds rotating playlists:** Automatically updates three rotating discovery slots (`Daily Discovery 1..3`) plus weekly playlists (`LB Weekly Exploration`, `LB Weekly Jams`).
 5. **Smart feedback loop:**
@@ -181,8 +181,9 @@ The **Admin** tab is available exclusively to administrators:
 - **Cache Prefetcher:**
   - `Full run interval`: Interval in hours (`1..168`, default 12h) between complete MusicBrainz cache prefetch cycles across all users.
   - `Run Now (--force)`: Triggers immediate non-blocking prefetch run.
+- **Space Saving & Cross-User Libraries:** Configure whether recommendations can reuse matching tracks from other users' libraries, with space-saving link options (Copy-on-Write `reflink` via Linux `FICLONE` on Btrfs/XFS, or `hardlink`, or independent `copy`) and live filesystem compatibility checking.
 - **Global Server Nextcloud OCC:** Set default system `occ` command and define named presets (e.g. `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
-- **Users, SSO, Quotas & Storage:** Manage user quotas, enable/disable SSO, and review individual disk usage.
+- **Users, SSO, Quotas & Storage:** Manage user quotas, enable/disable SSO with queued task auto-cancellation, review disk usage, and inspect bound Navidrome libraries.
 - **Jobs Tab & Task Auto-Cleanup:** Filter (by User, Type, Status), sort, safely stop active downloads, or delete terminal task records across all users (via Enter-confirmed UI modal), and configure separate retention days for successful (default 30d, min 10d) vs failed/cancelled tasks (default 60d, min 10d).
 - **Local Administrator (Downloaders-Only Mode):** Standalone mode operates as a single-admin appliance (Variant 2). To use multiple users and playlists, upgrade to Navidrome mode via `sudo bash install.sh --update --activate-navidrome`.
 
@@ -270,7 +271,7 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/ya
 
 Daily Discovery переносит привычный опыт персональных рекомендаций Spotify в ваш личный музыкальный сервер Navidrome:
 1. **Анализирует ваш вкус:** Подключается к **ListenBrainz** и на основе истории ваших прослушиваний строит персональные рекомендации через Collaborative Filtering.
-2. **Использует то, что уже есть:** Если рекомендованные треки уже есть в вашей локальной медиатеке, они мгновенно связываются хардлинками или симлинками без повторного скачивания.
+2. **Использует то, что уже есть:** Если рекомендованные треки уже есть в вашей медиатеке, они мгновенно связываются через CoW-клоны (`reflink`), хардлинки, симлинки или копируются без повторного скачивания из сети.
 3. **Скачивает недостающее:** Новые треки автоматически загружаются через авторизованные адаптеры (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) прямо в вашу папку `DailyDiscovery`.
 4. **Формирует ротируемые плейлисты:** Создаёт в Navidrome три сменяющих друг друга плейлиста (`Daily Discovery 1..3`) и еженедельные плейлисты (`LB Weekly Exploration`, `LB Weekly Jams`).
 5. **Поддерживает порядок в библиотеке (обратная связь):**
@@ -416,8 +417,9 @@ sudo bash install.sh --downloaders-only
 - **Автопополнение кэша MusicBrainz / ListenBrainz:**
   - `Интервал полного запуска`: Периодичность полного цикла прогрева кэша в часах (`1..168`, по умолчанию 12 ч).
   - `Запустить сейчас (--force)`: Немедленный фоновый запуск прогрева кэша.
+- **Экономия места и чужие библиотеки:** Управление повторным использованием треков из библиотек других пользователей (независимое `copy`, CoW-клоны `reflink` через `FICLONE` для Btrfs/XFS или `hardlink`) с проверкой поддержки файловой системой.
 - **Глобальный Nextcloud OCC сервера:** Основная команда `occ` и именованные пресеты (например `nc2=docker exec -u www-data nc2 php /var/www/html/occ`).
-- **Пользователи, SSO, квоты и папки:** Назначение квот, включение доступа SSO и мониторинг использования диска.
+- **Пользователи, SSO, квоты и папки:** Назначение квот, безопасное отключение SSO с автоотменой задач в очереди, мониторинг диска и просмотр привязанных библиотек Navidrome.
 - **Вкладка «Задачи» и автоочистка истории:** Просмотр, фильтрация (по пользователю, типу и статусу), сортировка, безопасная остановка и удаление завершённых задач всех пользователей (через UI-подтверждение с поддержкой `Enter`), а также настройка сроков автоочистки для успешных (по умолчанию 30 дн., мин. 10) и ошибочных задач (по умолчанию 60 дн., мин. 10).
 - **Локальный администратор (Режим «только загрузчики»):** Автономный режим рассчитан на одного администратора (Вариант 2). Для перехода на многопользовательский режим с плейлистами выполните `sudo bash install.sh --update --activate-navidrome`.
 

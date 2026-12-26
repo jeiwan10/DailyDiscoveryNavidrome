@@ -373,6 +373,7 @@ def _organize_yamdl_stage(
     cancel_event: threading.Event | None = None,
     username: str = "",
     rejected_out: list[str] | None = None,
+    moved_out: list[Path] | None = None,
 ) -> list[Path]:
     for junk in stage_dir.rglob("dl_logs.txt"):
         with contextlib.suppress(OSError):
@@ -391,7 +392,7 @@ def _organize_yamdl_stage(
             break
         if not ok_v:
             if rejected_out is not None:
-                rejected_out.append(src.name)
+                rejected_out.append(f"{v_info}:{src.name}")
             log_msg(f"[yamdl] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
             continue
         entries.append((src, _probe_tags(src, cancel_event=cancel_event)))
@@ -428,7 +429,10 @@ def _organize_yamdl_stage(
         dst = move_file_unique_atomic(src, dst_dir, base_stem, src.suffix)
         ensure_media_permissions(dst)
         if is_valid_audio_file(dst):
-            moved.append(dst.resolve())
+            r_dst = dst.resolve()
+            moved.append(r_dst)
+            if moved_out is not None:
+                moved_out.append(r_dst)
     return moved
 
 
@@ -664,7 +668,10 @@ class YamdlProvider(BaseProvider):
                 moved = _organize_yamdl_stage(stage, outdir, "various", username=username, rejected_out=rejected_cli)
                 if moved:
                     return DownloadResult(ok=True, provider=self.name, downloaded_files=moved)
-                last_err = "Audio stream verification failed" if rejected_cli else "No audio file produced"
+                if any(r.startswith("ffprobe_missing:") for r in rejected_cli):
+                    last_err = "ffprobe binary is required for mandatory audio stream verification"
+                else:
+                    last_err = "Audio stream verification failed" if rejected_cli else "No audio file produced"
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
 
@@ -781,13 +788,17 @@ class YamdlProvider(BaseProvider):
             if rc != 0:
                 return False, [], f"rc={rc}"
             rejected_s: list[str] = []
+            moved_cli: list[Path] = []
             moved = _organize_yamdl_stage(
                 stage, outdir, target_mode, folder_name=folder_name,
                 cancel_event=cancel_event, username=username, rejected_out=rejected_s,
+                moved_out=moved_cli,
             )
             if cancel_event is not None and cancel_event.is_set():
-                return False, [], "cancelled"
+                return False, moved_cli, "cancelled"
             if not moved:
+                if any(r.startswith("ffprobe_missing:") for r in rejected_s):
+                    return False, [], "ffprobe binary is required for mandatory audio stream verification"
                 return False, [], ("invalid_media" if rejected_s else "no_files")
             return True, moved, "ok"
         except OSError as exc:
@@ -824,6 +835,7 @@ class YamdlProvider(BaseProvider):
         bp_min = env_float("YAMDL_BATCH_PAUSE_MIN_SEC", 25.0)
         bp_max = env_float("YAMDL_BATCH_PAUSE_MAX_SEC", 55.0)
 
+        native_files_count = 0
         backend = env_str("YAMDL_BACKEND", "auto").strip().lower()
         if backend in ("auto", "native"):
             plugin = self._load_native_plugin()
@@ -855,14 +867,18 @@ class YamdlProvider(BaseProvider):
                     if "resume_from_idx" in sig_params:
                         plugin_kwargs["resume_from_idx"] = max(1, int(resume_from_idx))
                     ok_n, detail_n, files_n = plugin.download_url(**plugin_kwargs)
-                    if created_files_out is not None and files_n:
-                        created_files_out.extend(Path(p) for p in files_n)
+                    if files_n:
+                        native_files_count = len(files_n)
+                        if created_files_out is not None:
+                            created_files_out.extend(Path(p) for p in files_n)
                     det_s = str(detail_n or "")
                     if (
                         ok_n
                         or det_s == "cancelled"
                         or det_s.startswith("lossless_unavailable_confirm:")
                         or det_s.startswith("lossless_unavailable_all_skipped")
+                        or det_s.startswith("resumed_no_more_tracks")
+                        or (skip_non_lossless and det_s.startswith("lossless_unavailable"))
                         or "auth_error" in det_s
                     ):
                         return ok_n, detail_n
@@ -889,10 +905,18 @@ class YamdlProvider(BaseProvider):
             return ok_s, det_s
 
         total = len(track_urls)
+        start_idx = max(1, int(resume_from_idx), native_files_count + 1)
+        if start_idx > total:
+            return False, f"resumed_no_more_tracks (0/{total})"
         ok_count = 0
         fail_count = 0
-        log_msg(f"[yamdl] Paced track-by-track download started: {total} tracks (delay {d_min:.1f}-{d_max:.1f}s, batch {batch_sz})", user=username)
+        log_msg(
+            f"[yamdl] Paced track-by-track download started: {total} tracks (start_idx={start_idx}, delay {d_min:.1f}-{d_max:.1f}s, batch {batch_sz})",
+            user=username,
+        )
         for idx, turl in enumerate(track_urls, 1):
+            if idx < start_idx:
+                continue
             if cancel_event is not None and cancel_event.is_set():
                 log_msg(f"[yamdl] Cancelled at {idx - 1}/{total} (downloaded={ok_count}, failed={fail_count})", level="WARN", user=username)
                 return False, "cancelled"
@@ -913,6 +937,8 @@ class YamdlProvider(BaseProvider):
                     if sleep_interruptible(random.uniform(3.0, 8.0), cancel_event):
                         return False, "cancelled"
             if det_t == "cancelled":
+                if created_files_out is not None and moved_t:
+                    created_files_out.extend(moved_t)
                 return False, "cancelled"
             if ok_t:
                 ok_count += 1
