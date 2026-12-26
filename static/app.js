@@ -197,12 +197,14 @@ const I18N = {
     btn_logout: "Logout",
     btn_cancel: "Cancel",
     lbl_mine_only: "My logs",
-    lbl_autorefresh: "Auto",
+    lbl_autorefresh: "Auto (30m)",
     log_select_hint: "Selection and copying enabled",
     log_truncated_hint: "scan cap reached",
     log_copied: "Log copied.",
     log_copy_err: "Copy failed.",
-    log_interval: "Refresh: 2 sec",
+    log_interval: "Refresh: manual",
+    log_interval_auto_min: "Auto: {m}m left",
+    log_auto_expired: "Log auto-refresh turned off after 30 minutes.",
     log_empty: "(log is empty)",
     tb_main: "📁 Daily Discovery",
     tb_downloader: "⬇ Downloader",
@@ -355,6 +357,18 @@ const I18N = {
     dedup_fs_no: "reflink disabled: filesystem does not support FICLONE.",
     dedup_cross_dev_note: "Libraries are on different mounts — cross-mount tracks will use copy.",
     dedup_copy_note: "Mode: copy (matching tracks from other libraries are copied independently).",
+    sec_admin_proxy_policy: "Downloader Proxy Policy",
+    lbl_allow_priv_proxy: "Allow private/loopback/LAN proxies (SSRF risk):",
+    btn_save_proxy_policy: "Save Proxy Policy",
+    proxy_policy_saved: "Proxy policy saved.",
+    tip_admin_proxy_policy: "By default, private, loopback (127.0.0.1/localhost), and link-local (169.254.x.x) proxy targets are blocked to prevent SSRF.\nEnable only if trusted users need a local/LAN proxy (e.g. 127.0.0.1:1080 or 192.168.x.x).",
+    lbl_adm_nd_id: "Navidrome ID:",
+    ph_adm_nd_id: "External Navidrome user ID",
+    btn_adm_bind_nd: "Bind ID",
+    adm_nd_id_bound: "Navidrome ID bound to user:",
+    adm_nd_id_missing: "Enter Navidrome external user ID first.",
+    confirm_deactivate_svc: "Stop recommendations for your account? Music files will NOT be deleted.",
+    confirm_setup_storage: "Confirm creating/configuring DailyDiscovery, Various, Various Albums (1775)?",
     tip_dedup_settings: "• OFF (default): strictly isolated per user (user_id + music_root).\n• ON + links OFF → copy: finds matching tracks in other libraries and makes an independent copy.\n• ON + hardlink: 0 extra space on same FS; deleting/moving one copy never deletes the other, but in-place tag edits affect both users.\n• ON + reflink: 0 extra space via CoW (Btrfs / XFS with reflink=1 / bcachefs). Safe for Nextcloud and fully isolates in-place edits. Automatically disabled if FS lacks FICLONE."
   },
   ru: {
@@ -551,12 +565,14 @@ const I18N = {
     btn_logout: "Выход",
     btn_cancel: "Отмена",
     lbl_mine_only: "Мои логи",
-    lbl_autorefresh: "Авто",
+    lbl_autorefresh: "Авто (30 мин)",
     log_select_hint: "Выделение и копирование включены",
     log_truncated_hint: "достигнут лимит глубины скана",
     log_copied: "Лог скопирован.",
     log_copy_err: "Ошибка копирования.",
-    log_interval: "Обновление: 2 сек",
+    log_interval: "Обновление: вручную",
+    log_interval_auto_min: "Авто: ост. {m} мин",
+    log_auto_expired: "Автообновление лога отключено через 30 минут.",
     log_empty: "(лог пуст)",
     tb_main: "📁 Daily Discovery",
     tb_downloader: "⬇ Загрузчик",
@@ -709,6 +725,18 @@ const I18N = {
     dedup_fs_no: "reflink недоступен: ФС не поддерживает FICLONE.",
     dedup_cross_dev_note: "Библиотеки на разных разделах — между дисками будет использоваться copy.",
     dedup_copy_note: "Режим: copy (подходящие треки из чужих библиотек копируются независимо).",
+    sec_admin_proxy_policy: "Политика прокси загрузчиков",
+    lbl_allow_priv_proxy: "Разрешить локальные/приватные прокси (риск SSRF):",
+    btn_save_proxy_policy: "Сохранить политику прокси",
+    proxy_policy_saved: "Политика прокси сохранена.",
+    tip_admin_proxy_policy: "По умолчанию приватные, loopback (127.0.0.1/localhost) и link-local (169.254.x.x) адреса прокси запрещены для защиты от SSRF.\nВключайте только если доверенным пользователям нужен локальный/LAN прокси (например 127.0.0.1:1080).",
+    lbl_adm_nd_id: "Navidrome ID:",
+    ph_adm_nd_id: "Внешний ID пользователя Navidrome",
+    btn_adm_bind_nd: "Привязать ID",
+    adm_nd_id_bound: "Navidrome ID привязан к пользователю:",
+    adm_nd_id_missing: "Сначала введите внешний ID пользователя Navidrome.",
+    confirm_deactivate_svc: "Остановить рекомендации для вашего аккаунта? Музыкальные файлы НЕ будут удалены.",
+    confirm_setup_storage: "Подтвердить создание и настройку папок DailyDiscovery, Various, Various Albums (1775)?",
     tip_dedup_settings: "• ВЫКЛ (по умолчанию): строгая изоляция (user_id + music_root).\n• ВКЛ + ссылки ВЫКЛ → copy: ищет трек в чужих библиотеках и делает независимую копию.\n• ВКЛ + hardlink: 0 доп. места на одной ФС; удаление/перенос одной ссылки не трогает оригинал, но правка тегов «на месте» затронет оба файла.\n• ВКЛ + reflink: 0 доп. места через CoW (Btrfs / XFS с reflink=1 / bcachefs). Безопасен для Nextcloud и изолирует любые правки. Автоматически блокируется на неподходящих ФС."
   }
 };
@@ -1584,7 +1612,7 @@ async function activateUserService() {
 }
 
 async function deactivateUserService() {
-  if (!confirm("Stop recommendations for your account? Files will NOT be deleted.")) return;
+  if (!(await openUiConfirm(t("confirm_deactivate_svc"), { danger: true }))) return;
   const res = await apiFetch("./api/user/deactivate", { method: "POST" });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
@@ -1656,7 +1684,7 @@ async function cancelJob(jobId, deleteFiles = false) {
 }
 
 async function deleteJobFiles(jobId) {
-  if (!confirm(t("btn_delete_job_files") + "?")) return;
+  if (!(await openUiConfirm(t("btn_delete_job_files") + "?", { danger: true }))) return;
   const res = await apiFetch("./api/jobs/" + encodeURIComponent(jobId) + "/files/delete", { method: "POST" });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
@@ -1814,8 +1842,8 @@ function buildJobCard(job) {
     cancelRemBtn.type = "button";
     cancelRemBtn.className = "btn-retro btn-danger";
     cancelRemBtn.textContent = t("btn_cancel_remove");
-    cancelRemBtn.addEventListener("click", () => {
-      if (!confirm(t("lossy_cancel_confirm"))) return;
+    cancelRemBtn.addEventListener("click", async () => {
+      if (!(await openUiConfirm(t("lossy_cancel_confirm"), { danger: true }))) return;
       cancelAndRemoveJob(job.job_id);
     });
     actions.appendChild(cancelRemBtn);
@@ -1833,9 +1861,9 @@ function buildJobCard(job) {
     cancelBtn.type = "button";
     cancelBtn.className = "btn-retro btn-danger";
     cancelBtn.textContent = t("btn_cancel");
-    cancelBtn.addEventListener("click", () => {
+    cancelBtn.addEventListener("click", async () => {
       if (st === "running" && job.job_type === "provider_download") {
-        if (!confirm(t("cancel_keep_prompt"))) return;
+        if (!(await openUiConfirm(t("cancel_keep_prompt"), { danger: false }))) return;
         cancelJob(job.job_id, false);
       } else {
         cancelJob(job.job_id, false);
@@ -1847,8 +1875,8 @@ function buildJobCard(job) {
       cancelDelBtn.type = "button";
       cancelDelBtn.className = "btn-retro btn-danger";
       cancelDelBtn.textContent = t("btn_cancel_del");
-      cancelDelBtn.addEventListener("click", () => {
-        if (!confirm(t("cancel_delete_prompt"))) return;
+      cancelDelBtn.addEventListener("click", async () => {
+        if (!(await openUiConfirm(t("cancel_delete_prompt"), { danger: true }))) return;
         cancelJob(job.job_id, true);
       });
       actions.appendChild(cancelDelBtn);
@@ -2104,13 +2132,57 @@ async function startWarmupFavorites(source) {
 }
 
 // --- Logs & Poll Loop ---
+const AUTO_REFRESH_MAX_MS = 30 * 60 * 1000;
+let autoRefreshUntilTs = 0;
+let lastJobsPollTs = 0;
+
+function updateAutoRefreshLabel() {
+  const lbl = document.getElementById("log-interval-lbl");
+  const chk = document.getElementById("autoRefresh");
+  if (!lbl) return;
+  if (chk && chk.checked && autoRefreshUntilTs > Date.now()) {
+    const minsLeft = Math.max(1, Math.ceil((autoRefreshUntilTs - Date.now()) / 60000));
+    lbl.textContent = t("log_interval_auto_min").replace("{m}", String(minsLeft));
+  } else {
+    lbl.textContent = t("log_interval");
+  }
+}
+
+document.getElementById("autoRefresh")?.addEventListener("change", (ev) => {
+  if (ev.target && ev.target.checked) {
+    autoRefreshUntilTs = Date.now() + AUTO_REFRESH_MAX_MS;
+    updateAutoRefreshLabel();
+    refreshLogs(true);
+  } else {
+    autoRefreshUntilTs = 0;
+    updateAutoRefreshLabel();
+  }
+});
+
+function hasActiveJobs() {
+  return cachedAllJobs.some((j) => ["queued", "running", "downloading"].includes(String(j.status || "")));
+}
+
 async function refreshLogs(force = false) {
   if (!isAuthed) return;
+  if (!force && document.hidden) return;
   const autoRefreshEl = document.getElementById("autoRefresh");
-  if (!force && autoRefreshEl && !autoRefreshEl.checked) {
-    await pollUnifiedJobs();
+  if (autoRefreshEl && autoRefreshEl.checked && autoRefreshUntilTs > 0 && Date.now() >= autoRefreshUntilTs) {
+    autoRefreshEl.checked = false;
+    autoRefreshUntilTs = 0;
+    updateAutoRefreshLabel();
+    showToast(t("log_auto_expired"), "info");
+  }
+  if (!force && (!autoRefreshEl || !autoRefreshEl.checked)) {
+    const minGapMs = hasActiveJobs() ? 2000 : 10000;
+    if (Date.now() - lastJobsPollTs >= minGapMs) {
+      lastJobsPollTs = Date.now();
+      await pollUnifiedJobs();
+    }
     return;
   }
+  updateAutoRefreshLabel();
+  lastJobsPollTs = Date.now();
   try {
     const sel = window.getSelection();
     const pre = document.getElementById("logs");
@@ -2798,6 +2870,8 @@ async function loadAdminOverview() {
     const jrErr = document.getElementById("jr-err-days"); if (jrErr && document.activeElement !== jrErr) jrErr.value = d.jobs_retention.err_days;
   }
   if (d.dedup_settings) renderAdminDedupSettings(d.dedup_settings);
+  const ppEl = document.getElementById("adm-allow-priv-proxy");
+  if (ppEl) ppEl.checked = Boolean(d.yamdl_allow_private_proxy);
   const zuEl = document.getElementById("admin-zip-usage");
   if (zuEl && d.zip_usage) {
     zuEl.textContent = `${t("zip_usage_lbl")} ${d.zip_usage.used_mb} MB (${d.zip_usage.files} files)`;
@@ -2825,7 +2899,7 @@ async function loadAdminOverview() {
     const tr = document.createElement("tr");
     tr.style.cursor = "pointer";
     [
-      u.username + (u.is_admin ? " (A)" : ""),
+      u.username + (u.is_admin ? " (A)" : "") + (appMode !== "downloaders_only" && !u.nd_external_id ? " [unbound]" : ""),
       u.sso_enabled ? "ON" : "OFF",
       u.service_active ? "ON" : "OFF",
       st.dirs_confirmed ? "OK" : "NO",
@@ -2876,8 +2950,42 @@ function prefillAdminUserNcIfChecked() {
 
 document.getElementById("adm-nc").addEventListener("change", prefillAdminUserNcIfChecked);
 
+async function adminBindNavidromeId() {
+  const uname = (document.getElementById("adm-u")?.value || "").trim();
+  const ndId = (document.getElementById("adm-nd-id")?.value || "").trim();
+  if (!uname || !ndId) {
+    showToast(t("adm_nd_id_missing"), "warn");
+    return;
+  }
+  const fd = new FormData();
+  fd.append("username", uname);
+  fd.append("nd_external_id", ndId);
+  const res = await apiFetch("./api/admin/user/bind-nd-id", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || "Bind failed", "err");
+    return;
+  }
+  showToast(`${t("adm_nd_id_bound")} ${uname} (${ndId})`, "ok");
+  loadAdminOverview();
+}
+
 function fillAdminUser(u, st, occProfileNames = []) {
   document.getElementById("adm-u").value = u.username;
+  const bindRow = document.getElementById("adm-bind-nd-row");
+  const ndIdInp = document.getElementById("adm-nd-id");
+  const bindBtn = document.getElementById("btn-adm-bind-nd");
+  if (bindRow && ndIdInp && bindBtn) {
+    if (appMode === "downloaders_only") {
+      bindRow.style.display = "none";
+    } else {
+      bindRow.style.display = "";
+      ndIdInp.value = u.nd_external_id || "";
+      ndIdInp.readOnly = Boolean(u.nd_external_id);
+      bindBtn.style.display = u.nd_external_id ? "none" : "";
+    }
+  }
   document.getElementById("adm-sso").checked = Boolean(u.sso_enabled);
   document.getElementById("adm-active").checked = Boolean(u.service_active);
   document.getElementById("adm-quota").value = u.quota_gb;
@@ -3093,7 +3201,7 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
 
 document.getElementById("storageForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!confirm("Confirm creating/configuring DailyDiscovery, Various, Various Albums (1775)?")) return;
+  if (!(await openUiConfirm(t("confirm_setup_storage"), { danger: false }))) return;
   const ncChecked = document.getElementById("st-nc").checked;
   if (ncChecked) prefillNextcloudFieldsIfChecked();
   const fd = new FormData(e.target);
@@ -3241,6 +3349,20 @@ async function triggerAdminDedupProbe() {
   }
   renderAdminDedupSettings(d.dedup_settings);
 }
+
+document.getElementById("adminProxyPolicyForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.set("allow_private", document.getElementById("adm-allow-priv-proxy")?.checked ? "1" : "0");
+  const res = await apiFetch("./api/admin/proxy-policy", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || "Error", "err");
+    return;
+  }
+  showToast(t("proxy_policy_saved"), "ok");
+});
 
 document.getElementById("adminDedupForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -3517,6 +3639,16 @@ setInterval(updateClock, 1000);
 updateClock();
 checkAuthAndBoot();
 setInterval(() => refreshLogs(false), 2000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && isAuthed) {
+    lastJobsPollTs = Date.now();
+    pollUnifiedJobs();
+    const chk = document.getElementById("autoRefresh");
+    if (chk && chk.checked && autoRefreshUntilTs > Date.now()) {
+      refreshLogs(true);
+    }
+  }
+});
 
 // ==========================================================================
 // LOSSLESS -> LOSSY CONFIRMATION HELPERS
@@ -4185,6 +4317,7 @@ document.addEventListener("click", (e) => {
     case "run-diag": runDiagnostics(); break;
     case "prefetch-run": triggerAdminPrefetchRun(); break;
     case "dedup-probe-fs": triggerAdminDedupProbe(); break;
+    case "adm-bind-nd": adminBindNavidromeId(); break;
     case "copy-logs": copyLogs(); break;
     case "dl-logs": downloadLogs(); break;
     case "refresh-logs": refreshLogs(true); break;

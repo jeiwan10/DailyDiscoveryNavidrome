@@ -17,6 +17,7 @@ BACKUP_ENC_PASS=""
 ALLOW_PLAINTEXT_BACKUP=0
 ACTIVE_BACKUP_STAGE_DIR=""
 ACTIVE_BACKUP_OUT_FILE=""
+ACTIVE_RESTORE_TMP=""
 MAINT_LOCK_FILE="/var/lock/daily_discovery_maint.lock"
 MAINT_LOCK_FD=""
 APP_LOG_FILE="$LOGS_DIR/daily_discovery.log"
@@ -110,6 +111,9 @@ cleanup_tmp() {
   fi
   if [[ -n "${ACTIVE_BACKUP_OUT_FILE:-}" && -f "$ACTIVE_BACKUP_OUT_FILE" ]]; then
     rm -f "$ACTIVE_BACKUP_OUT_FILE" || true
+  fi
+  if [[ -n "${ACTIVE_RESTORE_TMP:-}" && -d "$ACTIVE_RESTORE_TMP" ]]; then
+    rm -rf "$ACTIVE_RESTORE_TMP" || true
   fi
   release_maint_lock
   if [[ -n "$TMP_FETCH_DIR" && -d "$TMP_FETCH_DIR" ]]; then rm -rf "$TMP_FETCH_DIR" || true; fi
@@ -239,7 +243,7 @@ ask_yn() {
 
 _is_allowed_env_key() {
   case "$1" in
-    APP_MODE|LOCAL_SESSION_TTL_HOURS|LOCAL_SCRYPT_N|UI_LANG|DD_REQUIRE_SHM|DD_MASTER_KEY_FILE|\
+    APP_MODE|WEB_SESSION_TTL_HOURS|LOCAL_SESSION_TTL_HOURS|LOCAL_SCRYPT_N|UI_LANG|DD_REQUIRE_SHM|DD_MASTER_KEY_FILE|\
     STATE_DIR|LOGS_DIR|LOG_FILE|DB_FILE|STATE_LOCK|MB_PREFETCH_LOCK|DD_MAINT_LOCK|\
     AUTH_CACHE_TTL_SEC|AWAITING_CONFIRM_TTL_HOURS|MAX_AWAITING_CONFIRM_PER_USER|\
     NAVIDROME_URL|NAVIDROME_PUBLIC_URL|NAVIDROME_DB_PATH|\
@@ -251,7 +255,7 @@ _is_allowed_env_key() {
     YADAL_BIN|YADAL_INSTALL_SOURCE|YADAL_RELEASE_TAG|YADAL_QUALITY|TIDAL_COUNTRY|\
     TIDAL_TOKEN|TIDAL_SESSION_FILES|YADAL_TIMEOUT_SEC|YADAL_URL_TIMEOUT_SEC|\
     YADAL_DELAY_MIN_SEC|YADAL_DELAY_MAX_SEC|YADAL_BATCH_SIZE|YADAL_BATCH_PAUSE_MIN_SEC|\
-    YADAL_BATCH_PAUSE_MAX_SEC|YAMDL_BIN|YAMDL_RELEASE_TAG|YAMDL_FORMAT|YAMDL_PROXY|\
+    YADAL_BATCH_PAUSE_MAX_SEC|YAMDL_BIN|YAMDL_RELEASE_TAG|YAMDL_FORMAT|YAMDL_PROXY|YAMDL_ALLOW_PRIVATE_PROXY|\
     YAMDL_BACKEND|YAMDL_NATIVE_PLUGIN|YAMDL_TRACK_TIMEOUT_SEC|YAMDL_URL_TIMEOUT_SEC|\
     YAMDL_DELAY_MIN_SEC|YAMDL_DELAY_MAX_SEC|YAMDL_BATCH_SIZE|YAMDL_BATCH_PAUSE_MIN_SEC|\
     YAMDL_BATCH_PAUSE_MAX_SEC|GAMDL_BIN|GAMDL_ENABLED|GAMDL_STOREFRONT|GAMDL_CODEC_PRIORITY|\
@@ -262,8 +266,8 @@ _is_allowed_env_key() {
     MUSIC_ROOT|DISCOVERY_DIR|VARIOUS_DIR|VARIOUS_ALBUMS_DIR|\
     NEXTCLOUD_ENABLED|NEXTCLOUD_PUBLIC_URL|NEXTCLOUD_OCC_CMD|NEXTCLOUD_USER|\
     NC_PATH_MUSIC|NC_PATH_DISCOVERY|NC_PATH_VARIOUS|NC_PATH_VARIOUS_ALBUMS|\
-    LOG_FORMAT|DEDUP_CROSS_USER|SUBSONIC_ALLOW_EMPTY_OWNER|\
-    ENABLE_OPENAPI_DOCS|MANAGED_ALLOW_LEGACY_UNVERIFIED|BLACKLIST_TTL_DAYS|REVOKED_TOKEN_MAX_DAYS)
+    LOG_FORMAT|DEDUP_CROSS_USER|DEDUP_CROSS_USER_MODE|SUBSONIC_ALLOW_EMPTY_OWNER|\
+    ENABLE_OPENAPI_DOCS|MANAGED_ALLOW_LEGACY_UNVERIFIED|BLACKLIST_TTL_DAYS|REVOKED_TOKEN_MAX_DAYS|REVOKED_VERIFIED_TOKEN_MAX_DAYS)
       return 0 ;;
     *)
       return 1 ;;
@@ -645,13 +649,14 @@ PY_MAN_EOF
   fi
 
   # Verify required archive entries BEFORE replacing/pruning previous backups!
+  # Avoid `grep -q` under `set -o pipefail`: early close causes SIGPIPE (141) on large archives.
   for req_ent in "./app/web_panel.py" "./app/daily_discovery.py" "./app/discovery_modules" "./manifest.json"; do
-    if ! printf "%s\n" "$toc_list" | grep -qE "^(${req_ent}|${req_ent#./})(/|$)"; then
+    if ! printf "%s\n" "$toc_list" | grep -E "^(${req_ent}|${req_ent#./})(/|$)" >/dev/null; then
       err "$(t "Backup archive verification failed (missing ${req_ent})!" "Проверка архива бэкапа не пройдена (отсутствует ${req_ent})!")"
       return 1
     fi
   done
-  if [[ "$has_db" -eq 1 ]] && ! printf "%s\n" "$toc_list" | grep -qE "^(\./)?db\.sqlite$"; then
+  if [[ "$has_db" -eq 1 ]] && ! printf "%s\n" "$toc_list" | grep -Fx -e "./db.sqlite" -e "db.sqlite" >/dev/null; then
     err "$(t 'Backup archive verification failed (missing db.sqlite)!' 'Проверка архива бэкапа не пройдена (отсутствует db.sqlite)!')"
     return 1
   fi
@@ -722,8 +727,9 @@ restore_from_snapshot() {
   local snap_ref="$1" snap_dir="$1" extract_tmp="" snap_ts=""
   if [[ -f "$snap_ref" ]]; then
     extract_tmp="$(mktemp -d "${BACKUP_SNAPSHOTS_DIR}/.restore_XXXXXX")"
+    ACTIVE_RESTORE_TMP="$extract_tmp"
     chmod 0700 "$extract_tmp"
-    trap 'trap - RETURN; [[ -n "${extract_tmp:-}" ]] && rm -rf "$extract_tmp" || true' RETURN
+    trap 'trap - RETURN; [[ -n "${extract_tmp:-}" ]] && rm -rf "$extract_tmp" || true; ACTIVE_RESTORE_TMP=""' RETURN
     if [[ "$snap_ref" == *.tar.gz.enc ]]; then
       local dec_pass="${BACKUP_ENC_PASS:-}"
       if [[ -z "$dec_pass" ]]; then
@@ -2436,12 +2442,14 @@ print_colored_nginx_box() {
 
 nginx_config_is_v2_current() {
   local cfg_file="$1"
-  [[ -f "$cfg_file" ]] || return 1
-  grep -qF "# --- Daily Discovery BEGIN (v2) ---" "$cfg_file" && \
-  grep -qF "footer_link.js" "$cfg_file" && \
-  grep -qF "Content-Security-Policy" "$cfg_file" && \
-  grep -qF 'proxy_set_header Accept-Encoding "";' "$cfg_file" && \
-  ! grep -qE '^[[:space:]]*sub_filter[[:space:]]+off[[:space:]]*;' "$cfg_file"
+  [[ -f "$cfg_file" && -f "$RATELIMIT_CONF" ]] || return 1
+  grep -F "# --- Daily Discovery BEGIN (v3) ---" "$cfg_file" >/dev/null && \
+  grep -F "burst=120" "$cfg_file" >/dev/null && \
+  grep -F "rate=300r/m" "$RATELIMIT_CONF" >/dev/null && \
+  grep -F "footer_link.js" "$cfg_file" >/dev/null && \
+  grep -F "Content-Security-Policy" "$cfg_file" >/dev/null && \
+  grep -F 'proxy_set_header Accept-Encoding "";' "$cfg_file" >/dev/null && \
+  ! grep -E '^[[:space:]]*sub_filter[[:space:]]+off[[:space:]]*;' "$cfg_file" >/dev/null
 }
 
 find_existing_dd_nginx_file() {
@@ -2463,7 +2471,7 @@ configure_nginx_flow() {
   local ratelimit_snippet
   ratelimit_snippet="$(cat <<'EOF'
 # /etc/nginx/conf.d/discovery-ratelimit.conf
-limit_req_zone $binary_remote_addr zone=discovery_auth:10m rate=120r/m;
+limit_req_zone $binary_remote_addr zone=discovery_auth:10m rate=300r/m;
 limit_req_zone $binary_remote_addr zone=discovery_login:10m rate=10r/m;
 limit_conn_zone $binary_remote_addr zone=discovery_conn:10m;
 EOF
@@ -2480,7 +2488,7 @@ EOF
 )"
   local snippet
   snippet="$(cat <<EOF
-# --- Daily Discovery BEGIN (v2) ---
+# --- Daily Discovery BEGIN (v3) ---
 location = /run/updatedailydiscovery/api/auth/login {
     client_max_body_size 64k;
     limit_req zone=discovery_login burst=5 nodelay;
@@ -2504,7 +2512,7 @@ location = /run/updatedailydiscovery/api/auth/login {
 
 location ^~ /run/updatedailydiscovery/ {
     client_max_body_size 20m;
-    limit_req zone=discovery_auth burst=60 nodelay;
+    limit_req zone=discovery_auth burst=120 nodelay;
     limit_conn discovery_conn 15;
     limit_req_status 429;
     add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
@@ -2533,7 +2541,7 @@ EOF
   local detected_ng=""
   detected_ng="$(find_existing_dd_nginx_file || true)"
   if [[ "$update_mode" -eq 1 && -n "$detected_ng" ]] && nginx_config_is_v2_current "$detected_ng"; then
-    ok "$(t "Nginx configuration ($detected_ng) is already up to date (v2 CSP + footer_link.js)." "Конфигурация Nginx ($detected_ng) уже актуальна (v2 CSP + footer_link.js).")"
+    ok "$(t "Nginx configuration ($detected_ng) is already up to date (v3 CSP + footer_link.js + rate=300r/m)." "Конфигурация Nginx ($detected_ng) уже актуальна (v3 CSP + footer_link.js + rate=300r/m).")"
     return 0
   fi
 

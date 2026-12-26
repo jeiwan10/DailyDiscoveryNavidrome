@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import contextlib
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -78,7 +80,64 @@ def _proxy_file(identifier: str) -> Path:
     return get_user_state_dir_by_id(_require_uid(identifier)) / "yamdl_proxy.enc"
 
 
-def validate_proxy_url(raw_proxy: str) -> tuple[bool, str]:
+def is_private_proxy_allowed() -> bool:
+    """Returns True only if admin explicitly allowed private/loopback proxies (default False)."""
+    from discovery_modules.db import get_setting
+    raw = get_setting("yamdl_allow_private_proxy", "").strip()
+    if raw in ("0", "1"):
+        return raw == "1"
+    return env_str("YAMDL_ALLOW_PRIVATE_PROXY", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def set_private_proxy_allowed(enabled: bool) -> bool:
+    from discovery_modules.db import set_setting
+    val = "1" if enabled else "0"
+    set_setting("yamdl_allow_private_proxy", val)
+    return bool(enabled)
+
+
+def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _check_proxy_host_ssrf(host: str, *, allow_private: bool) -> tuple[bool, str]:
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return False, "Proxy URL must include a valid host."
+    if allow_private:
+        return True, ""
+    if h in ("localhost", "localhost.localdomain") or h.endswith(".localhost"):
+        return False, "Loopback/local proxy hosts are forbidden by administrator policy."
+    try:
+        ip_lit = ipaddress.ip_address(h)
+        if _is_non_public_ip(ip_lit):
+            return False, "Private, loopback, or link-local proxy IP addresses are forbidden by administrator policy."
+        return True, ""
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return True, ""
+    for info in infos:
+        addr_s = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(addr_s.split("%", 1)[0])
+        except ValueError:
+            continue
+        if _is_non_public_ip(ip_obj):
+            return False, "Proxy hostname resolves to a private/loopback/link-local IP (forbidden by administrator policy)."
+    return True, ""
+
+
+def validate_proxy_url(raw_proxy: str, *, allow_private: bool | None = None) -> tuple[bool, str]:
     val = (raw_proxy or "").strip()
     if not val:
         return True, ""
@@ -96,6 +155,10 @@ def validate_proxy_url(raw_proxy: str) -> tuple[bool, str]:
         return False, "Proxy URL port is invalid."
     if port is not None and not (1 <= port <= 65535):
         return False, "Proxy URL port must be 1..65535."
+    eff_allow_priv = is_private_proxy_allowed() if allow_private is None else bool(allow_private)
+    ok_host, host_err = _check_proxy_host_ssrf(sp.hostname, allow_private=eff_allow_priv)
+    if not ok_host:
+        return False, host_err
     return True, ""
 
 
@@ -122,7 +185,10 @@ def get_user_proxy(identifier: str) -> str:
         if pf.is_file():
             val = read_encrypted_bytes_v3(pf, user_id=uid).decode("utf-8", errors="replace").strip()
             if val:
-                return val
+                ok_p, p_err = validate_proxy_url(val)
+                if ok_p:
+                    return val
+                log_msg(f"[yamdl] Ignoring user proxy blocked by policy ({mask_proxy_url(val)}): {p_err}", level="WARN", user=uid)
     return env_str("YAMDL_PROXY", "").strip()
 
 
@@ -678,10 +744,21 @@ class YamdlProvider(BaseProvider):
         log_msg(f"[yamdl] No valid audio file appeared for {query.artist} - {query.title} ({last_err})", level="WARN", user=username)
         return DownloadResult(ok=False, failed=True, not_found=False, provider=self.name, error=last_err)
 
+    _NATIVE_PLUGIN_CACHE: dict = {"sig": None, "mod": None}
+
     def _load_native_plugin(self):
         plugin_path = Path(env_str("YAMDL_NATIVE_PLUGIN", str(SCRIPT_DIR / "plugins" / "yamdl-native" / "yamdl_native.py")))
         if not plugin_path.is_file():
+            self._NATIVE_PLUGIN_CACHE["sig"] = None
+            self._NATIVE_PLUGIN_CACHE["mod"] = None
             return None
+        try:
+            st_p = plugin_path.stat()
+            sig = (str(plugin_path.resolve()), int(st_p.st_mtime_ns), int(st_p.st_size))
+        except OSError:
+            return None
+        if self._NATIVE_PLUGIN_CACHE["sig"] == sig:
+            return self._NATIVE_PLUGIN_CACHE["mod"]
         try:
             spec = importlib.util.spec_from_file_location("dd_yamdl_native_plugin", str(plugin_path))
             if not spec or not spec.loader:
@@ -690,11 +767,17 @@ class YamdlProvider(BaseProvider):
             spec.loader.exec_module(mod)
             if int(getattr(mod, "PLUGIN_API_VERSION", 0)) != 1:
                 log_msg(f"[yamdl_native] Incompatible PLUGIN_API_VERSION={getattr(mod, 'PLUGIN_API_VERSION', None)}; falling back to CLI", level="WARN")
+                self._NATIVE_PLUGIN_CACHE["sig"] = sig
+                self._NATIVE_PLUGIN_CACHE["mod"] = None
                 return None
             caps = mod.get_capabilities() if hasattr(mod, "get_capabilities") else {}
             if not isinstance(caps, dict) or not caps.get("ready", False):
                 log_msg(f"[yamdl_native] Plugin not ready ({caps.get('reason', 'unknown')}); falling back to CLI", level="WARN")
+                self._NATIVE_PLUGIN_CACHE["sig"] = sig
+                self._NATIVE_PLUGIN_CACHE["mod"] = None
                 return None
+            self._NATIVE_PLUGIN_CACHE["sig"] = sig
+            self._NATIVE_PLUGIN_CACHE["mod"] = mod
             return mod
         except Exception as exc:
             log_msg(f"[yamdl_native] Failed to load plugin: {exc}; falling back to CLI", level="WARN")
@@ -827,7 +910,9 @@ class YamdlProvider(BaseProvider):
             return False, "Yandex Music token not configured for this user"
         outdir.mkdir(parents=True, exist_ok=True)
         proxy = get_user_proxy(username)
-        fmt = "mp3" if allow_lossy else env_str("YAMDL_FORMAT", "flac")
+        base_fmt = env_str("YAMDL_FORMAT", "flac").strip().lower()
+        fmt = base_fmt
+        cli_fmts = ["mp3"] if base_fmt == "mp3" else (["flac", "mp3"] if allow_lossy else [base_fmt])
         track_timeout = env_int("YAMDL_TRACK_TIMEOUT_SEC", 120)
         d_min = env_float("YAMDL_DELAY_MIN_SEC", 2.5)
         d_max = env_float("YAMDL_DELAY_MAX_SEC", 7.0)
@@ -896,16 +981,20 @@ class YamdlProvider(BaseProvider):
         bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
         track_urls = self._resolve_collection_track_urls(url, token, username)
         if not track_urls:
-            ok_s, moved_s, det_s = self._download_single_url_cli(
-                bin_path, token, url, fmt, outdir, username, target_mode, folder_name,
-                proxy, env_int("YAMDL_URL_TIMEOUT_SEC", 900), job_id, cancel_event,
-            )
+            ok_s, moved_s, det_s = False, [], "no_files"
+            for try_fmt in cli_fmts:
+                ok_s, moved_s, det_s = self._download_single_url_cli(
+                    bin_path, token, url, try_fmt, outdir, username, target_mode, folder_name,
+                    proxy, env_int("YAMDL_URL_TIMEOUT_SEC", 900), job_id, cancel_event,
+                )
+                if ok_s or det_s == "cancelled":
+                    break
             if created_files_out is not None and moved_s:
                 created_files_out.extend(moved_s)
             return ok_s, det_s
 
         total = len(track_urls)
-        start_idx = max(1, int(resume_from_idx), native_files_count + 1)
+        start_idx = max(1, int(resume_from_idx) + native_files_count)
         if start_idx > total:
             return False, f"resumed_no_more_tracks (0/{total})"
         ok_count = 0
@@ -927,10 +1016,13 @@ class YamdlProvider(BaseProvider):
             moved_t: list[Path] = []
             det_t = ""
             for attempt in range(2):
-                ok_t, moved_t, det_t = self._download_single_url_cli(
-                    bin_path, token, turl, fmt, outdir, username, target_mode, folder_name,
-                    proxy, track_timeout, job_id, cancel_event,
-                )
+                for try_fmt in cli_fmts:
+                    ok_t, moved_t, det_t = self._download_single_url_cli(
+                        bin_path, token, turl, try_fmt, outdir, username, target_mode, folder_name,
+                        proxy, track_timeout, job_id, cancel_event,
+                    )
+                    if ok_t or det_t == "cancelled":
+                        break
                 if ok_t or det_t == "cancelled":
                     break
                 if attempt == 0:

@@ -30,6 +30,7 @@ from discovery_modules.db import (
 )
 from discovery_modules.i18n import tr
 from discovery_modules.logger import log_debug, log_msg
+from discovery_modules.providers.base import build_sanitized_subprocess_env
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wave", ".alac", ".aiff", ".aif", ".ape", ".wv", ".tta", ".wma", ".mka", ".dsf", ".dff"}
 
@@ -226,6 +227,8 @@ def _try_reflink_copy(src: Path, dst: Path) -> tuple[bool, int]:
         src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         dst_fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
         fcntl.ioctl(dst_fd, _FICLONE_IOCTL, src_fd)
+        with contextlib.suppress(OSError):
+            os.fchmod(dst_fd, 0o644)
         return True, 0
     except OSError as exc:
         err_no = int(exc.errno or 0)
@@ -255,7 +258,14 @@ def _safe_copy_regular_nofollow(src: Path, dst: Path) -> None:
                 chunk = os.read(src_fd, 1024 * 1024)
                 if not chunk:
                     break
-                os.write(dst_fd, chunk)
+                mv = memoryview(chunk)
+                while mv:
+                    written = os.write(dst_fd, mv)
+                    if written <= 0:
+                        raise OSError(errno.EIO, "Short write during file copy")
+                    mv = mv[written:]
+            with contextlib.suppress(OSError):
+                os.fchmod(dst_fd, 0o644)
             os.fsync(dst_fd)
         except BaseException:
             os.close(dst_fd)
@@ -264,7 +274,15 @@ def _safe_copy_regular_nofollow(src: Path, dst: Path) -> None:
             raise
         os.close(dst_fd)
         try:
-            os.link(str(tmp_dst), str(dst))
+            cand = dst
+            idx = 0
+            while True:
+                try:
+                    os.link(str(tmp_dst), str(cand))
+                    break
+                except FileExistsError:
+                    idx += 1
+                    cand = dst.parent / f"{dst.stem}_{idx}{dst.suffix}"
         finally:
             with contextlib.suppress(OSError):
                 tmp_dst.unlink(missing_ok=True)
@@ -508,8 +526,13 @@ def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
                 if idx + 1 >= len(tokens):
                     return False, "Missing user argument after -u/--user."
                 u_spec = tokens[idx + 1]
-                if not re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?", u_spec) or u_spec in ("0", "root") or u_spec.startswith(("0:", "root:")):
-                    return False, "Invalid container user for occ."
+                u_parts = u_spec.split(":", 1)
+                if (
+                    not re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?", u_spec)
+                    or u_parts[0] in ("0", "root")
+                    or (len(u_parts) == 2 and u_parts[1] in ("0", "root"))
+                ):
+                    return False, "Invalid container user/group for occ."
                 idx += 2
             elif opt in ("-i", "-T"):
                 idx += 1
@@ -647,7 +670,13 @@ def run_nextcloud_scan_for_user(storage: dict, rel_paths: list[str], tag: str = 
                 log_msg(f"Rejected invalid Nextcloud path '{rel}': {rel_err}", level="ERROR", user=username)
                 ok_all = False
                 continue
-            proc = subprocess.run(base_cmd + ["files:scan", f"--path={rel}"], capture_output=True, text=True, timeout=600)
+            proc = subprocess.run(
+                base_cmd + ["files:scan", f"--path={rel}"],
+                env=build_sanitized_subprocess_env(),
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
             if proc.returncode != 0:
                 log_msg(tr("nc_scan_warn", rel=rel, err=proc.stderr.strip() or proc.stdout.strip()), level="WARN", user=username)
                 ok_all = False
@@ -712,6 +741,7 @@ def detect_nextcloud_public_url(storage: dict, *, force_refresh: bool = False) -
         try:
             proc = subprocess.run(
                 base_cmd + ["config:system:get", key],
+                env=build_sanitized_subprocess_env(),
                 capture_output=True, text=True, timeout=8,
             )
             if proc.returncode == 0:
@@ -1126,10 +1156,13 @@ def index_library_songs(songs: list[dict], music_root: Path, username: str = "")
             continue
         fp = music_root / rel
         with contextlib.suppress(OSError):
-            if fp.is_file():
-                st = fp.stat()
+            if not fp.is_symlink() and fp.is_file():
+                fp_res = fp.resolve()
+                if not is_path_inside(fp_res, Path(mr_resolved)):
+                    continue
+                st_f = fp_res.stat()
                 dedup_key = s.get("dedup_norm") or s["norm"]
-                rows.append((dedup_key, s["artist_norm"], str(fp.resolve()), st.st_dev, st.st_size, now, uid, mr_resolved))
+                rows.append((dedup_key, s["artist_norm"], str(fp_res), st_f.st_dev, st_f.st_size, now, uid, mr_resolved))
     if not rows:
         return
     conn = get_conn()
@@ -1208,7 +1241,7 @@ def find_and_link_from_global_index(
         src_res = src.resolve()
         if mr_str and not allow_cross and not is_path_inside(src_res, Path(mr_str)):
             continue
-        if allow_cross and allowed_cross_roots and not any(is_path_inside(src_res, rt) for rt in allowed_cross_roots):
+        if allow_cross and not any(is_path_inside(src_res, rt) for rt in allowed_cross_roots):
             continue
         with contextlib.suppress(ValueError):
             src_res.relative_to(disc_res)

@@ -623,8 +623,9 @@ def is_profile_non_empty(user_id: str, *, conn: sqlite3.Connection | None = None
     udir = (STATE_DIR / "users" / f"id_{uid}")
     if udir.is_dir():
         for enc_f in udir.rglob("*.enc"):
-            if enc_f.is_file() and enc_f.stat().st_size > 0:
-                return True
+            with contextlib.suppress(OSError):
+                if enc_f.is_file() and enc_f.stat().st_size > 0:
+                    return True
     return False
 
 
@@ -1992,6 +1993,33 @@ def list_job_files(job_id: str) -> list[str]:
             (job_id,),
         ).fetchall()
         return [str(r["file_path"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def count_job_files_bulk(job_ids: list[str], *, include_conflicts: bool = False) -> dict[str, int]:
+    clean_ids = [str(j).strip() for j in job_ids if j and str(j).strip()]
+    if not clean_ids:
+        return {}
+    out: dict[str, int] = {}
+    conn = get_conn()
+    try:
+        for start in range(0, len(clean_ids), 200):
+            chunk = clean_ids[start:start + 200]
+            ph = ",".join("?" for _ in chunk)
+            if include_conflicts:
+                rows = conn.execute(
+                    f"SELECT job_id, COUNT(*) AS c FROM job_files WHERE status != 'deleted' AND job_id IN ({ph}) GROUP BY job_id",
+                    chunk,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT job_id, COUNT(*) AS c FROM job_files WHERE status='present' AND job_id IN ({ph}) GROUP BY job_id",
+                    chunk,
+                ).fetchall()
+            for r in rows:
+                out[str(r["job_id"])] = int(r["c"] or 0)
+        return out
     finally:
         conn.close()
 

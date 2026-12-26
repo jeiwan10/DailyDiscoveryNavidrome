@@ -13,7 +13,7 @@
   <a href="#-русская-версия"><img src="https://img.shields.io/badge/Русский-в_этом_файле-c2e7ff?style=flat-square&labelColor=f3f6fc" alt="Russian Version"></a>
   <a href="docs/DOCUMENTATION_RU.md"><img src="https://img.shields.io/badge/Документация-RU-d3e3fd?style=flat-square&labelColor=f3f6fc" alt="Документация RU"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-v3.0.0_UUID--First_%2B_Strict_CSP-d6eadf?style=flat-square&labelColor=f3f6fc" alt="Security"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-eac4d5?style=flat-square&labelColor=f3f6fc" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-eac4d5?style=flat-square&labelColor=f3f6fc" alt="License"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-fde2e4?style=flat-square&labelColor=f3f6fc" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/FastAPI_%2B_SQLite_WAL-e2ece9?style=flat-square&labelColor=f3f6fc" alt="FastAPI + SQLite WAL">
   <img src="https://img.shields.io/badge/UI_Themes-5_Responsive-cddafd?style=flat-square&labelColor=f3f6fc" alt="5 Themes">

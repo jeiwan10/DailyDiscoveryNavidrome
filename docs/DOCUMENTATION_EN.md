@@ -89,7 +89,7 @@ flowchart TB
         Prov["yadal / yamdl_native / yamdl / gamdl + ffprobe/ffmpeg"]
     end
 
-    Browser -->|"HTTPS + Bearer JWT/Session"| Nginx --> ASGI --> API
+    Browser -->|"HTTPS + Cookie dd_session + X-CSRF-Token"| Nginx --> ASGI --> API
     API -->|"SSO / Verify"| ND
     API -->|"CRUD / enqueue"| DB
     API -.->|"wake"| Worker
@@ -584,6 +584,7 @@ The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 respon
 | `RETENTION_DAYS` | `30` | Unstarred track retention period |
 | `DEDUP_CROSS_USER` | `0` | `0` restricts dedup strictly to user's `user_id` AND `music_root`; `1` allows cross-user library reuse |
 | `DEDUP_CROSS_USER_MODE` | `copy` | Cross-user linking mode: `copy`, `hardlink`, or `reflink` (CoW `FICLONE`) |
+| `YAMDL_ALLOW_PRIVATE_PROXY` | `0` | `0` blocks private/loopback/link-local proxy targets (SSRF guard); `1` allows |
 | `WEB_SESSION_TTL_HOURS` | `168` | Server-side `HttpOnly` web session TTL in full mode (hours) |
 | `REVOKED_VERIFIED_TOKEN_MAX_DAYS` | `365` | Maximum revocation retention period for verified Navidrome JWT tokens |
 | `CRON_SLEEP_MAX_SEC` | `129600` | Max random cron jitter (36 h) |
@@ -628,6 +629,7 @@ All protected endpoints require `X-ND-Token` or `Authorization: Bearer <token>`.
 | `/api/admin/user/bind-nd-id` | `POST` | Admin | Explicitly binds an unbound user profile to `(nd_instance_key, nd_external_id)` |
 | `/api/admin/dedup-settings` | `POST` | Admin | Updates cross-user deduplication & space-saving settings (`copy`, `hardlink`, `reflink`) |
 | `/api/admin/dedup-settings/probe` | `POST` | Admin | Forces re-checking of `FICLONE` reflink support across confirmed music mounts |
+| `/api/admin/proxy-policy` | `POST` | Admin | Enables or disables private/loopback/LAN proxy URLs for Yandex Music (default disabled) |
 | `/api/auth/me` | `GET` | Authed | `{ok, username, is_admin, app_mode, app_version, must_change}` |
 | `/api/auth/change-password` | `POST` | User (Standalone) | Password update + revokes old sessions + issues fresh token |
 | `/api/config` | `GET` | Authed | Config, quotas, provider states, `provider_priority` (preserves `[]`), `playlist_params`, `playlist_schedule` |
@@ -675,7 +677,7 @@ All protected endpoints require `X-ND-Token` or `Authorization: Bearer <token>`.
 ## 10. Operations, Migration, Backups & Diagnostics
 
 - **Key `install.sh` commands:**
-  - `sudo bash install.sh --check` — verifies systemd, timer, cron, SQLite, binaries, port, and `yamdl_native.get_capabilities()`.
+  - `sudo bash install.sh --check` — verifies systemd, timer, cron, SQLite, binaries, port, `reflink_probe`, and `yamdl_native.get_capabilities()`.
   - `sudo bash install.sh --dry-run` — simulates rotation without modifying disk.
   - `sudo bash install.sh --update` — updates from `main` HEAD under `DD_MAINT_LOCK`, encrypted backup (fails closed without TTY unless `--allow-plaintext-backup` or `BACKUP_ENC_PASS_FILE`), interactive `v2 → v3` migration gate.
   - `sudo bash install.sh --update --activate-navidrome` — switches `downloaders_only` to `full`.

@@ -35,6 +35,7 @@ from discovery_modules.db import (
     create_web_session,
     count_apple_isrc_cache,
     count_job_files,
+    count_job_files_bulk,
     count_mb_cache,
     delete_job_files_detailed,
     db_tx,
@@ -162,6 +163,11 @@ _PAIR_IP_HITS: dict[str, collections.deque[float]] = {}
 _SEARCH_RATE_LOCK = threading.Lock()
 _SEARCH_USER_HITS: dict[str, collections.deque[float]] = {}
 _ALLOWED_SEARCH_HOSTS = PROVIDER_ALLOWED_HOSTS
+_LOG_TAIL_CACHE_LOCK = threading.Lock()
+_LOG_TAIL_CACHE: dict[tuple, tuple[float, str, bool]] = {}
+_LOG_TAIL_CACHE_TTL = 1.5
+_LOG_TAIL_CACHE_MAX = 64
+
 _LOG_HEADER_RE = re.compile(
     r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\](?: \[(?P<lvl>[A-Z_]+)\])?(?: \[user:(?P<user>[^\]]+)\])? "
 )
@@ -270,18 +276,21 @@ def _evict_auth_cache(token: str) -> None:
         _AUTH_CACHE.pop(tok_key, None)
 
 
-def _verify_navidrome_token(token: str) -> dict | None:
+def _verify_navidrome_token_detailed(token: str) -> tuple[str, dict | None]:
+    """Returns ('ok', info) | ('unauthorized', None) | ('unreachable', None) without revoking on outage."""
     if not token:
-        return None
+        return "unauthorized", None
     if is_bearer_token_revoked(token):
         _evict_auth_cache(token)
-        return None
+        return "unauthorized", None
     now_m = time.monotonic()
     tok_key = hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()
     with _AUTH_CACHE_LOCK:
         cached = _AUTH_CACHE.get(tok_key)
         if cached and now_m < cached[0]:
-            return dict(cached[1]) if cached[1] is not None else None
+            if cached[1] is not None:
+                return "ok", dict(cached[1])
+            return "unauthorized", None
         if len(_AUTH_CACHE) >= _AUTH_CACHE_MAX:
             expired_k = [k for k, v in _AUTH_CACHE.items() if now_m >= v[0]]
             for k in expired_k:
@@ -289,36 +298,44 @@ def _verify_navidrome_token(token: str) -> dict | None:
             if len(_AUTH_CACHE) >= _AUTH_CACHE_MAX:
                 _AUTH_CACHE.clear()
 
-    res = _verify_navidrome_token_uncached(token)
-    if res is not None:
+    st_v, res = _verify_navidrome_token_uncached_detailed(token)
+    if st_v == "unreachable":
+        return "unreachable", None
+    if st_v == "ok" and res is not None:
         ttl = _AUTH_CACHE_POS_TTL
         exp_ts = res.get("exp")
         if exp_ts:
             rem = float(exp_ts) - time.time()
             if rem <= 0:
-                return None
+                return "unauthorized", None
             ttl = min(ttl, rem)
-    else:
-        ttl = _AUTH_CACHE_NEG_TTL
+        with _AUTH_CACHE_LOCK:
+            _AUTH_CACHE[tok_key] = (time.monotonic() + ttl, dict(res))
+        return "ok", res
     with _AUTH_CACHE_LOCK:
-        _AUTH_CACHE[tok_key] = (time.monotonic() + ttl, dict(res) if res is not None else None)
-    return res
+        _AUTH_CACHE[tok_key] = (time.monotonic() + _AUTH_CACHE_NEG_TTL, None)
+    return "unauthorized", None
 
 
-def _verify_navidrome_token_uncached(token: str) -> dict | None:
+def _verify_navidrome_token(token: str) -> dict | None:
+    st_v, info = _verify_navidrome_token_detailed(token)
+    return info if st_v == "ok" else None
+
+
+def _verify_navidrome_token_uncached_detailed(token: str) -> tuple[str, dict | None]:
     payload = _decode_jwt_payload(token)
     if not payload:
         log_debug("JWT decode returned empty payload")
-        return None
+        return "unauthorized", None
 
     exp = payload.get("exp")
     if exp is not None:
         try:
             if float(exp) <= time.time():
                 log_debug("JWT expired locally")
-                return None
+                return "unauthorized", None
         except (TypeError, ValueError):
-            return None
+            return "unauthorized", None
 
     uid = str(payload.get("uid") or payload.get("id") or "").strip()
     sub = str(payload.get("sub") or "").strip()
@@ -328,6 +345,7 @@ def _verify_navidrome_token_uncached(token: str) -> dict | None:
         with contextlib.suppress(TypeError, ValueError):
             exp_float = float(exp)
 
+    saw_unreachable = False
     if uid:
         code, body = _nd_api_json(f"/api/user/{quote(uid, safe='')}", token)
         if code == 200 and isinstance(body, dict):
@@ -335,10 +353,12 @@ def _verify_navidrome_token_uncached(token: str) -> dict | None:
             ext_id = str(body.get("id") or uid).strip()
             if not uname or (sub and uname != sub):
                 log_debug(f"JWT sub mismatch: payload={sub!r}, navidrome={uname!r}")
-                return None
-            return {"username": uname, "nd_uid": ext_id, "is_admin": bool(body.get("isAdmin")), "token": token, "exp": exp_float}
+                return "unauthorized", None
+            return "ok", {"username": uname, "nd_uid": ext_id, "is_admin": bool(body.get("isAdmin")), "token": token, "exp": exp_float}
         if code == 401:
-            return None
+            return "unauthorized", None
+        if code == 0 or code >= 500:
+            saw_unreachable = True
 
     code_list, body_list = _nd_api_json("/api/user", token)
     if code_list == 200:
@@ -354,17 +374,26 @@ def _verify_navidrome_token_uncached(token: str) -> dict | None:
             uname = str(matched.get("userName") or "").strip()
             ext_id = str(matched.get("id") or uid).strip()
             if uname and (not sub or uname == sub):
-                return {"username": uname, "nd_uid": ext_id, "is_admin": bool(matched.get("isAdmin")), "token": token, "exp": exp_float}
+                return "ok", {"username": uname, "nd_uid": ext_id, "is_admin": bool(matched.get("isAdmin")), "token": token, "exp": exp_float}
     elif code_list == 401:
-        return None
+        return "unauthorized", None
+    elif code_list == 0 or code_list >= 500:
+        saw_unreachable = True
 
-    # Fallback for Navidrome configurations blocking /api/user for non-admins:
-    # verify session via keepalive, require non-empty sub, NEVER grant admin, and mark nd_uid empty.
     ka_code, _ = _nd_api_json("/api/keepalive/keepalive", token)
     if ka_code == 200 and sub:
         log_debug(f"Verified non-admin session for '{sub}' via keepalive fallback (is_admin forced False, nd_uid empty)")
-        return {"username": sub, "nd_uid": "", "is_admin": False, "token": token, "exp": exp_float}
-    return None
+        return "ok", {"username": sub, "nd_uid": "", "is_admin": False, "token": token, "exp": exp_float}
+    if ka_code == 401:
+        return "unauthorized", None
+    if saw_unreachable or ka_code == 0 or ka_code >= 500:
+        return "unreachable", None
+    return "unauthorized", None
+
+
+def _verify_navidrome_token_uncached(token: str) -> dict | None:
+    st_v, info = _verify_navidrome_token_uncached_detailed(token)
+    return info if st_v == "ok" else None
 
 
 def _ping_subsonic(user: str, token: str, salt: str) -> bool:
@@ -571,8 +600,13 @@ def check_auth(request: Request) -> dict:
         nd_tok_s = str(sess.get("nd_token") or "")
         if not nd_tok_s:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Navidrome session expired")
-        nd_info = _verify_navidrome_token(nd_tok_s)
-        if not nd_info:
+        nd_st, nd_info = _verify_navidrome_token_detailed(nd_tok_s)
+        if nd_st == "unreachable":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Navidrome is temporarily unreachable; your session was preserved",
+            )
+        if nd_st != "ok" or not nd_info:
             revoke_web_session(cookie_tok)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Navidrome session expired")
         nd_is_admin = bool(nd_info["is_admin"])
@@ -825,6 +859,20 @@ def read_log_tail(
     if not target:
         return "", False
 
+    cache_key = None
+    with contextlib.suppress(OSError):
+        tst = target.stat()
+        cache_key = (
+            int(tst.st_ino), int(tst.st_size), int(tst.st_mtime_ns),
+            int(n), username_filter, user_id_filter, level_filter, bool(include_raw_dl),
+        )
+    if cache_key is not None:
+        now_m = time.monotonic()
+        with _LOG_TAIL_CACHE_LOCK:
+            hit = _LOG_TAIL_CACHE.get(cache_key)
+            if hit is not None and now_m < hit[0]:
+                return hit[1], hit[2]
+
     chunk_size = 65536
     matched_rev: list[str] = []
     truncated = False
@@ -911,7 +959,13 @@ def read_log_tail(
                 matched_rev.append(ln)
 
     matched_rev.reverse()
-    return "\n".join(matched_rev), truncated
+    out_txt = "\n".join(matched_rev)
+    if cache_key is not None:
+        with _LOG_TAIL_CACHE_LOCK:
+            if len(_LOG_TAIL_CACHE) >= _LOG_TAIL_CACHE_MAX:
+                _LOG_TAIL_CACHE.clear()
+            _LOG_TAIL_CACHE[cache_key] = (time.monotonic() + _LOG_TAIL_CACHE_TTL, out_txt, truncated)
+    return out_txt, truncated
 
 
 def _get_prefetch_status() -> dict:
@@ -1107,8 +1161,34 @@ def serve_static(file_path: str):
     return FileResponse(str(target))
 
 
+def _check_login_csrf_origin(request: Request) -> None:
+    sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sfs == "cross-site":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-site login request rejected")
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin or origin.lower() == "null":
+        if origin.lower() == "null":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Origin header")
+        return
+    sp_o = urlsplit(origin)
+    o_host = (sp_o.netloc or "").strip().lower()
+    allowed_hosts: set[str] = set()
+    for hdr in ("x-forwarded-host", "host"):
+        val = (request.headers.get(hdr) or "").split(",")[0].strip().lower()
+        if val:
+            allowed_hosts.add(val)
+    site_u = env_str("SITE_URL", "").strip()
+    if site_u and site_u.rstrip("/") != "https://example.com":
+        sp_s = urlsplit(site_u)
+        if sp_s.netloc:
+            allowed_hosts.add(sp_s.netloc.lower())
+    if o_host and allowed_hosts and o_host not in allowed_hosts:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-origin login request rejected")
+
+
 @router.post("/api/auth/login")
 def navidrome_login(request: Request, username: str = Form(...), password: str = Form(...)) -> JSONResponse:
+    _check_login_csrf_origin(request)
     ip = _client_ip(request)
     uname_in = username.strip()
     _check_login_rate_limit(ip, uname_in)
@@ -1311,21 +1391,30 @@ def auth_logout(request: Request) -> JSONResponse:
                     gamdl_mod.revoke_pairing_tokens(verified_uid)
 
     resp = JSONResponse({"ok": True})
-    resp.headers["Clear-Site-Data"] = '"cookies"'
     _clear_auth_cookies(resp, request)
     prefix = (request.headers.get("x-forwarded-prefix") or "").strip().rstrip("/")
     if prefix and not _PREFIX_RE.fullmatch(prefix):
         prefix = ""
+    zip_cookie_names = {c for c in request.cookies.keys() if c.startswith("dd_zip_")}
+    zip_cookie_names.update(f"dd_zip_{i}" for i in range(1, 21))
     if verified_uid:
         for zjid in list_active_zip_job_ids_for_user(verified_uid):
             zpath = f"{prefix}/api/tidal/zip/{zjid}"
-            for p_idx in range(1, 10):
-                resp.delete_cookie(f"dd_zip_{p_idx}", path=zpath)
+            j_obj = get_job(zjid)
+            if j_obj:
+                with contextlib.suppress(Exception):
+                    parts_j = json.loads(j_obj.get("result_json") or "{}").get("parts") or []
+                    for pt in parts_j:
+                        if isinstance(pt, dict) and pt.get("part"):
+                            zip_cookie_names.add(f"dd_zip_{int(pt['part'])}")
+            for cname in sorted(zip_cookie_names):
+                resp.delete_cookie(cname, path=zpath)
     for cname in list(request.cookies.keys()):
         if cname.startswith("dd_zip_"):
             resp.delete_cookie(cname, path="/")
             if prefix:
                 resp.delete_cookie(cname, path=prefix)
+                resp.delete_cookie(cname, path=f"{prefix}/")
     return resp
 
 
@@ -1725,6 +1814,17 @@ def admin_save_dedup_settings(
         f"cross_user={saved['dedup_cross_user']}, mode={saved['mode']}"
     )
     return JSONResponse({"ok": True, "dedup_settings": saved})
+
+
+@router.post("/api/admin/proxy-policy")
+def admin_save_proxy_policy(
+    allow_private: str = Form("0"),
+    admin: dict = Depends(check_admin),
+) -> JSONResponse:
+    en = allow_private in ("1", "true", "on")
+    saved = yamdl_mod.set_private_proxy_allowed(en)
+    log_msg(f"Admin '{admin['username']}' set yamdl_allow_private_proxy={saved}", level="WARN")
+    return JSONResponse({"ok": True, "yamdl_allow_private_proxy": saved})
 
 
 @router.post("/api/admin/dedup-settings/probe")
@@ -2409,7 +2509,6 @@ def media_download(
 
 @router.get("/api/jobs")
 def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_auth)) -> JSONResponse:
-    cleanup_expired_zip_jobs(ZIP_ROOT)
     lim = max(1, min(int(limit), 100))
     show_all = (all == 1 and bool(user.get("is_admin")))
     uname = user["username"]
@@ -2426,6 +2525,8 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
         conn.close()
 
     rows = list_jobs(identifier=None if show_all else user["user_id"], limit=lim)
+    dl_job_ids = [str(r["job_id"]) for r in rows if str(r.get("job_type") or "") == "provider_download"]
+    files_cnt_map = count_job_files_bulk(dl_job_ids)
     out: list[dict] = []
     for r in rows:
         st = str(r.get("status") or "")
@@ -2458,7 +2559,7 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
                     "downloaded": bool(pt.get("downloaded")),
                     "expired": bool(pt.get("expired")),
                 })
-        files_cnt = count_job_files(jid) if jtype == "provider_download" else 0
+        files_cnt = files_cnt_map.get(jid, 0) if jtype == "provider_download" else 0
         out.append({
             "job_id": jid,
             "username": str(r.get("username") or ""),
@@ -3034,6 +3135,7 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
         "zip_limits": get_server_zip_limits(),
         "jobs_retention": get_jobs_retention_settings(),
         "dedup_settings": get_dedup_settings(probe_fs=True, force_probe=False),
+        "yamdl_allow_private_proxy": yamdl_mod.is_private_proxy_allowed(),
         "zip_usage": (lambda b, f: {"used_mb": round(b / (1024 * 1024), 1), "files": f})(*_dir_usage_stats(ZIP_ROOT)),
         "users": users_list,
         "jobs": list_jobs(limit=25),
@@ -3424,6 +3526,7 @@ def admin_update_user(
         ensure_user(target, conn=conn)
         update_user_profile(target, conn=conn, **prof_kwargs)
         t_uid = resolve_user_id(target, conn=conn)
+        running_dl_ids: list[str] = []
         if prof_kwargs.get("sso_enabled") is False:
             new_auth_ver = increment_user_auth_version(t_uid or target, conn=conn)
             sso_report = cancel_user_background_jobs(
@@ -3431,6 +3534,14 @@ def admin_update_user(
                 reason=f"SSO disabled by admin '{admin['username']}'",
                 conn=conn,
             )
+            if t_uid:
+                r_rows = conn.execute(
+                    "SELECT job_id FROM jobs_queue WHERE user_id=? AND job_type='provider_download' AND status='running'",
+                    (t_uid,),
+                ).fetchall()
+                running_dl_ids = [str(r["job_id"]) for r in r_rows]
+                for r_jid in running_dl_ids:
+                    mark_job_cancel_requested(r_jid, conn=conn)
         elif prof_kwargs.get("service_active") is False and t_uid:
             cancel_user_background_jobs(
                 t_uid,
@@ -3461,8 +3572,15 @@ def admin_update_user(
     if prof_kwargs.get("sso_enabled") is False:
         revoked_pairing = gamdl_mod.revoke_pairing_tokens(t_uid or target)
         revoked_web_sess = revoke_all_web_sessions(t_uid or target)
+        signalled_running = 0
+        for r_jid in running_dl_ids:
+            if request_job_cancel(r_jid):
+                signalled_running += 1
         if sso_report is not None:
             sso_report["revoked_web_sessions"] = revoked_web_sess
+            sso_report["cancelled_running_ids"] = running_dl_ids
+            sso_report["signalled_running"] = signalled_running
+            sso_report["total"] = int(sso_report.get("total") or 0) + len(running_dl_ids)
         if sso_report is not None:
             sso_report["revoked_pairing_tokens"] = revoked_pairing
             sso_report["auth_version"] = new_auth_ver
