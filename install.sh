@@ -1968,6 +1968,68 @@ PY_NP_CHK
   ok "$(t "Installed verified yamdl_native plugin${latest_tag:+ ($latest_tag)} to plugins/yamdl-native/yamdl_native.py" "Проверенный плагин yamdl_native${latest_tag:+ ($latest_tag)} установлен в plugins/yamdl-native/yamdl_native.py")"
 }
 
+resolve_latest_yadal_release() {
+  local target_repo="$1" target_arch="$2"
+  python3 - "$target_repo" "$target_arch" <<'PY_REL_EOF'
+import json, re, sys, urllib.error, urllib.request
+
+repo_url = sys.argv[1].rstrip("/")
+arch = sys.argv[2]
+m = re.search(r"github\.com[/:]([^/]+/[^/]+?)(?:\.git)?$", repo_url)
+if not m:
+    sys.exit(1)
+slug = m.group(1)
+api_url = f"https://api.github.com/repos/{slug}/releases?per_page=100"
+headers = {"Accept": "application/vnd.github.v3+json", "User-Agent": "DailyDiscovery-Installer"}
+req = urllib.request.Request(api_url, headers=headers)
+try:
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        releases = json.loads(resp.read().decode("utf-8", errors="replace"))
+except Exception:
+    sys.exit(2)
+
+if not isinstance(releases, list):
+    sys.exit(2)
+
+target_tar = f"yadal-linux-{arch}.tar.gz"
+raw_bin = f"yadal-linux-{arch}"
+candidates = []
+
+for rel in releases:
+    if not isinstance(rel, dict) or rel.get("draft"):
+        continue
+    tag = str(rel.get("tag_name") or "")
+    if not tag.startswith("yadal-"):
+        continue
+    assets = rel.get("assets") or []
+    arch_url = ""
+    sums_url = ""
+    for a in assets:
+        aname = str(a.get("name") or "")
+        durl = str(a.get("browser_download_url") or "")
+        if aname == target_tar:
+            arch_url = durl
+        elif not arch_url and aname == raw_bin:
+            arch_url = durl
+        elif aname == "SHA256SUMS":
+            sums_url = durl
+    if arch_url:
+        r_num = 0
+        rm = re.search(r"-r(\d+)$", tag)
+        if rm:
+            r_num = int(rm.group(1))
+        pub = str(rel.get("published_at") or rel.get("created_at") or "")
+        candidates.append((r_num, pub, tag, arch_url, sums_url))
+
+if not candidates:
+    sys.exit(3)
+
+candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+best = candidates[0]
+print(f"{best[2]}	{best[3]}	{best[4]}")
+PY_REL_EOF
+}
+
 acquire_yadal_binary() {
   detect_repo_url
   local arch pkg_arch; arch="$(uname -m)"
@@ -1996,13 +2058,16 @@ acquire_yadal_binary() {
     local choice; choice="$(ask "$(t 'Option [1-5]' 'Вариант [1-5]')" "1")"
     case "$choice" in
       1)
+        local y_tag="" y_arch_url="" y_sums_url=""
+        read -r y_tag y_arch_url y_sums_url < <(resolve_latest_yadal_release "$REPO_URL" "$pkg_arch" || true)
+        if [[ -z "$y_tag" || -z "$y_arch_url" ]]; then
+          warn "$(t "Could not find a published 'yadal-*' release in ${REPO_URL}." "Не удалось найти опубликованный релиз 'yadal-*' в ${REPO_URL}.")"
+          continue
+        fi
         local archive_name="yadal-linux-${pkg_arch}.tar.gz"
-        local archive_url="${REPO_URL}/releases/latest/download/${archive_name}"
-        local sums_url="${REPO_URL}/releases/latest/download/SHA256SUMS"
-        local raw_url="${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}"
         local tmp_dir tmp_bin=""; tmp_dir="$(mktemp -d)"
-        if curl -fsSL "$archive_url" -o "$tmp_dir/${archive_name}"; then
-          if curl -fsSL "$sums_url" -o "$tmp_dir/SHA256SUMS"; then
+        if curl -fsSL "$y_arch_url" -o "$tmp_dir/${archive_name}"; then
+          if [[ -n "$y_sums_url" ]] && curl -fsSL "$y_sums_url" -o "$tmp_dir/SHA256SUMS"; then
             if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${archive_name}"; then
               rm -rf "$tmp_dir"; err "yadal SHA256 verification failed"; return 1
             fi
@@ -2010,18 +2075,17 @@ acquire_yadal_binary() {
             warn "$(t 'SHA256SUMS missing in yadal release; proceed only if you trust this release.' 'SHA256SUMS отсутствует в релизе yadal; продолжайте только если доверяете этому релизу.')"
             ask_yn "$(t 'Continue without SHA256 verification?' 'Продолжить без проверки SHA256?')" "n" || { rm -rf "$tmp_dir"; continue; }
           fi
-          tar -xzf "$tmp_dir/${archive_name}" -C "$tmp_dir"
-          tmp_bin="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
-        elif curl -fsSL "$raw_url" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
-          warn "$(t 'Raw yadal binary downloaded without SHA256SUMS.' 'Скачан бинарник yadal без SHA256SUMS.')"
-          ask_yn "$(t 'Continue without SHA256 verification?' 'Продолжить без проверки SHA256?')" "n" || { rm -rf "$tmp_dir"; continue; }
-          tmp_bin="$tmp_dir/yadal"
+          if tar -xzf "$tmp_dir/${archive_name}" -C "$tmp_dir" 2>/dev/null; then
+            tmp_bin="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
+          elif [[ -s "$tmp_dir/${archive_name}" ]]; then
+            tmp_bin="$tmp_dir/${archive_name}"
+          fi
         fi
         if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
           install -m 0755 "$tmp_bin" /usr/local/bin/yadal; rm -rf "$tmp_dir"
-          YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="repo_jeiwan10"; ok "Installed yadal ($pkg_arch)"; return 0
+          YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="repo_jeiwan10"; export YADAL_RELEASE_TAG="$y_tag"; ok "Installed yadal ($y_tag, $pkg_arch)"; return 0
         fi
-        rm -rf "$tmp_dir"; warn "Failed to download yadal from ${archive_url}" ;;
+        rm -rf "$tmp_dir"; warn "Failed to download yadal from ${y_arch_url}" ;;
       2) REPO_URL="$(normalize_dir_path "$(ask "$(t 'Repository URL' 'URL репозитория')" "$REPO_URL")")" ;;
       3)
         local p; p="$(ask_file "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
@@ -2053,16 +2117,20 @@ check_and_update_yadal() {
   [[ -x "$YADAL_BIN_SELECTED" ]] && cur_ver="$("$YADAL_BIN_SELECTED" --version 2>/dev/null | head -n1 || true)"
 
   if [[ "$src" == "repo_jeiwan10" ]]; then
-    local latest_tag
-    latest_tag="$(curl -fsSL "https://api.github.com/repos/jeiwan10/DailyDiscoveryNavidrome/releases/latest" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
-    if [[ -n "$latest_tag" && ( "$latest_tag" == "${YADAL_RELEASE_TAG:-}" || "$cur_ver" == *"$latest_tag"* ) ]]; then
+    local latest_tag="" y_arch_url="" y_sums_url=""
+    read -r latest_tag y_arch_url y_sums_url < <(resolve_latest_yadal_release "$REPO_URL" "$pkg_arch" || true)
+    if [[ -z "$latest_tag" || -z "$y_arch_url" ]]; then
+      log_debug "No yadal-* releases found in ${REPO_URL}; keeping current binary"
+      return 0
+    fi
+    if [[ "$latest_tag" == "${YADAL_RELEASE_TAG:-}" || "$cur_ver" == *"$latest_tag"* ]]; then
       ok "$(t "yadal is already installed and up to date ($latest_tag)" "Пакет для загрузки с TIDAL (yadal) установлен и актуален ($latest_tag)")"
     elif [[ -n "$latest_tag" ]]; then
-      if ask_yn "$(t "New yadal release ($latest_tag) found in jeiwan10/DailyDiscoveryNavidrome. Update?" "Найден новый релиз yadal ($latest_tag) в jeiwan10/DailyDiscoveryNavidrome. Обновить?")" "y"; then
+      if ask_yn "$(t "New yadal release ($latest_tag) found in ${REPO_URL}. Update?" "Найден новый релиз yadal ($latest_tag) в ${REPO_URL}. Обновить?")" "y"; then
         local tmp_dir tb="" arch_name="yadal-linux-${pkg_arch}.tar.gz"
         tmp_dir="$(mktemp -d)"
-        if curl -fsSL "${REPO_URL}/releases/latest/download/${arch_name}" -o "$tmp_dir/${arch_name}"; then
-          if curl -fsSL "${REPO_URL}/releases/latest/download/SHA256SUMS" -o "$tmp_dir/SHA256SUMS"; then
+        if curl -fsSL "$y_arch_url" -o "$tmp_dir/${arch_name}"; then
+          if [[ -n "$y_sums_url" ]] && curl -fsSL "$y_sums_url" -o "$tmp_dir/SHA256SUMS"; then
             if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${arch_name}"; then
               rm -rf "$tmp_dir"; err "yadal update aborted: SHA256 mismatch!"; return 1
             fi
@@ -2072,12 +2140,10 @@ check_and_update_yadal() {
               rm -rf "$tmp_dir"; return 0
             fi
           fi
-          tar -xzf "$tmp_dir/${arch_name}" -C "$tmp_dir"
-          tb="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
-        elif curl -fsSL "${REPO_URL}/releases/latest/download/yadal-linux-${pkg_arch}" -o "$tmp_dir/yadal" && [[ -s "$tmp_dir/yadal" ]]; then
-          warn "$(t 'Raw yadal binary downloaded without SHA256SUMS.' 'Скачан бинарник yadal без SHA256SUMS.')"
-          if ask_yn "$(t 'Continue yadal update without SHA256 verification?' 'Продолжить обновление yadal без проверки SHA256?')" "n"; then
-            tb="$tmp_dir/yadal"
+          if tar -xzf "$tmp_dir/${arch_name}" -C "$tmp_dir" 2>/dev/null; then
+            tb="$(find "$tmp_dir" -type f \( -name 'yadal' -o -name "yadal-linux-${pkg_arch}" \) | head -n1 || true)"
+          elif [[ -s "$tmp_dir/${arch_name}" ]]; then
+            tb="$tmp_dir/${arch_name}"
           fi
         fi
         if [[ -n "$tb" ]]; then
