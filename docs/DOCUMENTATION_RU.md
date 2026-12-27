@@ -2,7 +2,7 @@
 
 > **🤖 Дисклеймер о разработке:** Проект изначально спроектирован при участии нейросетей, затем прошёл аудит безопасности, переработку схемы идентичности (`v3.0.0` UUID-first) и проверку в реальных Linux-окружениях. Встроен механизм шифрованных резервных копий и восстановления (`install.sh --restore`, AES-256-CBC PBKDF2 200k).
 
-> **⚖️ Правовое уведомление:** Daily Discovery **НЕ является** средством обхода DRM, взлома шифрования или нарушения правил сервисов. Это self-hosted оркестратор медиатеки Navidrome с опциональными адаптерами внешних утилит (`yadal`, `yamdl`, `gamdl` и плагином `yamdl_native v1.3.1`). Репозиторий не содержит DRM-ключей (`.wvd`/`.prd`), защищённого аудиоконтента или зашитых токенов. Использование неофициальных клиентов стриминговых платформ может нарушать их ToS и приводить к блокировке аккаунтов (включая связанный **Yandex ID** или **Apple Account**). По возможности используйте отдельные аккаунты. Подробнее — в [SECURITY.md](../SECURITY.md).
+> **⚖️ Правовое уведомление:** Daily Discovery **НЕ является** средством обхода DRM, взлома шифрования или нарушения правил сервисов. Это self-hosted оркестратор медиатеки Navidrome с опциональными адаптерами внешних утилит (`yadal`, `yamdl`, `gamdl` и плагином `yamdl_native v1.3.2`). Репозиторий не содержит DRM-ключей (`.wvd`/`.prd`), защищённого аудиоконтента или зашитых токенов. Использование неофициальных клиентов стриминговых платформ может нарушать их ToS и приводить к блокировке аккаунтов (включая связанный **Yandex ID** или **Apple Account**). По возможности используйте отдельные аккаунты. Подробнее — в [SECURITY.md](../SECURITY.md).
 
 ---
 
@@ -20,7 +20,7 @@ Daily Discovery — это self-hosted альтернатива Discover Weekly 
 | Репозиторий | Путь развёртывания | Версия | Назначение |
 |---|---|---|---|
 | `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | `v3.0.0` (`schema_version = 3`) | Веб-портал, SQLite, воркеры, ротатор, префетчер, провайдеры, `install.sh` |
-| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `v1.3.1` (`PLUGIN_API_VERSION = 1`) | Опциональный нативный плагин загрузки Яндекс.Музыки в RAM без передачи `--token` в `/proc/<pid>/cmdline` |
+| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `v1.3.2` (`PLUGIN_API_VERSION = 1`) | Опциональный нативный плагин загрузки Яндекс.Музыки в RAM без передачи `--token` в `/proc/<pid>/cmdline` |
 
 ### 1.2 Используемые библиотеки и внешние бинарники
 - **Python `>= 3.10`** (`requirements.txt`):
@@ -45,7 +45,7 @@ Daily Discovery — это self-hosted альтернатива Discover Weekly 
 
 Внутри Linux-хоста система разделена на несколько процессов и изолированных потоков, обменивающихся состоянием через **SQLite в режиме WAL** и персистентные файлы блокировок `flock`.
 
-- **`discovery-web.service`** (`web_panel.py`, порт `127.0.0.1:8765`, `--workers 1`) обслуживает HTTP API и статический фронтенд. Внутри него работают два фоновых потока-демона:
+- **`discovery-web.service`** (`web_panel.py`, порт `127.0.0.1:8765`, `--workers 1`) обслуживает HTTP API и статический фронтенд. Внутри него работают три фоновых потока-демона (`dd-worker-batch`, `dd-worker-interactive` и `dd-lb-warmup`):
   - `dd-worker` (`discovery_modules/worker.py`) — удерживает эксклюзивный `state/.web_worker.lock`, разбирает очередь `jobs_queue`, выполняет `provider_download`, `nextcloud_scan`, запускает `daily_discovery.py` для `discovery_run` и `weekly_sync`, чистит просроченные ZIP и старые записи истории, обслуживает планировщик автосборки (`playlist_schedule_batches`).
   - `dd-lb-warmup` (`discovery_modules/lb_warmup.py`) — полностью изолированный поток отправки истории прослушиваний в ListenBrainz (`/1/submit-listens`), чтобы массовый прогрев никогда не блокировал скачивания и ротации.
 - **`discovery-mb-prefetch.service` + `.timer`** (`mb_prefetch.py`) запускается по таймеру каждые 20 минут, удерживает собственный `state/mb_prefetch.lock`, ходит в ListenBrainz CF и MusicBrainz WS2 и наполняет `mb_cache`.
@@ -89,7 +89,7 @@ flowchart TB
         Prov["yadal / yamdl_native / yamdl / gamdl + ffprobe/ffmpeg"]
     end
 
-    Browser -->|"HTTPS + Bearer JWT/Session"| Nginx --> ASGI --> API
+    Browser -->|"HTTPS + Cookie dd_session + X-CSRF-Token"| Nginx --> ASGI --> API
     API -->|"SSO / Verify"| ND
     API -->|"CRUD / enqueue"| DB
     API -.->|"wake"| Worker
@@ -131,7 +131,7 @@ flowchart TB
 - Пароли никогда не хранятся в открытом виде: только `scrypt$N$r$p$salt_b64$dk_b64` с явным `maxmem`. При логине старые хеши с меньшим `N` автоматически перехешируются.
 - В `local_sessions` хранится только `SHA-256` от случайного `secrets.token_urlsafe(32)`.
 - При смене пароля или роли увеличивается `local_auth.auth_version`, все старые сессии мгновенно удаляются, а параллельный вход с устаревшим `expected_auth_version` отклоняется.
-- Если у локального пользователя выставлен `must_change=1`, бэкенд блокирует всё кроме `/api/auth/change-password`, `/api/auth/logout`, `/api/auth/me`, а фронтенд показывает **изолированный экран смены пароля** без запросов к `/api/config`, `/api/jobs` и `/api/logs` (**W09**).
+- Если у локального пользователя выставлен `must_change=1`, бэкенд блокирует всё кроме `/api/auth/change-password`, `/api/auth/logout`, `/api/auth/me`, а фронтенд показывает **изолированный экран смены пароля** без запросов к `/api/config`, `/api/jobs` и `/api/logs`.
 - Переход в полный режим выполняется командой `sudo bash install.sh --update --activate-navidrome` (перепривязывает хранилище, перешифровывает `.enc`-файлы при смене `user_id`, вызывает `disable_local_auth()`, включает таймер и cron).
 
 ---
@@ -139,7 +139,7 @@ flowchart TB
 ## 4. Модель идентичности `v3.0.0`, схема БД и миграция `v2 → v3`
 
 ### 4.1 Почему `v3.0.0` перешёл на неизменяемый UUID (`user_id`)
-В `v2` первичным ключом был `username`. Если администратор Navidrome удалял пользователя `alice` и создавал *другого* человека с тем же именем `alice`, новый владелец наследовал старые настройки, историю, прокси и подключённые сервисы (**W01**). Кроме того, переименование логина разрывало связь с каталогом и ключом HKDF.
+В `v2` первичным ключом был `username`. Если администратор Navidrome удалял пользователя `alice` и создавал *другого* человека с тем же именем `alice`, новый владелец наследовал старые настройки, историю, прокси и подключённые сервисы. Кроме того, переименование логина разрывало связь с каталогом и ключом HKDF.
 
 В **`v3.0.0` (`schema_version = 3`)**:
 - Единственный неизменяемый ключ во всех таблицах — `user_id` (32-символьный hex UUIDv4).
@@ -159,8 +159,8 @@ flowchart TB
 - `--migrate` — выполняет те же шаги и **атомарно переключает** комплект только после успеха всех проверок:
   - старая БД сохраняется через SQLite Backup API в `daily_discovery.db.v2.bak.<ts>`;
   - старые каталоги пользователей переносятся в `state/users/_legacy_v2_bak_<ts>/` (ничего не удаляется);
-  - старые строки `managed_files` помечаются `identity_status='legacy_unverified'` (**F01**);
-  - записывается контрольный маркер `master_key_check` (**O02**).
+  - старые строки `managed_files` помечаются `identity_status='legacy_unverified'`;
+  - записывается контрольный маркер `master_key_check`.
 - В `install.sh --update` встроен интерактивный запрос перед миграцией: при ответе **`n`** обновление безопасно откатывается с сохранением рабочей `v2`.
 
 <details>
@@ -399,6 +399,21 @@ CREATE TABLE revoked_tokens (
 );
 CREATE INDEX idx_revoked_exp ON revoked_tokens(expires_at);
 
+CREATE TABLE web_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    auth_type TEXT NOT NULL DEFAULT 'navidrome',
+    auth_version INTEGER NOT NULL DEFAULT 1,
+    csrf_token_hash TEXT NOT NULL,
+    nd_token_enc TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0.0,
+    expires_at REAL NOT NULL DEFAULT 0.0,
+    last_seen_at REAL NOT NULL DEFAULT 0.0,
+    user_agent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_web_sess_exp ON web_sessions(expires_at);
+CREATE INDEX idx_web_sess_user ON web_sessions(user_id);
+
 CREATE TABLE playlist_schedule_batches (
     batch_id TEXT PRIMARY KEY,
     pending_users_json TEXT NOT NULL DEFAULT '[]',
@@ -418,24 +433,24 @@ CREATE TABLE playlist_schedule_batches (
 ### 5.1 Ротация плейлистов (`daily_discovery.py`)
 1. **Обратная связь (Feedback Loop):** постранично сканирует `discovery_dir` через `search3` (при неполном скане удаления отключаются).
    - Лайкнутые треки (если не играют прямо сейчас) переносятся в `Various` и снимаются с учёта в `managed_files`.
-   - Нелайкнутые треки старше `RETENTION_DAYS` удаляются только при успешной проверке отпечатка (**F01**).
+   - Нелайкнутые треки старше `RETENTION_DAYS` удаляются только при успешной проверке отпечатка.
 2. **Контроль логической квоты (`enforce_user_quota`):** считает уникальные `(st_dev, st_ino)` строго внутри управляемого `discovery_dir`. При превышении `quota_gb` удаляет самые старые нелайкнутые и неиграющие файлы FIFO. Внешние хардлинки в основной библиотеке не вызывают лишних удалений.
 3. **Двухступенчатая защита плейлистов:** целевой плейлист `Daily Discovery 1..3` или `LB Weekly ...` обновляется только если его Subsonic `id` записан в `playlist_state` для этого `user_id` **и** поле `owner` совпадает с логином пользователя (при пустом `owner` доступ блокируется, если `SUBSONIC_ALLOW_EMPTY_OWNER=0`).
-4. **Точная целочисленная математика долей (G03):** чтобы гарантировать потолок рекомендаций `max_rec_pct` без расхождений банковского `round()` Python и `Math.round()` JS, используется строгая целочисленная формула (и на сервере в `resolve_effective_playlist_params`, и в слайдере `static/app.js`):
+4. **Точная целочисленная математика долей:** чтобы гарантировать потолок рекомендаций `max_rec_pct` без расхождений банковского `round()` Python и `Math.round()` JS, используется строгая целочисленная формула (и на сервере в `resolve_effective_playlist_params`, и в слайдере `static/app.js`):
    - `max_rec_count = (eff_total * max_rec_pct) // 100`
    - `min_local_count = eff_total - max_rec_count`
    - `local_count = max(min_local_count, min(eff_total, (eff_total * eff_local + 99) // 100))`
    - `rec_count = eff_total - local_count`
    - При нехватке локальных треков в конце `build_playlist_tracks()` доля рекомендаций повторно подрезается по фактической длине `existing_ids`!
-5. **Раздельные ключи и резервирование артистов (G05):**
+5. **Раздельные ключи и резервирование артистов:**
    - `dedup_norm` (`normalize_dedup_text`) сохраняет маркеры `live`, `remix`, `acoustic`, `demo`, `instrumental` для точного сопоставления файлов в индексе дедупликации.
    - `norm` (`normalize_track`) используется для разнообразия слота.
    - Во время скачивания/линковки слоты хранятся в локальных `pending_norms`/`pending_artists`. В общие `shared_picked_norms`/`shared_artist_counts` переносятся **только** треки, реально получившие `song_id` после сканирования Navidrome!
-6. **Безопасное обновление `sync_playlist()` — Append-Then-Remove (G01):**
+6. **Безопасное обновление `sync_playlist()` — Append-Then-Remove:**
    - Сначала новые `song_ids` дописываются порциями по 50 **после** старых треков (плейлист никогда не бывает пустым даже при обрыве связи или `SIGKILL`).
    - Старые индексы `0..old_len-1` удаляются одним запросом только после успеха всех добавлений.
    - При исключении во время добавления код сверяет префикс `cur_ids[:old_len] == old_ids` и удаляет **только** реально дописанный нами хвост `old_len..len(cur_ids)-1`.
-7. **Типизированный отказ по качеству (P04):** `DownloadResult.reason` разделяет `not_in_catalog`, `policy_rejected`, `temp_error`, `provider_unavailable`, `auth_error`. Отказ `lossless_unavailable` при строгой политике (`yamdl_lossy_policy="no"`) возвращает `reason="policy_rejected"` — он **не** ломает circuit breaker и **не** попадает в `blacklist`. Настоящие `not_in_catalog` хранятся в `blacklist` с TTL (`BLACKLIST_TTL_DAYS=30`).
+7. **Типизированный отказ по качеству:** `DownloadResult.reason` разделяет `not_in_catalog`, `policy_rejected`, `temp_error`, `provider_unavailable`, `auth_error`. Отказ `lossless_unavailable` при строгой политике (`yamdl_lossy_policy="no"`) возвращает `reason="policy_rejected"` — он **не** ломает circuit breaker и **не** попадает в `blacklist`. Настоящие `not_in_catalog` хранятся в `blacklist` с TTL (`BLACKLIST_TTL_DAYS=30`).
 
 ### 5.2 Предзагрузка MusicBrainz (`mb_prefetch.py`)
 Работает под отдельным `state/mb_prefetch.lock`. Расшифровывает `lb_token_enc` через `decrypt_user_secret(..., user_id, legacy_username=username)`.
@@ -471,66 +486,66 @@ stateDiagram-v2
 ### 5.3 Прогрев ListenBrainz (`discovery_modules/lb_warmup.py`)
 - Принимает текст (`Artist - Title`), файлы `.m3u/.m3u8/.txt/.csv/.json` (до 5 МБ, семафор парсинга `2`) и избранное из `navidrome` (`POST /rest/getStarred2`), `yadal`, `yamdl`.
 - Ограничение: максимум 1 активная задача на `user_id` (уникальный частичный индекс `idx_lb_warmup_one_active`).
-- **Атомарная отмена (G08):** повторная проверка `_is_cancelled(job_id)` выполняется прямо перед `_submit_lb_batch()`, а финальный `UPDATE` использует `WHERE job_id=? AND status='running'` с проверкой `rowcount`, чтобы отмена не затиралась статусом `done`.
+- **Атомарная отмена:** повторная проверка `_is_cancelled(job_id)` выполняется прямо перед `_submit_lb_batch()`, а финальный `UPDATE` использует `WHERE job_id=? AND status='running'` с проверкой `rowcount`, чтобы отмена не затиралась статусом `done`.
 
 ### 5.4 Провайдеры загрузки, верификация и отмена
 Каждый скачанный файл во всех провайдерах проходит `verify_audio_file()` (`ffprobe` + 0.25 с декодирования `ffmpeg -xerror` с очищенным окружением `build_sanitized_media_env()`). Повреждённые/поддельные файлы отклоняются.
 - **TIDAL (`yadal`):** PKCE OAuth через PTY, сессия шифруется в `yadal_session.enc` (`u3enc:`), расшифровывается во временный каталог `/dev/shm` под `RLock` + `flock`. Поиск по ISRC + title.
-- **Яндекс.Музыка (`yamdl` / `yamdl_native v1.3.1`):** OAuth Device Flow. В режиме `YAMDL_BACKEND="auto"` используется `yamdl_native.py` (расшифровка `encraw` и токены в RAM, без `--token` в `/proc/<pid>/cmdline`, обязательный `ffprobe`, теги и обложки через `ffmpeg -c copy`). Временный staging медиафайлов `.yn_stage_*` размещается в `outdir` на диске. При `policy="auto"` плановые прогоны качают лучшее доступное без вопросов, а ручная загрузка в UI спрашивает **1 раз** на любом индексе трека (`awaiting_lossy_confirm` + `resume_from_idx`). `yes` — всегда макс. lossy, `no` — строго lossless. Персональный HTTP/HTTPS/SOCKS5 прокси хранится в `yamdl_proxy.enc`.
+- **Яндекс.Музыка (`yamdl` / `yamdl_native v1.3.2`):** OAuth Device Flow. В режиме `YAMDL_BACKEND="auto"` используется `yamdl_native.py` (расшифровка `encraw` и токены в RAM, без `--token` в `/proc/<pid>/cmdline`, обязательный `ffprobe`, теги и обложки через `ffmpeg -c copy`). Временный staging медиафайлов `.yn_stage_*` размещается в `outdir` на диске. При `policy="auto"` плановые прогоны качают лучшее доступное без вопросов, а ручная загрузка в UI спрашивает **1 раз** на любом индексе трека (`awaiting_lossy_confirm` + `resume_from_idx`). `yes` — всегда макс. lossy, `no` — строго lossless. Персональный HTTP/HTTPS/SOCKS5 прокси хранится в `yamdl_proxy.enc`.
 - **Apple Music (`gamdl`):** приоритетный способ — **Вариант A** (локальный вход на ПК + импорт `apple-auth.json` до 16 МБ по одноразовому pairing-токену). Вариант B — прямой Python API в RAM (2FA в UI, пароль не сохраняется). Всегда `--no-config --no-database --concurrent-downloads 1` в приватном `.gamdl_stage_*`. Для `isrc:...` (в автосборке и при ручном вводе) вместо CLI-резолвера `gamdl` (который падает с `Media selection requires an interactive terminal` при наличии клипа и песни) используется `_resolve_isrc_to_song_url()`: сначала проверяет глобальный кэш `apple_isrc_cache` по `(isrc, storefront)`, при промахе вызывает `AppleMusicApi.get_songs_by_isrc()` (только `songs`, без `music-videos`), выбирает лучший вариант (`playParams`, `hi-res-lossless` > `lossless`, точное совпадение `artist`/`title`, студийный альбом приоритетнее сборников/Greatest Hits, самый ранний `releaseDate`), сохраняет в общий кэш (TTL `APPLE_ISRC_CACHE_TTL_DAYS=90`) и передаёт прямой URL в `gamdl rip` (при `404` устаревшая запись кэша удаляется).
-- **Отмена и удаление файлов задачи (`F04`):** `SIGTERM` по process group (`killpg`), grace period 2.5 с, затем `SIGKILL`. При отмене проверяется полный реестр `count_job_files(job_id) > 0` (работает и после `resume_from_idx`). Удаление использует `os.open` родительского каталога (`O_DIRECTORY|O_NOFOLLOW`) + `os.unlink(..., dir_fd=p_fd)` со сверкой `(dev_id, inode, size_bytes, mtime_ns, sha256_prefix)`. Спорные/изменённые записи **остаются** в `job_files` со статусом `conflict`/`io_error`, а API и UI выводят `{deleted, missing, conflict, io_error, skipped}`.
+- **Отмена и удаление файлов задачи:** `SIGTERM` по process group (`killpg`), grace period 2.5 с, затем `SIGKILL`. При отмене проверяется полный реестр `count_job_files(job_id) > 0` (работает и после `resume_from_idx`). Удаление использует `os.open` родительского каталога (`O_DIRECTORY|O_NOFOLLOW`) + `os.unlink(..., dir_fd=p_fd)` со сверкой `(dev_id, inode, size_bytes, mtime_ns, sha256_prefix)`. Спорные/изменённые записи **остаются** в `job_files` со статусом `conflict`/`io_error`, а API и UI выводят `{deleted, missing, conflict, io_error, skipped}`.
 
-### 5.5 Многочастные ZIP-архивы (**Z02**, **Z03**)
+### 5.5 Многочастные ZIP-архивы
 - Файлы упаковываются без сжатия (`ZIP_STORED`) в части до `ZIP_PART_MAX_MB` (1800 МБ).
 - До старта, каждую секунду watchdog-потоком и перед каждым файлом проверяются серверные лимиты: `zip_max_job_mb`, `zip_max_files_per_job`, `zip_total_budget_mb`, `zip_min_free_mb` (резерв диска действует и для прямых загрузок).
 - **Cookie-авторизация:** `POST /api/tidal/zip/{job_id}/prepare-cookie?part=N` выпускает **свежий** однократный `ticket` в `HttpOnly; SameSite=Strict` cookie с точным путём `{prefix}/api/tidal/zip/{job_id}` (`Secure` на HTTPS). Сырой `download_ticket` в JSON-ответах не возвращается (используется флаг `has_zip`).
 - **Single-flight:** параллельная выгрузка одной части блокируется флагом `in_flight` (`HTTP 409`). После полной передачи (`sent == file_size`) `ticket` стирается, а TTL части сокращается до 120 с.
 - **`_verify_zip_job_grant` (fail-closed):** требует совпадения `grant_user_id` и `grant_auth_version` (устаревшие задачи без гранта отклоняются).
-- **`GET /api/tidal/status/{job_id}` (Z03):** строго read-only — ничего не удаляет и не меняет в БД, проверяя живость **всех** частей массива `parts`.
+- **`GET /api/tidal/status/{job_id}`:** строго read-only — ничего не удаляет и не меняет в БД, проверяя живость **всех** частей массива `parts`.
 
 ---
 
 ## 6. Механизмы безопасности: зачем и как реализованы
 
 <details>
-<summary><b>🛡️ Полная сводка всех 23 исправлений аудита v3.0.0</b></summary>
+<summary><b>🛡️ Сводка мер защиты архитектуры v3.0.0</b></summary>
 
-| Код | Проблема (почему опасно) | Реализация защиты в `v3.0.0` |
-|---|---|---|
-| **W01** | Удаление и повторное создание имени в Navidrome связывало нового человека со старой строкой `users` | `user_id` (UUIDv4) PK во всех таблицах, `(nd_instance_key, nd_external_id)` привязка, `403` на конфликт, запрет keepalive-привязки к привязанной строке |
-| **W02** | Отключение доступа и фоновые задачи расходились; `SSO_AUTO_ALLOW=1` мог вернуть заблокированного | `auth_version` растёт при смене роли/SSO/пароля; флаг `sso_explicitly_blocked=1`; TTL `_AUTH_CACHE` ограничен JWT `exp`; `_verify_job_grant()` в воркере до старта и до финала; отмена `queued` `weekly_sync` |
-| **W03** | Выход в `full`-режиме повышал `auth_version` по неподтверждённому JWT `sub`; чужой `exp` раздувал `revoked_tokens` | `auth_logout` меняет состояние аккаунта **только** после серверной проверки токена в Navidrome; потолок TTL `REVOKED_TOKEN_MAX_DAYS=7` |
-| **W05** | Pairing-токен импорта `apple-auth.json` проверялся после разбора multipart (до 18 МиБ) | `reserve_pairing_token()` атомарно резервирует токен в `prefix_middleware` **до** разбора формы; повторная проверка `auth_version` внутри лока записи |
-| **W06** | `GET /api/logs` раскрывал чужой `task`/`lock_holder`/`queue_len` и терял `LOG_FORMAT=json` | Обезличивание чужих метаданных для не-админов; структурный разбор JSON-строк в `read_log_tail()` |
-| **W07** | «Отключить все загрузчики» возвращалось как все 3 провайдера | Клиент отправляет `"none"`, сервер принимает `Form(None)` и проверяет `is not None` в `/api/config` |
-| **W08** | Ошибка активации профиля возвращала `400` уже после сохранения части полей | Валидация `_check_activation_preconditions()` **до** `update_user_profile()`; при `local_pct=100` LB и загрузчик не требуются |
-| **W09** | `must_change=1` не имел отдельного сценария в UI | `checkAuthAndBoot()` изолирует пользователя на форме смены пароля без лишних запросов до смены |
-| **W10** | Ранние `400/401/429` и `500` уходили без CSP; открытый Swagger | Простановка security-заголовков во внешнем `_StrictBodyLimitASGI` на всех ответах; `ENABLE_OPENAPI_DOCS=0` по умолчанию |
-| **W11** | Секреты Subsonic (`u`, `t`, `s`) попадали в query string URL; ошибки скана Navidrome терялись | Все Subsonic-вызовы (`ping`, `getPlaylists`, `updatePlaylist`, `search3`, `startScan`, `getStarred2`) переведены на `POST` form body; отдельный `nd_scan_failed` |
-| **Z02** | Повторное/параллельное скачивание ZIP; несовпадение пути cookie при выходе; `ticket` в JSON | Single-flight `in_flight`, очистка `ticket` после передачи, `has_zip` вместо `download_ticket`, удаление cookie по точным путям + `Clear-Site-Data`, fail-closed грант |
-| **Z03** | `GET /api/tidal/status` удалял весь каталог ZIP при истечении 1-й части | Полностью read-only `GET`, проверка всех частей массива `parts` |
-| **F01** | Удаление в `managed_files` опиралось только на путь (риск удалить замену пользователя) | Отпечаток `(dev_id, inode, mtime_ns, sha256_prefix, symlink_target, generation, identity_status)`; конфликты сохраняются; `MANAGED_ALLOW_LEGACY_UNVERIFIED=0` |
-| **F04** | `delete_job_files` удалял спорные строки; отмена после resume не видела старых файлов | `dir_fd` + `O_NOFOLLOW`, сохранение `conflict`/`io_error` в `job_files`, проверка `count_job_files(job_id)`, вывод итогов в UI |
-| **G01** | Сбой на 2-й порции `sync_playlist` оставлял обрезанный плейлист | **Append-then-remove** с откатом только добавленного хвоста |
-| **G03** | `round()` vs `Math.round()` нарушали потолок `max_rec_pct` | Единая целочисленная формула `(N * max_rec_pct) // 100` и `(N * own_pct + 99) // 100` + подрезка по финальной длине |
-| **G05** | Слоты артистов бронировались до индексации; смешаны ключи версий и разнообразия | Раздельные `dedup_norm`/`norm` и перенос резервов в `shared_*` только для финальных `song_id` |
-| **G08** | Отмена прогрева LB перезаписывалась статусом `done` | Перепроверка отмены перед батчем + `UPDATE ... WHERE job_id=? AND status='running'` |
-| **P04** | Отказ `lossless_unavailable` при `policy="no"` навсегда попадал в `blacklist` | Типизированный `DownloadResult.reason="policy_rejected"` не попадает в `blacklist`; TTL отрицательного кэша `BLACKLIST_TTL_DAYS=30` |
-| **P05** | Обещание «только в RAM» при дефолтном `DD_REQUIRE_SHM=0` и дисковом staging | Честные тексты в `privacy_notice` (EN/RU), `README.md`, `SECURITY.md` и этой документации |
-| **O02** | Потеря/пустота `.master.key` молча генерировала новый ключ | Проверка существующего зашифрованного состояния + `MasterKeyMissingError` + маркер `master_key_check` |
-| **O03** | `restore` очищал `$APP_DIR` до проверок и запускал службу при провале `pip` | Копия внешнего `STATE_DIR/users`, `manifest.json`, pre-wipe проверка файлов/места/расшифровки ключа, `pip check` строго до старта службы |
-| **O04** | `sudo -u` OCC не работает под `NoNewPrivileges=true`; не диагностировались внешние диски | Детектор `NoNewPrivs` из `/proc/self/status`, предупреждения в API/UI и проверка прав записи `music_root` в диагностике |
+| Проблема (почему опасно) | Реализация защиты в `v3.0.0` |
+|---|---|
+| Удаление и повторное создание имени в Navidrome связывало нового человека со старой строкой `users` | `user_id` (UUIDv4) PK во всех таблицах, `(nd_instance_key, nd_external_id)` привязка, `403` на конфликт, запрет keepalive-привязки к привязанной строке |
+| Отключение доступа и фоновые задачи расходились; `SSO_AUTO_ALLOW=1` мог вернуть заблокированного | `auth_version` растёт при смене роли/SSO/пароля; флаг `sso_explicitly_blocked=1`; TTL `_AUTH_CACHE` ограничен JWT `exp`; `_verify_job_grant()` в воркере до старта и до финала; отмена `queued` `weekly_sync` |
+| Выход в `full`-режиме повышал `auth_version` по неподтверждённому JWT `sub`; чужой `exp` раздувал `revoked_tokens` | `auth_logout` меняет состояние аккаунта **только** после серверной проверки токена в Navidrome; потолок TTL `REVOKED_TOKEN_MAX_DAYS=7` |
+| Pairing-токен импорта `apple-auth.json` проверялся после разбора multipart (до 18 МиБ) | `reserve_pairing_token()` атомарно резервирует токен в `prefix_middleware` **до** разбора формы; повторная проверка `auth_version` внутри лока записи |
+| `GET /api/logs` раскрывал чужой `task`/`lock_holder`/`queue_len` и терял `LOG_FORMAT=json` | Обезличивание чужих метаданных для не-админов; структурный разбор JSON-строк в `read_log_tail()` |
+| «Отключить все загрузчики» возвращалось как все 3 провайдера | Клиент отправляет `"none"`, сервер принимает `Form(None)` и проверяет `is not None` в `/api/config` |
+| Ошибка активации профиля возвращала `400` уже после сохранения части полей | Валидация `_check_activation_preconditions()` **до** `update_user_profile()`; при `local_pct=100` LB и загрузчик не требуются |
+| `must_change=1` не имел отдельного сценария в UI | `checkAuthAndBoot()` изолирует пользователя на форме смены пароля без лишних запросов до смены |
+| Ранние `400/401/429` и `500` уходили без CSP; открытый Swagger | Простановка security-заголовков во внешнем `_StrictBodyLimitASGI` на всех ответах; `ENABLE_OPENAPI_DOCS=0` по умолчанию |
+| Секреты Subsonic (`u`, `t`, `s`) попадали в query string URL; ошибки скана Navidrome терялись | Все Subsonic-вызовы (`ping`, `getPlaylists`, `updatePlaylist`, `search3`, `startScan`, `getStarred2`) переведены на `POST` form body; отдельный `nd_scan_failed` |
+| Повторное/параллельное скачивание ZIP; несовпадение пути cookie при выходе; `ticket` в JSON | Single-flight `in_flight`, очистка `ticket` после передачи, `has_zip` вместо `download_ticket`, удаление cookie по точным путям, fail-closed грант |
+| `GET /api/tidal/status` удалял весь каталог ZIP при истечении 1-й части | Полностью read-only `GET`, проверка всех частей массива `parts` |
+| Удаление в `managed_files` опиралось только на путь (риск удалить замену пользователя) | Отпечаток `(dev_id, inode, mtime_ns, sha256_prefix, symlink_target, generation, identity_status)`; конфликты сохраняются; `MANAGED_ALLOW_LEGACY_UNVERIFIED=0` |
+| `delete_job_files` удалял спорные строки; отмена после resume не видела старых файлов | `dir_fd` + `O_NOFOLLOW`, сохранение `conflict`/`io_error` в `job_files`, проверка `count_job_files(job_id)`, вывод итогов в UI |
+| Сбой на 2-й порции `sync_playlist` оставлял обрезанный плейлист | **Append-then-remove** с откатом только добавленного хвоста |
+| `round()` vs `Math.round()` нарушали потолок `max_rec_pct` | Единая целочисленная формула `(N * max_rec_pct) // 100` и `(N * own_pct + 99) // 100` + подрезка по финальной длине |
+| Слоты артистов бронировались до индексации; смешаны ключи версий и разнообразия | Раздельные `dedup_norm`/`norm` и перенос резервов в `shared_*` только для финальных `song_id` |
+| Отмена прогрева LB перезаписывалась статусом `done` | Перепроверка отмены перед батчем + `UPDATE ... WHERE job_id=? AND status='running'` |
+| Отказ `lossless_unavailable` при `policy="no"` навсегда попадал в `blacklist` | Типизированный `DownloadResult.reason="policy_rejected"` не попадает в `blacklist`; TTL отрицательного кэша `BLACKLIST_TTL_DAYS=30` |
+| Обещание «только в RAM» при дефолтном `DD_REQUIRE_SHM=0` и дисковом staging | Честные тексты в `privacy_notice` (EN/RU), `README.md`, `SECURITY.md` и этой документации |
+| Потеря/пустота `.master.key` молча генерировала новый ключ | Проверка существующего зашифрованного состояния + `MasterKeyMissingError` + маркер `master_key_check` |
+| `restore` очищал `$APP_DIR` до проверок и запускал службу при провале `pip` | Копия внешнего `STATE_DIR/users`, `manifest.json`, pre-wipe проверка файлов/места/расшифровки ключа, `pip check` строго до старта службы |
+| `sudo -u` OCC не работает под `NoNewPrivileges=true`; не диагностировались внешние диски | Детектор `NoNewPrivs` из `/proc/self/status`, предупреждения в API/UI и проверка прав записи `music_root` в диагностике |
 
 </details>
 
 - **Схема ключей `v3.0.0`:** `state/.master.key` (`0600`) → `HKDF-SHA256(salt=b"uid:<user_id>", info=b"daily-discovery-user-key-v1")` → `u3enc:` и `state/users/id_<user_id>/*.enc` (`0600`).
-- **Границы `/dev/shm` и диска (P05):** расшифрованные сессии создаются с правами `0700`/`0600` в `/dev/shm`. При недоступности `/dev/shm` и `DD_REQUIRE_SHM=0` возможен fallback на диск с предупреждением в лог; при `DD_REQUIRE_SHM=1` операция отклоняется (fail-closed). Аудиофайлы во время скачивания временно лежат в `.yn_stage_*` / `.yadal_stage_*` / `.gamdl_stage_*` внутри `outdir`.
+- **Границы `/dev/shm` и диска:** расшифрованные сессии создаются с правами `0700`/`0600` в `/dev/shm`. При недоступности `/dev/shm` и `DD_REQUIRE_SHM=0` возможен fallback на диск с предупреждением в лог; при `DD_REQUIRE_SHM=1` операция отклоняется (fail-closed). Аудиофайлы во время скачивания временно лежат в `.yn_stage_*` / `.yadal_stage_*` / `.gamdl_stage_*` внутри `outdir`.
 - **Чистое окружение подпроцессов:** `build_sanitized_subprocess_env()` полностью вырезает `ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN` и ключи `.env`. Для `ffmpeg`/`ffprobe` используется ещё более узкий `build_sanitized_media_env()` (без прокси).
 - **Доверенные команды `occ`:** `resolve_occ_cmd()` полностью игнорирует старую колонку `user_storage.nc_occ_cmd` и берёт команды только из глобальных настроек/пресетов администратора (`app_settings`), валидируемых строгим allowlist (`php .../occ`, `docker|podman exec ... php .../occ`).
 - **Systemd sandboxing:** `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `LockPersonality=true`, `NoNewPrivileges=true`, `CapabilityBoundingSet=`, `UMask=0027`, явный `ReadWritePaths=`.
-- **Фронтенд и CSP:** `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Ноль inline-обработчиков и ноль `innerHTML`. Граница доверия `localStorage` — рекомендуется выделенный домен/поддомен.
+- **Фронтенд и CSP:** `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Ноль inline-обработчиков и ноль `innerHTML`. Браузерные сессии используют `HttpOnly; SameSite=Strict` cookie (`dd_session`) + `X-CSRF-Token` (в `localStorage` токены не хранятся); для публикации в интернет рекомендуется выделенный домен/поддомен.
 - **Читаемые и изолированные логи (`logger.py` + `web_panel.py`):** `log_msg()` кэширует таблицу `users` в RO-режиме (TTL 10 с) и автоматически форматирует тег `[user:<username> (<uid[:8]>)]` (и отдельные поля `"user"` + `"user_id"` в JSON), чтобы администратор сразу видел имя исполнителя даже в `[DL_RAW]`. `read_log_tail()` фильтрует по `(username_filter, user_id_filter)` во всех форматах (новом, raw UUID, legacy и JSON).
-- **Раздельная автоочистка истории задач (`cleanup_old_jobs()`):** терминальные статусы разделены на успешные (`OK_TERMINAL_JOB_STATUSES`: `done`, `downloaded`, `done_no_tracks`, `skipped_busy`, `skipped_lock_busy`, по умолчанию `30` дн.) и ошибочные/отменённые (`ERR_TERMINAL_JOB_STATUSES`: `error`, `partial_error`, `done_partial_error`, `done_scan_failed`, `awaiting_lossy_confirm`, `cancelled`, `expired`, `interrupted`, по умолчанию `60` дн.); минимум — `10` дн. для обоих. Проверка выполняется каждые 60 с в `dd-worker` (музыкальные файлы на диске никогда не удаляются).
+- **Раздельная автоочистка истории задач (`cleanup_old_jobs()`):** терминальные статусы разделены на успешные (`OK_TERMINAL_JOB_STATUSES`: `done`, `downloaded`, `done_no_tracks`, `skipped_busy`, `skipped_lock_busy`, по умолчанию `30` дн.) и ошибочные/отменённые (`ERR_TERMINAL_JOB_STATUSES`: `error`, `partial_error`, `done_partial_error`, `done_scan_failed`, `cancelled`, `expired`, `interrupted`, по умолчанию `60` дн.); нетерминальный `awaiting_lossy_confirm` истекает через `AWAITING_CONFIRM_TTL_HOURS` (`24` ч); минимум — `10` дн. для обоих. Проверка выполняется каждые 60 с в `dd-worker` (музыкальные файлы на диске никогда не удаляются).
 
 ---
 
@@ -538,7 +553,7 @@ stateDiagram-v2
 
 Фронтенд (`index.html`, `static/app.js`, `static/styles.css`) реализует 5 адаптивных тем (**Retro XP**, **Material Light**, **Material Dark**, **Metro Light**, **Y2K / Aero**), сохраняемых в `users.ui_theme`.
 - Все действия привязаны делегированием событий (`data-action`, `data-tab`, `data-change`, `data-win-focus`).
-- Приложение опрашивает `/api/logs` и `/api/jobs` каждые 2 секунды (уважая выделение текста в логах). Метки времени UTC автоматически переводятся в часовой пояс браузера.
+- Логи обновляются вручную (чекбокс «Авто (30 мин)» снят по умолчанию и сам отключается через 30 минут), а `/api/jobs` опрашивается адаптивно (`2с` при активной задаче / `10с` в простое) с паузой на скрытой вкладке (`document.hidden`). Метки времени UTC автоматически переводятся в часовой пояс браузера.
 - Приоритет загрузчиков настроен 3 выпадающими списками (1-й, 2-й, 3-й) с защитой от дублирования и опцией «Отключен» (если отключены все 3 — в API отправляется `provider_priority="none"` и в БД сохраняется `[]`, **W07**).
 - Встроенное окно справки (`#docs-modal`) безопасно рендерит Markdown (`/api/docs/file`) через DOM API (`createElement`/`textContent`) со стеком истории («← Назад») и переходами между `README.md`, `SECURITY.md`, `docs/DOCUMENTATION_*.md` и лицензиями.
 - **Встроенные toast-уведомления и скрытие карточек:** все системные `alert()` заменены на стек `#dd-toast-container` / `showToast()` (`ok`, `info`, `warn`, `err`, до 4 тостов, автоскрытие с паузой по наведению, адаптация под все 5 тем и мобильные). Нажатие `✕` на карточке задачи (включая прогрев LB) сохраняет скрытие в `localStorage` (`dd_dismissed_jobs`, до 200 ID) без удаления записей из БД.
@@ -583,11 +598,15 @@ stateDiagram-v2
 | `DEFAULT_USER_QUOTA_GB` | `5.0` | Квота `DailyDiscovery` по умолчанию (`0` = без лимита) |
 | `TOTAL_TRACKS` / `MAX_PER_ARTIST` | `150` / `3` | Базовые параметры плейлистов |
 | `RETENTION_DAYS` | `30` | Срок хранения нелайкнутых треков |
-| `DEDUP_CROSS_USER` | `0` | `0` — дедупликация строго внутри `user_id`/`music_root` |
+| `DEDUP_CROSS_USER` | `0` | `0` — дедупликация строго внутри `user_id`/`music_root`; `1` — разрешить чужие библиотеки |
+| `DEDUP_CROSS_USER_MODE` | `copy` | Режим ссылок между библиотеками: `copy`, `hardlink`, `reflink` |
+| `YAMDL_ALLOW_PRIVATE_PROXY` | `0` | `0` — блокировать приватные/loopback/link-local прокси (защита от SSRF) |
+| `WEB_SESSION_TTL_HOURS` | `168` | TTL серверной `HttpOnly`-сессии в полном режиме (часы) |
+| `REVOKED_VERIFIED_TOKEN_MAX_DAYS` | `365` | Макс. срок хранения отозванных проверенных JWT |
 | `CRON_SLEEP_MAX_SEC` | `129600` | Максимальный джиттер перед cron (36 ч) |
 | `LISTENBRAINZ_LIMIT` | `150` | Число CF-рекомендаций на запрос |
 | `MB_PREFETCH_INTERVAL_HOURS` | `12` | Период полного цикла префетча (`1..168`) |
-| `MB_PREFETCH_BATCH_SIZE` / `SLEEP_SEC` | `25` / `1.6` | Размер пачки и задержка MusicBrainz |
+| `MB_PREFETCH_BATCH_SIZE` / `SLEEP_SEC` | `30` / `1.6` | Размер пачки и задержка MusicBrainz |
 | `MB_RETRY_DELAY_MINUTES` | `15` | Базовая пауза после `503` MusicBrainz |
 | `WEB_PORT` | `8765` | Локальный порт FastAPI |
 | `MAX_QUEUE_TOTAL` / `PER_USER` | `50` / `10` | Лимиты очереди задач |
@@ -602,6 +621,7 @@ stateDiagram-v2
 | `YAMDL_NATIVE_PLUGIN` | `.../plugins/yamdl-native/yamdl_native.py` | Путь к плагину `yamdl_native` |
 | `YAMDL_DELAY_MIN_SEC` / `MAX_SEC` | `2.5` / `7.0` | Пауза между треками Яндекс.Музыки |
 | `YAMDL_BATCH_SIZE` / `PAUSE_MIN..MAX` | `15` / `25..55` | Пачка и пауза между пачками Яндекса |
+| `GAMDL_MAX_AUTH_STATE_KB` | `512` | Макс. размер `apple-auth.json` в КБ (`64..4096`) |
 | `GAMDL_CONCURRENT_DOWNLOADS` | `1` | Ограничение параллелизма `gamdl` |
 | `GAMDL_DELAY_MIN_SEC` / `MAX_SEC` | `2.0` / `6.0` | Пауза между треками Apple Music |
 | `MAX_DOWNLOADS_PER_RUN` / `YADAL_MAX_FAILURES` | `20` / `3` | Лимит загрузок и circuit breaker за ротацию |
@@ -612,7 +632,7 @@ stateDiagram-v2
 
 ## 9. Полный справочник REST API
 
-Все защищённые эндпоинты требуют `X-ND-Token` или `Authorization: Bearer <токен>`.
+Браузерная авторизация использует серверные `HttpOnly; SameSite=Strict` cookie (`dd_session`) и заголовок `X-CSRF-Token` на изменяющих запросах; для API/CLI поддерживается `Authorization: Bearer <токен>` или `X-ND-Token`.
 
 <details>
 <summary><b>🔌 Открыть полную таблицу REST API</b></summary>
@@ -622,43 +642,48 @@ stateDiagram-v2
 | `/` | `GET` | Публичный | `index.html` |
 | `/static/{path}` | `GET` | Публичный | Статика (`app.js`, `styles.css`, `footer_link.js`, `favicon.svg`) |
 | `/api/auth/login` | `POST` | Публичный | Вход (rate-limit), привязка `(nd_instance_key, nd_external_id)` |
-| `/api/auth/logout` | `POST` | Авторизован | **W03/Z02**: проверка токена в ND до отзыва прав; `Clear-Site-Data: "cookies"` и удаление cookie по точным путям |
+| `/api/auth/logout` | `POST` | Авторизован | проверка токена в ND до отзыва прав; удаление `dd_session`/`dd_csrf`/`dd_zip_*` cookie по точным путям (плюс `Clear-Site-Data` при `DD_CLEAR_SITE_DATA=1`) |
 | `/api/auth/me` | `GET` | Авторизован | `{ok, username, is_admin, app_mode, app_version, must_change}` |
 | `/api/auth/change-password` | `POST` | Пользователь (Standalone) | Смена пароля + отзыв всех старых сессий + новый токен |
 | `/api/config` | `GET` | Авторизован | Конфигурация, квоты, статусы провайдеров, `provider_priority` (сохраняет `[]`), `playlist_params`, `playlist_schedule` |
 | `/api/settings/{lang,theme}` | `POST` | Авторизован | Сохранение языка/темы в SQLite |
 | `/api/navidrome/reauth` | `POST` | Пользователь (`full`) | Перегенерация Subsonic token+salt (проверка через `POST /rest/ping.view`) |
 | `/api/docs/readme` / `/api/docs/file` | `GET` | Авторизован | Безопасная выдача локальной документации для `#docs-modal` |
-| `/api/user/profile` | `POST` | Авторизован | **W07/W08**: `provider_priority` `Form(None)`/`"none"`; валидация активации **до** записи в БД |
-| `/api/user/playlist-settings` | `POST` | Пользователь (`full`) | Сохранение персональных параметров (целочисленное ограничение **G03**) |
+| `/api/user/listenbrainz/verify` | `POST` | Пользователь (`full`) | Проверка токена ListenBrainz через `/1/validate-token` и сверка `user_name` |
+| `/api/admin/user/bind-nd-id` | `POST` | Админ | Явная привязка профиля к `(nd_instance_key, nd_external_id)` |
+| `/api/admin/dedup-settings` | `POST` | Админ | Настройка режимов экономии места (`copy`, `hardlink`, `reflink`) |
+| `/api/admin/dedup-settings/probe` | `POST` | Админ | Принудительная проверка поддержки `FICLONE` |
+| `/api/admin/proxy-policy` | `POST` | Админ | Разрешение или запрет приватных/локальных прокси Яндекс.Музыки |
+| `/api/user/profile` | `POST` | Авторизован | `provider_priority` `Form(None)`/`"none"`; валидация активации **до** записи в БД |
+| `/api/user/playlist-settings` | `POST` | Пользователь (`full`) | Сохранение персональных параметров (целочисленное ограничение) |
 | `/api/user/activate` / `deactivate` | `POST` | Пользователь (`full`) | Активация (1775) / пауза рекомендаций (отменяет `queued` `discovery_run` и `weekly_sync`) |
 | `/api/user/storage/{progress,confirm}` | `GET/POST` | Админ | Настройка папок 1775 с прогрессом и подсказками `ReadWritePaths=` |
 | `/api/rebuild` | `POST` | Пользователь (`full`) | Постановка `discovery_run` (`init`, `dry_run`, `no_download`) |
 | `/api/weekly/sync` | `POST` | Пользователь (`full`) | Принудительный запуск `--weekly-only` |
 | `/api/providers/{p}/search` | `GET` | Авторизован | Поиск в одном сервисе (`yadal`/`yamdl`/`gamdl`, 30/мин) |
 | `/api/tidal/download` | `POST` | Авторизован | Постановка `provider_download` (с привязкой `grant_user_id`/`grant_auth_version`) |
-| `/api/tidal/status/{job_id}` | `GET` | Авторизован | **Z03**: строго read-only, проверяет все `parts`, без сырого `download_ticket` |
-| `/api/tidal/zip/{job_id}/prepare-cookie` | `POST` | Авторизован | **Z02**: свежий `ticket` в path-scoped `HttpOnly; SameSite=Strict` cookie |
-| `/api/tidal/zip/{job_id}` | `GET` | Cookie | **Z02**: single-flight (`in_flight`), сброс `ticket` после передачи |
+| `/api/tidal/status/{job_id}` | `GET` | Авторизован | строго read-only, проверяет все `parts`, без сырого `download_ticket` |
+| `/api/tidal/zip/{job_id}/prepare-cookie` | `POST` | Авторизован | свежий `ticket` в path-scoped `HttpOnly; SameSite=Strict` cookie |
+| `/api/tidal/zip/{job_id}` | `GET` | Cookie | single-flight (`in_flight`), сброс `ticket` после передачи |
 | `/api/tidal/zip/{job_id}` | `DELETE` | Авторизован | Удаление части или всего архива |
 | `/api/jobs` | `GET` | Авторизован | Единый список задач (`has_zip`, без сырого `download_ticket`) |
 | `/api/jobs/{id}/confirm-lossy` | `POST` | Авторизован | Продолжение задачи по `resume_from_idx` с `allow_lossy=True` |
 | `/api/jobs/{id}/cancel` | `POST` | Авторизован | Кооперативная отмена (`delete_files=0|1`, `remove=0|1`) |
-| `/api/jobs/{id}/files/delete` | `POST` | Авторизован | **F04**: `dir_fd` + `O_NOFOLLOW`, возвращает `{deleted, missing, conflict, io_error, skipped}` |
+| `/api/jobs/{id}/files/delete` | `POST` | Авторизован | `dir_fd` + `O_NOFOLLOW`, возвращает `{deleted, missing, conflict, io_error, skipped}` |
 | `/api/providers/yadal/auth/{start,input,status}` | `POST/GET` | Авторизован | PKCE OAuth (PTY) |
 | `/api/providers/yamdl/auth/{start,status}` | `POST/GET` | Авторизован | Yandex Device Flow OAuth |
 | `/api/providers/yamdl/proxy` | `GET/POST` | Авторизован | Зашифрованный персональный прокси |
 | `/api/providers/yamdl/lossy-policy` | `POST` | Авторизован | Политика качества (`auto`/`yes`/`no`) |
 | `/api/providers/gamdl/auth/session/{start,submit,cancel,status}` | `POST/GET` | Авторизован | Прямой API-вход Apple Music в RAM |
 | `/api/providers/gamdl/auth/pair/start` | `POST` | Авторизован | Генерация одноразовой команды (10 мин) |
-| `/api/providers/gamdl/auth/import` | `POST` | Токен/Сессия | **W05**: токен зарезервирован до разбора multipart |
+| `/api/providers/gamdl/auth/import` | `POST` | Токен/Сессия | токен зарезервирован до разбора multipart |
 | `/api/providers/gamdl/auth/verify` | `POST` | Авторизован | Проверка сохранённой сессии и подписки |
 | `/api/lb/warmup/{start,upload,jobs}` | `POST/GET` | Пользователь (`full`) | Прогрев истории (текст, файл <= 5 МБ, список) |
 | `/api/lb/warmup/favorites/{src}[/start]` | `GET/POST` | Пользователь (`full`) | Предпросмотр и импорт лайков (`navidrome`/`yadal`/`yamdl`) |
 | `/api/lb/warmup/jobs/{id}/cancel` | `POST` | Пользователь (`full`) | Атомарная отмена прогрева |
-| `/api/logs` | `GET` | Авторизован | **W06**: изоляция чужих метаданных + фильтрация JSON-логов |
+| `/api/logs` | `GET` | Авторизован | изоляция чужих метаданных + фильтрация JSON-логов |
 | `/api/nextcloud/scan` | `POST` | Авторизован | Асинхронный `occ files:scan` |
-| `/api/admin/{overview,user,local-users,prefetch,prefetch/run,playlist-limits,playlist-schedule,zip-limits,jobs-retention,nextcloud/global}` | `GET/POST/DELETE` | Админ | Администрирование сервера, лимитов, сроков автоочистки задач (`>= 10` дн.), пресетов OCC (с **O04** предупреждениями) |
+| `/api/admin/{overview,user,local-users,prefetch,prefetch/run,playlist-limits,playlist-schedule,zip-limits,jobs-retention,nextcloud/global}` | `GET/POST/DELETE` | Админ | Администрирование сервера, лимитов, сроков автоочистки задач (`>= 10` дн.), пресетов OCC (с предупреждениями времени выполнения) |
 | `/api/admin/jobs` | `GET` | Админ | Список задач всех пользователей (`jobs_queue` + `lb_warmup_jobs`) с серверными флагами `can_stop`/`can_delete` и `conflict_files_count` |
 | `/api/admin/jobs/{job_id}` | `DELETE` | Админ | Безопасное удаление терминальной записи задачи из БД (`409` для активных/живых ZIP; сохраняет конфликтные `job_files` и никогда не трогает музыку) |
 | `/api/debug/{toggle,diagnostics}` | `POST/GET` | Админ | DEBUG-режим и диагностика (`NoNewPrivs`, `sudo` OCC, `music_root` writable, `Apple ISRC cache entries`) |
@@ -670,12 +695,12 @@ stateDiagram-v2
 ## 10. Обслуживание, миграция, резервное копирование и диагностика
 
 - **Основные команды `install.sh`:**
-  - `sudo bash install.sh --check` — проверка systemd, таймера, cron, SQLite, бинарников, порта и `yamdl_native.get_capabilities()`.
+  - `sudo bash install.sh --check` — проверка systemd, таймера, cron, SQLite, бинарников, порта, `reflink_probe`, расшифровки `lb_token_enc` и `yamdl_native.get_capabilities()`.
   - `sudo bash install.sh --dry-run` — симуляция ротации без изменений на диске.
   - `sudo bash install.sh --update` — обновление с `main` HEAD под `DD_MAINT_LOCK`, шифрованный бэкап (без TTY — fail-closed, если не задан `--allow-plaintext-backup` или `BACKUP_ENC_PASS_FILE`), интерактивный gate миграции `v2 → v3`.
   - `sudo bash install.sh --update --activate-navidrome` — миграция из `downloaders_only` в `full`.
-  - `sudo bash install.sh --restore` — восстановление с **предварительной проверкой** обязательных файлов, свободного места, целостности SQLite и пробной расшифровки БД ключом из бэкапа; поддержка внешнего `STATE_DIR/users`; `pip check` строго **до** запуска службы (**O03**). *Примечание: временные ZIP-архивы намеренно исключаются из бэкапов.*
-  - `sudo bash install.sh --reset-admin-password`, `--reniew-session`, `--lang <en|ru>`, `--remove`.
+  - `sudo bash install.sh --restore` — восстановление с **предварительной проверкой** обязательных файлов, свободного места, целостности SQLite и пробной расшифровки БД ключом из бэкапа; поддержка внешнего `STATE_DIR/users`; `pip check` строго **до** запуска службы. *Примечание: временные ZIP-архивы намеренно исключаются из бэкапов.*
+  - `sudo bash install.sh --reset-admin-password`, `--renew-session` (алиас `--reniew-session`), `--lang <en|ru>`, `--remove`. **Примечание:** смена `NAVIDROME_URL` меняет `nd_instance_key` и требует явной перепривязки привязанных пользователей администратором.
 - **Ручная проверка/миграция v2 → v3:**
   - `sudo -u www-data /opt/daily_discovery/venv/bin/python -m discovery_modules.migrate_v3 --check`
   - `sudo -u www-data /opt/daily_discovery/venv/bin/python -m discovery_modules.migrate_v3 --dry-run`
@@ -684,22 +709,22 @@ stateDiagram-v2
 
 ---
 
-## 11. Обновления безопасности, квот и файловой логики (`v3.0.0`, блоки A–E)
+## 11. Обновления безопасности, квот и файловой логики (`v3.0.0`)
 
-### 11.1 Серверные `HttpOnly` cookie-сессии и защита CSRF (`A2`)
+### 11.1 Серверные `HttpOnly` cookie-сессии и защита CSRF
 - Браузерная аутентификация переведена с `localStorage` на непрозрачные 256-битные серверные сессии в таблице `web_sessions`:
   - Cookie сессии `dd_session` (`HttpOnly; SameSite=Strict; Secure` при HTTPS, `Path` с учётом `X-Forwarded-Prefix`).
   - Токены Navidrome хранятся исключительно на сервере в зашифрованном виде (`u3enc:`).
   - Все изменяющие запросы (`POST`/`PUT`/`PATCH`/`DELETE`) проверяются заголовком `X-CSRF-Token` (сверка с `csrf_token_hash` через `secrets.compare_digest`, включая pre-body проверку до загрузки multipart-файлов).
-- **Честный выход (`#3`):** `POST /api/auth/logout` сразу удаляет сессию в `web_sessions` и заносит проверенный Navidrome JWT в `revoked_tokens` на весь срок его действия (`REVOKED_VERIFIED_TOKEN_MAX_DAYS=365`, для непроверенных — `REVOKED_TOKEN_MAX_DAYS=7`). При сетевом сбое интерфейс предупреждает о возможном неполном выходе.
+- **Честный выход:** `POST /api/auth/logout` сразу удаляет сессию в `web_sessions` и заносит проверенный Navidrome JWT в `revoked_tokens` на весь срок его действия (`REVOKED_VERIFIED_TOKEN_MAX_DAYS=365`, для непроверенных — `REVOKED_TOKEN_MAX_DAYS=7`). При сетевом сбое интерфейс предупреждает о возможном неполном выходе.
 
-### 11.2 Целостность `.master.key`, привязка профилей и отключение SSO (`#1`, `#2`, `#4`, `#5`, `#6`)
-- **Fail-closed защита мастер-ключа (`#1`):** при несовпадении `.master.key` с `master_key_check` или зашифрованными записями в БД запуск прерывается (`MasterKeyMismatchError`), а любые операции шифрования/записи секретов блокируются.
-- **Логи и непривязанные профили (`#2`):** фильтр журнала `read_log_tail()` при наличии UUID/префикса проверяет строго его; строки без достоверного владельца видны только администратору. Непустые непривязанные профили (`is_profile_non_empty`) защищены от автоматической привязки и требуют явного подтверждения администратора (`POST /api/admin/user/bind-nd-id`).
-- **Отключение SSO (`#4`):** перед выключением SSO в админке выводится окно подтверждения последствий, увеличивается `auth_version`, отзываются `web_sessions`, pairing-токены и ZIP-grants, автоматически отменяются стоящие в очереди фоновые задачи (`cancel_user_background_jobs`), а в лог пишется детальный отчёт. Настройки, файлы и токены загрузчиков сохраняются.
-- **Валидация профиля (`#5`) и подтверждение lossy (`#6`):** активация проверяет все условия (включая хранилище) до записи в БД; подтверждение `awaiting_lossy_confirm` доступно строго владельцу задачи.
+### 11.2 Целостность `.master.key`, привязка профилей и отключение SSO
+- **Fail-closed защита мастер-ключа:** при несовпадении `.master.key` с `master_key_check` или зашифрованными записями в БД запуск прерывается (`MasterKeyMismatchError`), а любые операции шифрования/записи секретов блокируются.
+- **Логи и непривязанные профили:** фильтр журнала `read_log_tail()` при наличии UUID/префикса проверяет строго его; строки без достоверного владельца видны только администратору. Непустые непривязанные профили (`is_profile_non_empty`) защищены от автоматической привязки и требуют явного подтверждения администратора (`POST /api/admin/user/bind-nd-id`).
+- **Отключение SSO:** перед выключением SSO в админке выводится окно подтверждения последствий, увеличивается `auth_version`, отзываются `web_sessions`, pairing-токены и ZIP-grants, автоматически отменяются стоящие в очереди фоновые задачи (`cancel_user_background_jobs`), а в лог пишется детальный отчёт. Настройки, файлы и токены загрузчиков сохраняются.
+- **Валидация профиля и подтверждение lossy:** активация проверяет все условия (включая хранилище) до записи в БД; подтверждение `awaiting_lossy_confirm` доступно строго владельцу задачи.
 
-### 11.3 Экономия места и границы библиотек (`#8`)
+### 11.3 Экономия места и границы библиотек
 - При `DEDUP_CROSS_USER=0` поиск локальных совпадений ограничен строго `AND user_id=? AND music_root=?`.
 - При `DEDUP_CROSS_USER=1` в Админке («Экономия места и чужие библиотеки») выбирается режим:
   - `copy` — независимая копия файла (безопасна на любых ФС).
@@ -707,15 +732,15 @@ stateDiagram-v2
   - `reflink` — CoW-клонирование через системный вызов Linux `FICLONE` (`0x40049409` на Btrfs / XFS `reflink=1` / bcachefs). Полностью изолирует правки тегов и безопасно для Nextcloud. Поддержка проверяется пробой `FICLONE` с кешированием по `st_dev`; на неподходящих ФС выбор `reflink` блокируется.
 - В режиме чтения (`?mode=ro`) панель администратора подтягивает привязанные библиотеки пользователя из `navidrome.db` (`library` + `user_library`).
 
-### 11.4 Плейлисты, квоты, ZIP, загрузчики и обслуживание (`#9`, `#11`–`#24`)
-- **Недельный плейлист и доля рекомендаций (`#9`, `#11`):** при любой ошибке `search3` перезапись `LB Weekly` пропускается (`partial_error`). Ограничение `max_rec_pct` применяется даже при `0` локальных треков, а `shared_picked_norms`/`shared_artist_counts` учитывают только итоговые принятые треки.
-- **Квоты и ZIP (`#12`, `#13`, `#14`):** индикатор квоты в `/api/config` соответствует `managed_files`; `awaiting_lossy_confirm` выведен из терминальных статусов (TTL 24 ч); нерешённые `conflict`/`io_error` в `job_files` сохраняются при автоочистке; упаковка ZIP учитывает точный размер заголовков/CD/EOCD; `dry_run` не меняет статус `managed_files`; выключение расписания останавливает активную партию.
-- **Загрузчики (`#15`–`#19`):** обязательная проверка `ffprobe` (`require_probe=True`) во всех загрузчиках; немедленная фиксация перенесённых файлов при отмене; корректное возобновление `yamdl_native` без повторного скачивания с 1-го трека; защищённая очистка временного каталога в `gamdl`.
-- **Бэкапы и миграция (`#20`, `#21`, `#23`, `#24`):** явная проверка каждого шага и содержимого архива в `install.sh` до ротации старых копий, безопасный переход `downloaders_only -> full`, проверка ключа через `venv/bin/python` и журнал с автооткатом каталогов при сбое `migrate_v3.py`.
+### 11.4 Плейлисты, квоты, ZIP, загрузчики и обслуживание
+- **Недельный плейлист и доля рекомендаций:** при любой ошибке `search3` перезапись `LB Weekly` пропускается (`partial_error`). Ограничение `max_rec_pct` применяется даже при `0` локальных треков, а `shared_picked_norms`/`shared_artist_counts` учитывают только итоговые принятые треки.
+- **Квоты и ZIP:** индикатор квоты в `/api/config` соответствует `managed_files`; `awaiting_lossy_confirm` выведен из терминальных статусов (TTL 24 ч); нерешённые `conflict`/`io_error` в `job_files` сохраняются при автоочистке; упаковка ZIP учитывает точный размер заголовков/CD/EOCD; `dry_run` не меняет статус `managed_files`; выключение расписания останавливает активную партию.
+- **Загрузчики:** обязательная проверка `ffprobe` (`require_probe=True`) во всех загрузчиках; немедленная фиксация перенесённых файлов при отмене; корректное возобновление `yamdl_native` без повторного скачивания с 1-го трека; защищённая очистка временного каталога в `gamdl`.
+- **Бэкапы и миграция:** явная проверка каждого шага и содержимого архива в `install.sh` до ротации старых копий, безопасный переход `downloaders_only -> full`, проверка ключа через `venv/bin/python` и журнал с автооткатом каталогов при сбое `migrate_v3.py`.
 
-### 11.5 Обновления защиты, UI и производительности (блоки G1, G2, P1, H1)
+### 11.5 Обновления защиты, UI и производительности
 - **Устойчивость сессий и защита от Login CSRF:** при временной недоступности Navidrome (`HTTP 503`) активные `web_sessions` сохраняются; на `/api/auth/login` проверяются `Origin` (схема + хост) и `Sec-Fetch-Site`. Выход действует глобально на все сессии/устройства пользователя (`auth_version`, удаление `web_sessions` и всех `dd_zip_*` cookies).
 - **Политика приватных прокси (SSRF):** в `yamdl` приватные, loopback и link-local адреса запрещены по умолчанию (`YAMDL_ALLOW_PRIVATE_PROXY=0`); администратор может включать/выключать их в Админке (`POST /api/admin/proxy-policy`), а при блокировке старого личного прокси UI выводит предупреждение.
 - **Файловая изоляция и права:** в `copy` и `reflink` выставляется `os.fchmod(0o644)` (обход `UMask=0027` systemd), используется полная запись `memoryview`, передача проверенного `src_res`, fail-closed проверка `allowed_cross_roots`, фильтрация симлинков в `index_library_songs()`, очистка окружения `occ` через `build_sanitized_subprocess_env()`, а отключение SSO останавливает активные задачи и циклы скачивания `daily_discovery.py`.
 - **Улучшения UI и `install.sh`:** кнопка привязки `nd_external_id` в Админке, замена нативных `confirm()` на `openUiConfirm()`, фильтрация тегов `yadal-*` и сверка `manifest.json["plugin_version"]` с тегом GitHub в `install.sh`.
-- **Оптимизации (P1):** логи в UI обновляются вручную (чекбокс «Авто (30 мин)» снят по умолчанию и сам выключается через 30 минут), поллинг `/api/jobs` адаптирован (`2с` при активной задаче / `10с` в простое) и ставится на паузу при скрытой вкладке (`document.hidden`), добавлены `count_job_files_bulk()`, `_LOG_TAIL_CACHE`, `_NATIVE_PLUGIN_CACHE` и лимит Nginx `v3` (`300r/m`, `burst=120`).
+- **Оптимизации:** логи в UI обновляются вручную (чекбокс «Авто (30 мин)» снят по умолчанию и сам выключается через 30 минут), поллинг `/api/jobs` адаптирован (`2с` при активной задаче / `10с` в простое) и ставится на паузу при скрытой вкладке (`document.hidden`), добавлены `count_job_files_bulk()`, `_LOG_TAIL_CACHE`, `_NATIVE_PLUGIN_CACHE` и лимит Nginx `v3` (`300r/m`, `burst=120`).

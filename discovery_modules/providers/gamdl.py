@@ -56,7 +56,7 @@ from discovery_modules.security import (
     write_encrypted_bytes_v3,
 )
 
-MAX_AUTH_STATE_BYTES = 16 * 1024 * 1024  # Matches gamdl's _MAX_STATE_SIZE.
+MAX_AUTH_STATE_BYTES = max(64 * 1024, min(4096 * 1024, env_int("GAMDL_MAX_AUTH_STATE_KB", 512) * 1024))
 PAIRING_TOKEN_TTL_SEC = 600
 API_PROMPT_TIMEOUT_SEC = 300
 
@@ -263,13 +263,13 @@ def _extract_storefront_from_raw(raw_bytes: bytes) -> str:
     return ""
 
 
-def get_user_gamdl_storefront(username: str, requested_storefront: str = "") -> str:
+def get_user_gamdl_storefront(username: str, requested_storefront: str = "", *, persist: bool = True) -> str:
     from discovery_modules.db import get_setting, set_setting
     uid = resolve_user_id(username) if username else ""
     req = (requested_storefront or "").strip().lower()
     if req and req != "auto":
         if re.fullmatch(r"[a-z]{2}", req):
-            if uid:
+            if uid and persist:
                 set_setting(f"gamdl_storefront_manual:{uid}", req)
             return req
     if uid:
@@ -650,10 +650,8 @@ def start_api_auth(
                     existing = read_encrypted_bytes_v3(enc_p, user_id=username)
                 if existing:
                     fd = os.open(str(ap_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    try:
-                        os.write(fd, existing)
-                    finally:
-                        os.close(fd)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(existing)
 
             async def get_credentials() -> tuple[str, str]:
                 if cred_q.empty():
@@ -1039,7 +1037,7 @@ class GamdlProvider(BaseProvider):
 
         stype = "album" if search_type == "album" else "track"
         lim = max(1, min(int(limit), 50))
-        country = get_user_gamdl_storefront(username, storefront)
+        country = get_user_gamdl_storefront(username, storefront, persist=False)
 
         # Build prioritized search terms (exact + numeral variants like 2 <-> ii)
         raw_terms: list[str] = [q]
@@ -1209,8 +1207,15 @@ class GamdlProvider(BaseProvider):
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
                 for it in items:
+                    it_title = normalize(it.get("trackName") or "")
+                    it_artist = normalize(it.get("artistName") or "")
                     v_url = str(it.get("trackViewUrl") or "").strip()
-                    if v_url and self._is_safe_apple_url(v_url):
+                    if (
+                        tt and ta and it_title and it_artist
+                        and (tt in it_title or it_title in tt)
+                        and (ta in it_artist or it_artist in ta)
+                        and self._is_safe_apple_url(v_url)
+                    ):
                         return v_url
             except Exception:
                 pass
@@ -1345,18 +1350,6 @@ class GamdlProvider(BaseProvider):
             audio_traits=picked["audio_traits"],
             release_date=picked["release_date"],
         )
-        if sf and sf != eff_sf:
-            put_apple_isrc_cache(
-                code,
-                sf,
-                song_id=picked["song_id"],
-                url=picked["url"],
-                artist=picked["artist"],
-                title=picked["title"],
-                album=picked["album"],
-                audio_traits=picked["audio_traits"],
-                release_date=picked["release_date"],
-            )
         log_msg(
             f"[gamdl] ISRC resolved & cached: {code} ({eff_sf}) -> {picked['artist']} - {picked['title']} [{picked['album']}]",
             level="DEBUG",
@@ -1612,10 +1605,8 @@ def start_pty_auth(username: str) -> dict:
             existing = read_encrypted_bytes_v3(enc_p, user_id=username)
         if existing:
             fd = os.open(str(ap_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, existing)
-            finally:
-                os.close(fd)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(existing)
 
     master_fd = -1
     slave_fd = -1
@@ -1675,6 +1666,16 @@ def start_pty_auth(username: str) -> dict:
                 if proc.poll() is not None:
                     break
         finally:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=3)
             with state["fd_lock"]:
                 if not state["fd_closed"]:
                     state["fd_closed"] = True

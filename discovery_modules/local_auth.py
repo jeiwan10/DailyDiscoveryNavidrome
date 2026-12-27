@@ -388,6 +388,7 @@ def revoke_all_local_sessions(identifier: str | None = None, *, except_token: st
 def disable_local_auth() -> None:
     """Called when switching from downloaders_only to full Navidrome SSO mode."""
     with db_tx() as conn:
+        conn.execute("DELETE FROM web_sessions WHERE auth_type='local'")
         conn.execute("DELETE FROM local_sessions")
         conn.execute("DELETE FROM local_auth")
 

@@ -55,6 +55,7 @@ DOWNLOADERS_ONLY=0
 ACTIVATE_NAVIDROME=0
 PROVIDERS_DISCLAIMER_ACCEPTED=0
 
+LANG_FLAG_VAL=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)                 MODE="check"; shift ;;
@@ -67,20 +68,26 @@ while [[ $# -gt 0 ]]; do
     --activate-navidrome)    ACTIVATE_NAVIDROME=1; shift ;;
     --reset-admin-password)  MODE="reset_admin_password"; shift ;;
     --allow-plaintext-backup) ALLOW_PLAINTEXT_BACKUP=1; shift ;;
-    --reniew-session)        MODE="renew_session"; shift ;;
+    --reniew-session|--renew-session) MODE="renew_session"; shift ;;
     --remove)                MODE="remove"; shift ;;
     --lang)
-      if [[ $# -eq 2 && ( "${2:-}" == "en" || "${2:-}" == "ru" ) && "$MODE" == "install" ]]; then
-        UI_LANG="$2"; LANG_PRE_SELECTED=1; shift 2
-      else
-        MODE="lang"; UI_LANG_ARG="${2:-}"; shift 2
-      fi ;;
-    --ui-lang)               UI_LANG="${2:-en}"; LANG_PRE_SELECTED=1; shift 2 ;;
+      [[ $# -ge 2 ]] || { echo "Usage: $0 ... --lang <en|ru>"; exit 1; }
+      LANG_FLAG_VAL="$2"; UI_LANG_ARG="$2"
+      if [[ "$2" == "en" || "$2" == "ru" ]]; then
+        UI_LANG="$2"; LANG_PRE_SELECTED=1
+      fi
+      shift 2 ;;
+    --ui-lang)
+      [[ $# -ge 2 ]] || { echo "Usage: $0 ... --ui-lang <en|ru>"; exit 1; }
+      UI_LANG="${2:-en}"; LANG_PRE_SELECTED=1; shift 2 ;;
     --screen-wrapped)        SCREEN_WRAP_DONE=1; shift ;;
     --bootstrapped-from-git) BOOTSTRAPPED_FROM_GIT=1; shift ;;
-    *) echo "Usage: $0 [--check | --dry-run | --update | --localupdate | --restore | --reconfigure | --downloaders-only | --activate-navidrome | --reset-admin-password | --reniew-session | --remove | --lang <en|ru>]"; exit 1 ;;
+    *) echo "Usage: $0 [--check | --dry-run | --update | --localupdate | --restore | --reconfigure | --downloaders-only | --activate-navidrome | --reset-admin-password | --renew-session | --remove | --lang <en|ru>]"; exit 1 ;;
   esac
 done
+if [[ -n "$LANG_FLAG_VAL" && "$MODE" == "install" && "$DOWNLOADERS_ONLY" -eq 0 && "$ACTIVATE_NAVIDROME" -eq 0 && ( -f "$APP_DIR/.env" || -f "$APP_DIR/web_panel.py" ) ]]; then
+  MODE="lang"
+fi
 
 log()  { printf "\n\033[1;34m==>\033[0m %s\n" "$*" >&2; }
 ok()   { printf "\033[1;32m[OK]\033[0m %s\n" "$*" >&2; }
@@ -244,7 +251,7 @@ ask_yn() {
 _is_allowed_env_key() {
   case "$1" in
     APP_MODE|WEB_SESSION_TTL_HOURS|LOCAL_SESSION_TTL_HOURS|LOCAL_SCRYPT_N|UI_LANG|DD_REQUIRE_SHM|DD_MASTER_KEY_FILE|\
-    STATE_DIR|LOGS_DIR|LOG_FILE|DB_FILE|STATE_LOCK|MB_PREFETCH_LOCK|DD_MAINT_LOCK|\
+    STATE_DIR|STATE_FILE|BLACKLIST_FILE|MB_CACHE_FILE|RETRY_QUEUE_FILE|LOGS_DIR|LOG_FILE|DB_FILE|STATE_LOCK|MB_PREFETCH_LOCK|DD_MAINT_LOCK|\
     AUTH_CACHE_TTL_SEC|AWAITING_CONFIRM_TTL_HOURS|MAX_AWAITING_CONFIRM_PER_USER|\
     NAVIDROME_URL|NAVIDROME_PUBLIC_URL|NAVIDROME_DB_PATH|\
     ND_USER|ND_TOKEN|ND_SALT|NOW_PLAYING_MAX_MINUTES|SCAN_WAIT_SEC|SSO_AUTO_ALLOW|\
@@ -253,21 +260,21 @@ _is_allowed_env_key() {
     MB_PREFETCH_SLEEP_SEC|MB_RETRY_DELAY_MINUTES|WEB_PORT|YADAL_TMP_DIR|\
     MAX_QUEUE_TOTAL|MAX_QUEUE_PER_USER|JOBS_RETENTION_HOURS|JOBS_MAX_HISTORY|\
     YADAL_BIN|YADAL_INSTALL_SOURCE|YADAL_RELEASE_TAG|YADAL_QUALITY|TIDAL_COUNTRY|\
-    TIDAL_TOKEN|TIDAL_SESSION_FILES|YADAL_TIMEOUT_SEC|YADAL_URL_TIMEOUT_SEC|\
+    TIDAL_TOKEN|TIDAL_SESSION_FILES|YADAL_CONFIG_DIR|YADAL_SINGLE_CONFIG_HOME|YADAL_ALBUM_CONFIG_HOME|YADAL_TIMEOUT_SEC|YADAL_URL_TIMEOUT_SEC|\
     YADAL_DELAY_MIN_SEC|YADAL_DELAY_MAX_SEC|YADAL_BATCH_SIZE|YADAL_BATCH_PAUSE_MIN_SEC|\
     YADAL_BATCH_PAUSE_MAX_SEC|YAMDL_BIN|YAMDL_RELEASE_TAG|YAMDL_FORMAT|YAMDL_PROXY|YAMDL_ALLOW_PRIVATE_PROXY|\
     YAMDL_BACKEND|YAMDL_NATIVE_PLUGIN|YAMDL_TRACK_TIMEOUT_SEC|YAMDL_URL_TIMEOUT_SEC|\
     YAMDL_DELAY_MIN_SEC|YAMDL_DELAY_MAX_SEC|YAMDL_BATCH_SIZE|YAMDL_BATCH_PAUSE_MIN_SEC|\
     YAMDL_BATCH_PAUSE_MAX_SEC|GAMDL_BIN|GAMDL_ENABLED|GAMDL_STOREFRONT|GAMDL_CODEC_PRIORITY|\
-    GAMDL_DRM_FALLBACK|GAMDL_PLAYREADY_DEVICE|GAMDL_CONCURRENT_DOWNLOADS|GAMDL_URL_TIMEOUT_SEC|\
+    GAMDL_DRM_FALLBACK|GAMDL_PLAYREADY_DEVICE|GAMDL_CONCURRENT_DOWNLOADS|GAMDL_URL_TIMEOUT_SEC|GAMDL_MAX_AUTH_STATE_KB|\
     GAMDL_DELAY_MIN_SEC|GAMDL_DELAY_MAX_SEC|ZIP_PART_MAX_MB|ZIP_MAX_MB|ZIP_MAX_JOB_MB|ZIP_MAX_FILES_PER_JOB|ZIP_TOTAL_BUDGET_MB|ZIP_MIN_FREE_MB|ZIP_ALLOW_QUERY_TICKET|\
-    PROVIDER_PRIORITY|MAX_DOWNLOADS_PER_RUN|YADAL_MAX_FAILURES|MAX_RUN_MINUTES|\
+    PROVIDER_PRIORITY|APPLE_ISRC_CACHE_TTL_DAYS|MAX_DOWNLOADS_PER_RUN|YADAL_MAX_FAILURES|MAX_RUN_MINUTES|\
     DRY_RUN_DOWNLOAD|TOTAL_TRACKS|MAX_PER_ARTIST|RETENTION_DAYS|CRON_SLEEP_MAX_SEC|\
     MUSIC_ROOT|DISCOVERY_DIR|VARIOUS_DIR|VARIOUS_ALBUMS_DIR|\
-    NEXTCLOUD_ENABLED|NEXTCLOUD_PUBLIC_URL|NEXTCLOUD_OCC_CMD|NEXTCLOUD_USER|\
+    NEXTCLOUD_ENABLED|NEXTCLOUD_URL|NEXTCLOUD_PUBLIC_URL|NEXTCLOUD_OCC_CMD|NEXTCLOUD_USER|\
     NC_PATH_MUSIC|NC_PATH_DISCOVERY|NC_PATH_VARIOUS|NC_PATH_VARIOUS_ALBUMS|\
     LOG_FORMAT|DEDUP_CROSS_USER|DEDUP_CROSS_USER_MODE|SUBSONIC_ALLOW_EMPTY_OWNER|\
-    ENABLE_OPENAPI_DOCS|MANAGED_ALLOW_LEGACY_UNVERIFIED|BLACKLIST_TTL_DAYS|REVOKED_TOKEN_MAX_DAYS|REVOKED_VERIFIED_TOKEN_MAX_DAYS)
+    ALLOW_SYSTEM_STARTSCAN|APP_VERSION|LOG_LEVEL|DD_CLEAR_SITE_DATA|ENABLE_OPENAPI_DOCS|MANAGED_ALLOW_LEGACY_UNVERIFIED|BLACKLIST_TTL_DAYS|REVOKED_TOKEN_MAX_DAYS|REVOKED_VERIFIED_TOKEN_MAX_DAYS)
       return 0 ;;
     *)
       return 1 ;;
@@ -286,7 +293,7 @@ load_env_safe() {
     _is_allowed_env_key "$k" || continue
     if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
       v="${v:1:${#v}-2}"
-      v="${v//\\n/$'\n'}"; v="${v//\\\\/\\}"; v="${v//\\\"/\"}"; v="${v//\\\$/\$}"; v="${v//\\\`/\`}"
+      v="${v//\\\\/$'\x1f'}"; v="${v//\\n/$'\n'}"; v="${v//\\r/$'\r'}"; v="${v//\\t/$'\t'}"; v="${v//\\\"/\"}"; v="${v//\\\$/\$}"; v="${v//\\\`/\`}"; v="${v//$'\x1f'/\\}"
     elif [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
       v="${v:1:${#v}-2}"
     fi
@@ -299,7 +306,7 @@ write_env_file() {
   local target="$1" drop_nd_pass="${2:-1}" example_path="" p
   for p in "$SRC_DIR/.env.example" "$APP_DIR/.env.example"; do [[ -f "$p" ]] && example_path="$p" && break; done
   python3 - "$target" "$example_path" "$drop_nd_pass" <<'PY'
-import os, re, sys
+import os, re, sys, tempfile
 from pathlib import Path
 
 target = Path(sys.argv[1])
@@ -309,6 +316,27 @@ obsolete_keys = {"WEB_USER", "WEB_PASS"}
 if drop_nd_pass:
     obsolete_keys.add("ND_PASS")
 
+def unquote_env(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        q = val[0]
+        inner = val[1:-1]
+        if q == '"':
+            buf = []
+            i = 0
+            mp = {'"': '"', "\\": "\\", "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
+            while i < len(inner):
+                ch = inner[i]
+                if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in mp:
+                    buf.append(mp[inner[i + 1]])
+                    i += 2
+                    continue
+                buf.append(ch)
+                i += 1
+            return "".join(buf)
+        return inner
+    return val
+
 existing_vals: dict[str, str] = {}
 if target.exists():
     for raw in target.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -316,14 +344,13 @@ if target.exists():
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        k, v = k.strip(), v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
-            v = v[1:-1]
+        k = k.strip()
+        v = unquote_env(v)
         if k not in obsolete_keys:
             existing_vals[k] = v
 
 def esc_double(val: str) -> str:
-    return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`").replace("\n", "\\n")
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`").replace("\r", "\\r").replace("\n", "\\n")
 
 def resolve_value(key: str, default_val: str) -> str:
     if key in os.environ and os.environ[key] != "":
@@ -341,11 +368,9 @@ if example and example.exists():
         if not m:
             lines.append(raw)
             continue
-        k, default_raw = m.group(1), m.group(2).strip()
+        k, default_raw = m.group(1), unquote_env(m.group(2))
         if k in obsolete_keys:
             continue
-        if len(default_raw) >= 2 and default_raw[0] == default_raw[-1] and default_raw[0] in ('"', "'"):
-            default_raw = default_raw[1:-1]
         lines.append(f'{k}="{esc_double(resolve_value(k, default_raw))}"')
         seen_keys.add(k)
 
@@ -354,7 +379,19 @@ for k, v in existing_vals.items():
         lines.append(f'{k}="{esc_double(v)}"')
 
 target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+payload = ("\n".join(lines).rstrip() + "\n").encode("utf-8")
+fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(target.parent))
+tmp_p = Path(tmp_name)
+try:
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp_p, 0o600)
+    os.replace(tmp_p, target)
+except BaseException:
+    tmp_p.unlink(missing_ok=True)
+    raise
 PY
 }
 
@@ -610,17 +647,13 @@ PY_MAN_EOF
     cb_rc=$?
     set -e
     if [[ "$cb_rc" -eq 0 ]]; then
-      printf "%s
-" "$cb_out" > "$stage_dir/crontab.bak"
-      printf "ok
-" > "$stage_dir/crontab.status"
+      printf "%s\n" "$cb_out" > "$stage_dir/crontab.bak"
+      printf "ok\n" > "$stage_dir/crontab.status"
     elif printf "%s" "$cb_out" | grep -qi "no crontab"; then
       : > "$stage_dir/crontab.bak"
-      printf "empty
-" > "$stage_dir/crontab.status"
+      printf "empty\n" > "$stage_dir/crontab.status"
     else
-      printf "error
-" > "$stage_dir/crontab.status"
+      printf "error\n" > "$stage_dir/crontab.status"
     fi
   fi
 
@@ -703,8 +736,7 @@ restore_crontab_entry() {
   tmp_cron="$(mktemp)"
   if [[ "$rc" -eq 0 ]]; then
     had_cron=1
-    printf "%s
-" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
+    printf "%s\n" "$old_cron" | grep -vF "${APP_DIR}/daily_discovery.py" > "$tmp_cron" || true
   elif printf "%s" "$old_cron" | grep -qi "no crontab"; then
     : > "$tmp_cron"
   else
@@ -713,8 +745,7 @@ restore_crontab_entry() {
   fi
 
   if [[ -n "$snap_line" ]]; then
-    printf "%s
-" "$snap_line" >> "$tmp_cron"
+    printf "%s\n" "$snap_line" >> "$tmp_cron"
     crontab -u "$user" "$tmp_cron"
   elif [[ "$had_cron" -eq 1 ]]; then
     if [[ -s "$tmp_cron" ]]; then crontab -u "$user" "$tmp_cron"
@@ -861,8 +892,7 @@ PY_KEY_CHK_EOF
   mkdir -p "$STATE_DIR"
   local key_backup="$BACKUP_KEYS_DIR/.master.key.${snap_ts}"
   local target_key="$live_key"
-  [[ -s "$snap_dir/master_key.path" ]] && target_key="$(head -n1 "$snap_dir/master_key.path" | tr -d '
-')"
+  [[ -s "$snap_dir/master_key.path" ]] && target_key="$(head -n1 "$snap_dir/master_key.path" | tr -d '\r\n')"
   if [[ -f "$snap_dir/app/state/.master.key" ]]; then
     mkdir -p "$(dirname "$target_key")"
     install -m 0600 -o "$rest_user" -g "$rest_group" "$snap_dir/app/state/.master.key" "$target_key"
@@ -882,8 +912,7 @@ PY_KEY_CHK_EOF
   SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")}"
 
   local target_db=""
-  [[ -s "$snap_dir/db_file.path" ]] && target_db="$(head -n1 "$snap_dir/db_file.path" | tr -d '
-')"
+  [[ -s "$snap_dir/db_file.path" ]] && target_db="$(head -n1 "$snap_dir/db_file.path" | tr -d '\r\n')"
   if [[ -z "$target_db" ]]; then
     load_env_safe "$APP_DIR/.env"
     target_db="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
@@ -1296,8 +1325,26 @@ spec.loader.exec_module(mod)
 print("yamdl_native:", mod.get_capabilities())
 PY_CHK_YN
   fi
+  if [[ -x "${APP_DIR}/venv/bin/python" && -f "${DB_FILE:-$STATE_DIR/daily_discovery.db}" ]]; then
+    runuser -u "$check_user" -- env PYTHONPATH="${APP_DIR}" "${APP_DIR}/venv/bin/python" - <<'PY_CHK_LB' 2>/dev/null || true
+from discovery_modules.config import env_str
+from discovery_modules.db import get_user, list_users
+from discovery_modules.local_auth import is_downloaders_only
+if not is_downloaders_only():
+    env_tok = bool(env_str("LISTENBRAINZ_TOKEN", ""))
+    for row in list_users():
+        u = get_user(row["user_id"]) or {}
+        if not u.get("service_active") and not u.get("is_admin"):
+            continue
+        has_tok = bool(u.get("lb_token"))
+        st = u.get("lb_token_decrypt_status", "empty")
+        print(f"LB token ({u.get('username')}): lb_user={'set' if u.get('lb_user') else 'empty'}, token={'ok' if has_tok else st}")
+        if u.get("is_admin") and env_tok and not has_tok:
+            print("  [WARN] LISTENBRAINZ_TOKEN is set in .env, but admin lb_token_enc in SQLite is empty/unreadable!")
+PY_CHK_LB
+  fi
 
-  if ss -tln 2>/dev/null | grep -q ":${port} "; then
+  if ss -tln 2>/dev/null | grep -F ":${port} " >/dev/null; then
     echo "Port ${port}: listening"
   else
     echo "Port ${port}: closed"
@@ -1384,7 +1431,7 @@ fetch_github_update_src() {
   if command -v git >/dev/null 2>&1 && git clone --depth 1 "${REPO_URL}.git" "$tmp_dir/repo" >/dev/null 2>&1; then
     SRC_DIR="$tmp_dir/repo"; ok "$(t "Downloaded latest sources via git" "Исходники загружены через git")"; return 0
   fi
-  if curl -fsSL "${REPO_URL}/archive/refs/heads/main.tar.gz" -o "$tmp_dir/main.tar.gz" && tar -xzf "$tmp_dir/main.tar.gz" -C "$tmp_dir" && [[ -d "$tmp_dir/DailyDiscoveryNavidrome-main" ]]; then
+  if curl --proto '=https' --tlsv1.2 -fsSL "${REPO_URL}/archive/refs/heads/main.tar.gz" -o "$tmp_dir/main.tar.gz" && tar -xzf "$tmp_dir/main.tar.gz" -C "$tmp_dir" && [[ -d "$tmp_dir/DailyDiscoveryNavidrome-main" ]]; then
     SRC_DIR="$tmp_dir/DailyDiscoveryNavidrome-main"; ok "$(t "Downloaded latest sources via archive" "Исходники загружены архивом")"; return 0
   fi
   err "$(t "Failed to fetch updates from GitHub" "Не удалось загрузить обновления с GitHub")"; return 1
@@ -1395,7 +1442,7 @@ check_listenbrainz_token() {
   [[ -z "$lb_token" ]] && return 0
   local tmp_json http_code valid
   tmp_json="$(mktemp)"
-  http_code="$(printf 'Authorization: Token %s\n' "$lb_token" | curl -s -o "$tmp_json" -w '%{http_code}' -H @- "https://api.listenbrainz.org/1/validate-token" || echo 000)"
+  http_code="$(printf 'Authorization: Token %s\n' "$lb_token" | curl --proto '=https' --tlsv1.2 -s -o "$tmp_json" -w '%{http_code}' -H @- "https://api.listenbrainz.org/1/validate-token" || echo 000)"
   valid="$(python3 -c 'import json,sys; print("1" if json.load(open(sys.argv[1])).get("valid") else "0")' "$tmp_json" 2>/dev/null || echo 0)"
   rm -f "$tmp_json"
   if [[ "$http_code" == "200" && "$valid" == "1" ]]; then ok "$(t "ListenBrainz token verified" "Токен ListenBrainz подтверждён")"; return 0; fi
@@ -1483,6 +1530,105 @@ test_yadal_session_file() {
   if [[ "$ok_auth" -eq 1 ]]; then ok "$(t "Session check passed" "Проверка сессии пройдена")"; return 0; fi
   warn "$(t "Check your account, active subscription, internet connection, and access to TIDAL." "Проверьте учётную запись, подписку, интернет и доступ к TIDAL.")"
   return 1
+}
+
+encrypt_and_purge_plaintext_yadal_sessions() {
+  local overwrite_existing="${1:-0}"
+  [[ -x "$APP_DIR/venv/bin/python" ]] || return 0
+  local found="" p
+  local targets=("$APP_DIR/config/yadal/.local/share/yadal/session.json" "$APP_DIR/config/yadal/session.json" "$APP_DIR/config_single/yadal/session.json" "$APP_DIR/config_album/yadal/session.json")
+  for p in "${targets[@]}"; do
+    [[ -s "$p" ]] && found="$p" && break
+  done
+  [[ -n "$found" ]] || return 0
+  local enc_rc=0
+  set +e
+  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" - "$found" "$overwrite_existing" "${ND_USER:-${LOCAL_ADMIN_USER:-}}" <<'PY_YADAL_V3'
+import json, sys
+from pathlib import Path
+from discovery_modules.db import get_user, init_db, list_users
+from discovery_modules.security import get_user_state_dir_by_id, read_encrypted_bytes_v3, write_encrypted_bytes_v3
+
+src_p = Path(sys.argv[1])
+overwrite = (sys.argv[2] == "1")
+preferred_user = (sys.argv[3] if len(sys.argv) > 3 else "").strip()
+raw = src_p.read_bytes()
+doc = json.loads(raw.decode("utf-8", errors="strict"))
+if not isinstance(doc, dict) or not doc:
+    sys.exit(2)
+
+init_db()
+uid = ""
+if preferred_user:
+    u = get_user(preferred_user)
+    if u and u.get("user_id"):
+        uid = str(u["user_id"])
+if not uid:
+    for row in list_users():
+        if row.get("is_admin") and row.get("user_id"):
+            uid = str(row["user_id"])
+            break
+if not uid:
+    sys.exit(3)
+
+enc_p = get_user_state_dir_by_id(uid) / "yadal_session.enc"
+if enc_p.is_file() and enc_p.stat().st_size > 10 and not overwrite:
+    existing = read_encrypted_bytes_v3(enc_p, user_id=uid)
+    if existing:
+        print(f"kept:{uid}")
+        sys.exit(0)
+
+write_encrypted_bytes_v3(enc_p, raw, user_id=uid)
+if read_encrypted_bytes_v3(enc_p, user_id=uid) != raw:
+    sys.exit(4)
+print(f"encrypted:{uid}")
+PY_YADAL_V3
+  enc_rc=$?
+  set -e
+  if [[ "$enc_rc" -eq 0 ]]; then
+    for p in "${targets[@]}"; do
+      rm -f "$p"
+    done
+    ok "$(t 'TIDAL session encrypted into state/users/id_<uid>/yadal_session.enc; plaintext copies removed.' 'Сессия TIDAL зашифрована в state/users/id_<uid>/yadal_session.enc; открытые копии удалены.')"
+  elif [[ "$enc_rc" -eq 3 ]]; then
+    warn "$(t 'Admin user not in DB yet; plaintext session.json kept temporarily until DB sync.' 'Админ ещё не создан в БД; открытый session.json временно сохранён до синхронизации БД.')"
+  else
+    warn "$(t "Failed to encrypt session.json to v3 state (rc=$enc_rc); plaintext kept for safety." "Не удалось зашифровать session.json в v3-хранилище (rc=$enc_rc); файл сохранён.")"
+  fi
+}
+
+sync_admin_lb_from_env_if_missing() {
+  [[ -x "$APP_DIR/venv/bin/python" ]] || return 0
+  run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" - "${ND_USER:-}" <<'PY_SYNC_LB' || true
+import sys
+from discovery_modules.config import env_str
+from discovery_modules.db import get_user, list_users, update_user_profile
+from discovery_modules.local_auth import is_downloaders_only
+
+if is_downloaders_only():
+    sys.exit(0)
+env_u = env_str("LISTENBRAINZ_USER", "")
+env_t = env_str("LISTENBRAINZ_TOKEN", "")
+if not (env_u or env_t):
+    sys.exit(0)
+preferred = (sys.argv[1] if len(sys.argv) > 1 else "").strip()
+target = get_user(preferred) if preferred else None
+if not target:
+    for row in list_users():
+        if row.get("is_admin"):
+            target = get_user(row["user_id"])
+            break
+if not target:
+    sys.exit(0)
+kwargs = {}
+if env_u and not (target.get("lb_user") or "").strip():
+    kwargs["lb_user"] = env_u
+if env_t and not (target.get("lb_token") or "").strip() and target.get("lb_token_decrypt_status") == "empty":
+    kwargs["lb_token"] = env_t
+if kwargs:
+    update_user_profile(target["user_id"], **kwargs)
+    print(f"[OK] Backfilled missing ListenBrainz settings from .env for admin '{target.get('username')}'")
+PY_SYNC_LB
 }
 
 run_renew_session_menu() {
@@ -1861,7 +2007,7 @@ PY_YN_VER
   repo_slug="${repo_slug%.git}"
   repo_slug="${repo_slug%/}"
   if [[ -n "$repo_slug" ]]; then
-    latest_tag="$(curl -fsSL --max-time 10 "https://api.github.com/repos/${repo_slug}/releases/latest" 2>/dev/null \
+    latest_tag="$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 10 "https://api.github.com/repos/${repo_slug}/releases/latest" 2>/dev/null \
       | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("tag_name") or "").strip())' 2>/dev/null || true)"
   fi
 
@@ -1926,9 +2072,9 @@ NPDISCEN
   local tmp_dir base_dl
   tmp_dir="$(mktemp -d)"
   base_dl="${YAMDL_NATIVE_REPO_URL}/releases/latest/download"
-  if ! curl -fsSL "${base_dl}/yamdl_native.py" -o "$tmp_dir/yamdl_native.py" || \
-     ! curl -fsSL "${base_dl}/manifest.json" -o "$tmp_dir/manifest.json" || \
-     ! curl -fsSL "${base_dl}/SHA256SUMS" -o "$tmp_dir/SHA256SUMS"; then
+  if ! curl --proto '=https' --tlsv1.2 -fsSL "${base_dl}/yamdl_native.py" -o "$tmp_dir/yamdl_native.py" || \
+     ! curl --proto '=https' --tlsv1.2 -fsSL "${base_dl}/manifest.json" -o "$tmp_dir/manifest.json" || \
+     ! curl --proto '=https' --tlsv1.2 -fsSL "${base_dl}/SHA256SUMS" -o "$tmp_dir/SHA256SUMS"; then
     rm -rf "$tmp_dir"
     warn "$(t 'Could not download yamdl_native plugin release (repo/release not published yet?). Skipping; yamdl CLI fallback remains active.' 'Не удалось скачать релиз плагина yamdl_native (релиз ещё не опубликован?). Пропуск; останется yamdl CLI.')"
     return 0
@@ -2085,8 +2231,8 @@ acquire_yadal_binary() {
         fi
         local archive_name="yadal-linux-${pkg_arch}.tar.gz"
         local tmp_dir tmp_bin=""; tmp_dir="$(mktemp -d)"
-        if curl -fsSL "$y_arch_url" -o "$tmp_dir/${archive_name}"; then
-          if [[ -n "$y_sums_url" ]] && curl -fsSL "$y_sums_url" -o "$tmp_dir/SHA256SUMS"; then
+        if curl --proto '=https' --tlsv1.2 -fsSL "$y_arch_url" -o "$tmp_dir/${archive_name}"; then
+          if [[ -n "$y_sums_url" ]] && curl --proto '=https' --tlsv1.2 -fsSL "$y_sums_url" -o "$tmp_dir/SHA256SUMS"; then
             if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${archive_name}"; then
               rm -rf "$tmp_dir"; err "yadal SHA256 verification failed"; return 1
             fi
@@ -2139,7 +2285,7 @@ check_and_update_yadal() {
     local latest_tag="" y_arch_url="" y_sums_url=""
     read -r latest_tag y_arch_url y_sums_url < <(resolve_latest_yadal_release "$REPO_URL" "$pkg_arch" || true)
     if [[ -z "$latest_tag" || -z "$y_arch_url" ]]; then
-      log_debug "No yadal-* releases found in ${REPO_URL}; keeping current binary"
+      warn "$(t "No yadal-* releases found in ${REPO_URL}; keeping current binary" "Релизы yadal-* в ${REPO_URL} не найдены; оставляем текущий бинарник")"
       return 0
     fi
     if [[ "$latest_tag" == "${YADAL_RELEASE_TAG:-}" || "$cur_ver" == *"$latest_tag"* ]]; then
@@ -2148,8 +2294,8 @@ check_and_update_yadal() {
       if ask_yn "$(t "New yadal release ($latest_tag) found in ${REPO_URL}. Update?" "Найден новый релиз yadal ($latest_tag) в ${REPO_URL}. Обновить?")" "y"; then
         local tmp_dir tb="" arch_name="yadal-linux-${pkg_arch}.tar.gz"
         tmp_dir="$(mktemp -d)"
-        if curl -fsSL "$y_arch_url" -o "$tmp_dir/${arch_name}"; then
-          if [[ -n "$y_sums_url" ]] && curl -fsSL "$y_sums_url" -o "$tmp_dir/SHA256SUMS"; then
+        if curl --proto '=https' --tlsv1.2 -fsSL "$y_arch_url" -o "$tmp_dir/${arch_name}"; then
+          if [[ -n "$y_sums_url" ]] && curl --proto '=https' --tlsv1.2 -fsSL "$y_sums_url" -o "$tmp_dir/SHA256SUMS"; then
             if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${arch_name}"; then
               rm -rf "$tmp_dir"; err "yadal update aborted: SHA256 mismatch!"; return 1
             fi
@@ -2173,7 +2319,7 @@ check_and_update_yadal() {
     fi
   else
     local cb_tag
-    cb_tag="$(curl -fsSL "https://codeberg.org/api/v1/repos/tomkoid/yadal/releases/latest" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
+    cb_tag="$(curl --proto '=https' --tlsv1.2 -fsSL "https://codeberg.org/api/v1/repos/tomkoid/yadal/releases/latest" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
     if [[ -n "$cb_tag" && "$cur_ver" != *"$cb_tag"* ]]; then
       warn "$(t "Upstream yadal ($cb_tag) is available on codeberg.org/tomkoid/yadal (current: ${cur_ver:-unknown})." "Доступна новая версия yadal ($cb_tag) на codeberg.org/tomkoid/yadal (текущая: ${cur_ver:-неизвестна}).")"
       echo "  1) $(t "Rebuild from source (codeberg.org/tomkoid/yadal)" "Пересобрать из исходников")"
@@ -2206,7 +2352,7 @@ acquire_yamdl_binary() {
   case "$arch" in x86_64) pkg_arch="amd64" ;; aarch64) pkg_arch="arm64" ;; *) pkg_arch="amd64" ;; esac
 
   local rel_json=""
-  rel_json="$(curl -fsSL "https://api.github.com/repos/Stmol/yandex-music-downloader/releases/latest" 2>/dev/null || true)"
+  rel_json="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/Stmol/yandex-music-downloader/releases/latest" 2>/dev/null || true)"
   if [[ -n "$rel_json" ]]; then
     read -r latest_tag dl_url < <(REL_JSON="$rel_json" python3 - "$pkg_arch" <<'PY' 2>/dev/null
 import json, os, sys
@@ -2223,7 +2369,7 @@ PY
 ) || true
   fi
   if [[ -z "$latest_tag" ]]; then
-    local eff_url; eff_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/Stmol/yandex-music-downloader/releases/latest" 2>/dev/null || true)"
+    local eff_url; eff_url="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/Stmol/yandex-music-downloader/releases/latest" 2>/dev/null || true)"
     latest_tag="${eff_url##*/}"
   fi
   if [[ -z "$dl_url" && -n "$latest_tag" && "$latest_tag" != "latest" ]]; then
@@ -2249,8 +2395,8 @@ PY
   local tmp_dir dl_name sums_url; tmp_dir="$(mktemp -d)"
   dl_name="$(basename "${dl_url%%\?*}")"
   sums_url="https://github.com/Stmol/yandex-music-downloader/releases/download/${latest_tag}/SHA256SUMS"
-  if curl -fsSL "$dl_url" -o "$tmp_dir/${dl_name}"; then
-    if curl -fsSL "$sums_url" -o "$tmp_dir/SHA256SUMS"; then
+  if curl --proto '=https' --tlsv1.2 -fsSL "$dl_url" -o "$tmp_dir/${dl_name}"; then
+    if curl --proto '=https' --tlsv1.2 -fsSL "$sums_url" -o "$tmp_dir/SHA256SUMS"; then
       if ! verify_file_sha256sums "$tmp_dir/SHA256SUMS" "$tmp_dir/${dl_name}"; then
         rm -rf "$tmp_dir"; err "yamdl SHA256 verification failed"; return 1
       fi
@@ -2261,15 +2407,45 @@ PY
     cp -f "$tmp_dir/${dl_name}" "$tmp_dir/yamdl.zip"
     local yb=""
     yb="$(python3 - "$tmp_dir/yamdl.zip" "$tmp_dir" <<'PY'
-import sys, tarfile, zipfile
+import shutil, sys, tarfile, zipfile
 from pathlib import Path
-pkg, out = Path(sys.argv[1]), Path(sys.argv[2])
+pkg, out = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+def safe_dest(rel_name: str) -> Path | None:
+    p = Path(rel_name)
+    if not rel_name or p.is_absolute() or ".." in p.parts:
+        return None
+    dst = (out / p).resolve()
+    try:
+        dst.relative_to(out)
+    except ValueError:
+        return None
+    return dst
 if zipfile.is_zipfile(pkg):
-    with zipfile.ZipFile(pkg) as zf: zf.extractall(out)
+    with zipfile.ZipFile(pkg) as zf:
+        for info in zf.infolist():
+            if info.is_dir() or ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                continue
+            dst = safe_dest(info.filename)
+            if dst is None:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src_f, open(dst, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
 elif tarfile.is_tarfile(pkg):
-    with tarfile.open(pkg) as tf: tf.extractall(out)
+    with tarfile.open(pkg) as tf:
+        for member in tf.getmembers():
+            if not member.isreg():
+                continue
+            dst = safe_dest(member.name)
+            if dst is None:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src_f = tf.extractfile(member)
+            if src_f is not None:
+                with src_f, open(dst, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
 for p in out.rglob("*"):
-    if p.is_file() and p != pkg and p.name.startswith("yamdl") and p.read_bytes()[:4] == b"\x7fELF":
+    if p.is_file() and not p.is_symlink() and p != pkg and p.name.startswith("yamdl") and p.read_bytes()[:4] == b"\x7fELF":
         print(p); break
 else:
     if pkg.is_file() and pkg.read_bytes()[:4] == b"\x7fELF": print(pkg)
@@ -2292,7 +2468,7 @@ acquire_gamdl() {
   local cur_g="" latest_g=""
   if [[ -x "$APP_DIR/venv/bin/gamdl" ]]; then
     cur_g="$("$APP_DIR/venv/bin/pip" show gamdl 2>/dev/null | awk '/^Version:/{print $2}' || true)"
-    latest_g="$(curl -fsSL "https://pypi.org/pypi/gamdl/json" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])' 2>/dev/null || true)"
+    latest_g="$(curl --proto '=https' --tlsv1.2 -fsSL "https://pypi.org/pypi/gamdl/json" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])' 2>/dev/null || true)"
     if [[ -n "$cur_g" && -n "$latest_g" && "$cur_g" == "$latest_g" ]]; then
       ok "$(t "gamdl is already installed and up to date ($cur_g)" "Пакет для загрузки из Apple Music (gamdl) установлен и актуален ($cur_g)")"
       GAMDL_ENABLED_VAL="1"; return 0
@@ -2566,7 +2742,8 @@ EOF
   fi
   print_colored_nginx_box "Nginx Rate-Limit (${RATELIMIT_CONF})" "$ratelimit_snippet"
   print_colored_nginx_box "Inside Navidrome location / { ... }" "$footer_snippet"
-  print_colored_nginx_box "Nginx Server Block (Daily Discovery v2)" "$snippet"
+  print_colored_nginx_box "Nginx Server Block (Daily Discovery v3)" "$snippet"
+  warn "$(t "Note: Nginx add_header inside location overrides server-level headers (e.g. Strict-Transport-Security/HSTS). Repeat HSTS inside these location blocks if your server block sets it." "Примечание: директива add_header внутри location переопределяет заголовки уровня server (например Strict-Transport-Security/HSTS). При необходимости продублируйте HSTS внутри этих location.")"
 
   if [[ "$update_mode" -eq 1 ]]; then
     while ! ask_yn "$(t 'Have you read the new Nginx configuration above?' 'Вы прочитали информацию и новый пример конфигурации Nginx выше?')" "n"; do
@@ -3095,6 +3272,7 @@ if [[ "$MODE" == "renew_session" ]]; then
     fi
     if [[ -x "$APP_DIR/venv/bin/python" ]]; then
       run_db_migration "1"
+      encrypt_and_purge_plaintext_yadal_sessions "1"
     fi
     if systemctl is-active --quiet discovery-web.service 2>/dev/null; then
       systemctl restart discovery-web.service || true
@@ -3174,6 +3352,7 @@ if [[ "$MODE" == "install" ]]; then
     run_db_migration "1"
     prompt_local_admin_auth
     sync_local_admin_storage_from_env "${LOCAL_ADMIN_USER:-admin}"
+    encrypt_and_purge_plaintext_yadal_sessions "1"
     install_units_and_cron
     cleanup_yadal_build_env
     print_final_summary
@@ -3182,6 +3361,7 @@ if [[ "$MODE" == "install" ]]; then
     collect_env
     run_db_migration "1"
     sync_admin_db_from_env
+    encrypt_and_purge_plaintext_yadal_sessions "1"
     install_units_and_cron
     cleanup_yadal_build_env
     print_final_summary
@@ -3194,9 +3374,10 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
     fetch_github_update_src
     if [[ -f "$SRC_DIR/install.sh" ]]; then
       chmod 0755 "$SRC_DIR/install.sh"
-      EXTRA_FWD=()
+      EXTRA_FWD=(--ui-lang "$UI_LANG")
       [[ "$ACTIVATE_NAVIDROME" -eq 1 ]] && EXTRA_FWD+=(--activate-navidrome)
       [[ "$DOWNLOADERS_ONLY" -eq 1 ]] && EXTRA_FWD+=(--downloaders-only)
+      [[ "$ALLOW_PLAINTEXT_BACKUP" -eq 1 ]] && EXTRA_FWD+=(--allow-plaintext-backup)
       [[ "$SCREEN_WRAP_DONE" -eq 1 ]] && EXTRA_FWD+=(--screen-wrapped)
       exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git "${EXTRA_FWD[@]}"
     fi
@@ -3254,6 +3435,8 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
     fi
   fi
   run_db_migration "0"
+  sync_admin_lb_from_env_if_missing
+  encrypt_and_purge_plaintext_yadal_sessions "0"
   configure_nginx_flow "${WEB_PORT:-8765}" 1
   if [[ "$ACTIVATE_NAVIDROME" -eq 1 ]]; then
     activate_navidrome_flow
@@ -3283,9 +3466,10 @@ elif [[ "$MODE" == "reconfigure" ]]; then
     export APP_MODE="downloaders_only"
     collect_env_downloaders_only; deploy_files_and_perms; run_db_migration "1"
     prompt_local_admin_auth; sync_local_admin_storage_from_env "${LOCAL_ADMIN_USER:-admin}"
+    encrypt_and_purge_plaintext_yadal_sessions "1"
     install_units_and_cron; print_final_summary
   else
-    collect_env; deploy_files_and_perms; run_db_migration "1"; sync_admin_db_from_env; install_units_and_cron; print_final_summary
+    collect_env; deploy_files_and_perms; run_db_migration "1"; sync_admin_db_from_env; encrypt_and_purge_plaintext_yadal_sessions "1"; install_units_and_cron; print_final_summary
   fi
 fi
 

@@ -99,6 +99,15 @@ const I18N = {
     lbl_service_active: "Service active:",
     lbl_lb_user: "ListenBrainz user:",
     lbl_lb_token: "ListenBrainz token:",
+    ph_lb_token_set: "Saved (leave blank to keep existing)",
+    ph_lb_token_missing: "Not set — enter ListenBrainz token",
+    ph_lb_token_decrypt_err: "⚠ Decrypt error — re-enter token",
+    btn_lb_verify: "Verify",
+    lb_verifying: "Checking ListenBrainz token...",
+    lb_badge_ok: "ListenBrainz: OK",
+    lb_badge_missing: "ListenBrainz: NO TOKEN",
+    lb_badge_err: "ListenBrainz: ERROR",
+    fav_apple_unsupported: "Automatic favorites export is not supported for Apple Music. Export your playlist as M3U/TXT/CSV/JSON and upload it above.",
     lbl_prio: "Downloader priority:",
     lbl_weekly: "Sync Weekly Exploration/Jams:",
     btn_save_profile: "Save profile",
@@ -469,6 +478,15 @@ const I18N = {
     lbl_service_active: "Сервис активен:",
     lbl_lb_user: "Пользователь ListenBrainz:",
     lbl_lb_token: "Токен ListenBrainz:",
+    ph_lb_token_set: "Сохранён (оставьте пустым, чтобы не менять)",
+    ph_lb_token_missing: "Не задан — введите токен ListenBrainz",
+    ph_lb_token_decrypt_err: "⚠ Ошибка расшифровки — введите заново",
+    btn_lb_verify: "Проверить",
+    lb_verifying: "Проверка токена ListenBrainz...",
+    lb_badge_ok: "ListenBrainz: OK",
+    lb_badge_missing: "ListenBrainz: НЕТ ТОКЕНА",
+    lb_badge_err: "ListenBrainz: ОШИБКА",
+    fav_apple_unsupported: "Автоматический экспорт лайков из Apple Music не поддерживается. Экспортируйте плейлист в M3U/TXT/CSV/JSON и загрузите выше.",
     lbl_prio: "Приоритет загрузчиков:",
     lbl_weekly: "Синхронизация Weekly Exploration/Jams:",
     btn_save_profile: "Сохранить профиль",
@@ -1245,9 +1263,18 @@ async function logoutUser() {
   isAuthed = false;
   isAdmin = false;
   cachedAllJobs = [];
+  cachedAdminJobs = [];
+  adminUsersByName = {};
+  lastPlaylistParams = null;
+  lastPlaylistSchedule = null;
+  savedStorageState = {};
+  lastDedupProbe = null;
   dismissedJobIds.clear();
   lastLogText = null;
   document.getElementById("logs").textContent = "";
+  const _lbS = document.getElementById("lb-token-status"); if (_lbS) { _lbS.removeAttribute("data-verified"); _lbS.textContent = ""; }
+  ["prof-lb-user", "prof-lb-token", "warmup-text"].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
+  ["search-results-body", "admin-users-wrap", "admin-jobs-all-body", "yadal-pty-out", "yamdl-auth-box", "gamdl-api-status", "diag-out", "gamdl-pair-cmd"].forEach((id) => { const el = document.getElementById(id); if (el) el.replaceChildren(); });
   renderAllJobsViews();
   toggleMobileDrawer(false);
   showLogin(true);
@@ -1287,6 +1314,8 @@ async function checkAuthAndBoot() {
       showToast(currentLang === "ru" ? "Требуется сменить локальный пароль перед продолжением." : "Password change required before continuing.", "warn");
       return;
     }
+    const _dlW = document.getElementById("downloader-window"); if (_dlW) _dlW.style.display = "";
+    const _lgW = document.getElementById("logs-window"); if (_lgW) _lgW.style.display = "";
     document.querySelectorAll(".tab-btn").forEach((b) => { if ((b.id !== "btn-tab-admin" && b.id !== "btn-tab-admin-jobs") || isAdmin) b.style.display = ""; });
     await loadConfig({ preserveForms: false });
     await pollUnifiedJobs();
@@ -1520,6 +1549,16 @@ async function loadConfig(opts = {}) {
 
     if (!standalone) {
       overviewEl.appendChild(makeBadge(`Navidrome API: ${cfg.subsonic_ok ? "OK" : "ERROR"}`, Boolean(cfg.subsonic_ok)));
+      const lbSt = prof.lb_token_status || (prof.has_lb_token ? "set" : "missing");
+      if (lbSt === "set") overviewEl.appendChild(makeBadge(t("lb_badge_ok"), true));
+      else if (lbSt === "decrypt_error") overviewEl.appendChild(makeBadge(t("lb_badge_err"), false));
+      else overviewEl.appendChild(makeBadge(t("lb_badge_missing"), false));
+      const lbInp = document.getElementById("prof-lb-token");
+      if (lbInp) lbInp.placeholder = t(lbSt === "set" ? "ph_lb_token_set" : (lbSt === "decrypt_error" ? "ph_lb_token_decrypt_err" : "ph_lb_token_missing"));
+      const lbStatusEl = document.getElementById("lb-token-status");
+      if (lbStatusEl && !lbStatusEl.getAttribute("data-verified")) {
+        lbStatusEl.textContent = lbSt === "set" ? "" : (lbSt === "decrypt_error" ? t("ph_lb_token_decrypt_err") : t("ph_lb_token_missing"));
+      }
     }
 
     let anyProvAuth = false;
@@ -1609,6 +1648,26 @@ async function loadConfig(opts = {}) {
     }
   } catch (e) {
     document.getElementById("status-summary").textContent = "UI Error: " + e;
+  }
+}
+
+async function verifyListenBrainzToken() {
+  const stEl = document.getElementById("lb-token-status");
+  if (stEl) {
+    stEl.setAttribute("data-verified", "1");
+    stEl.textContent = t("lb_verifying");
+  }
+  try {
+    const res = await apiFetch("./api/user/listenbrainz/verify", { method: "POST" });
+    if (handleUnauthorized(res)) return;
+    const d = await res.json().catch(() => ({}));
+    if (stEl) {
+      stEl.replaceChildren();
+      stEl.appendChild(makeBadge(res.ok && d.ok ? ("✔ " + (d.detail || "OK")) : ("✖ " + (d.detail || d.status || "Error")), Boolean(res.ok && d.ok)));
+    }
+    showToast(d.detail || (d.ok ? "OK" : "Error"), res.ok && d.ok ? "ok" : (d.status === "unreachable" ? "warn" : "err"));
+  } catch (e) {
+    if (stEl) stEl.textContent = "✖ " + e;
   }
 }
 
@@ -1865,7 +1924,7 @@ function buildJobCard(job) {
     retryBtn.addEventListener("click", () => triggerScan(job.scope || "all"));
     actions.appendChild(retryBtn);
   }
-  if (job.can_cancel) {
+  if (job.can_cancel && st !== "awaiting_lossy_confirm") {
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "btn-retro btn-danger";
@@ -2127,6 +2186,10 @@ async function uploadWarmupFile() {
 }
 
 async function startWarmupFavorites(source) {
+  if (source === "gamdl") {
+    showToast(t("fav_apple_unsupported"), "info", 7000);
+    return;
+  }
   const msgEl = document.getElementById("warmup-status-msg");
   if (msgEl) msgEl.textContent = "...";
   const res = await apiFetch(`./api/lb/warmup/favorites/${encodeURIComponent(source)}/start`, { method: "POST" });
@@ -2231,14 +2294,17 @@ async function startYadalAuth() {
   updateYadalBox(await res.json());
   clearInterval(yadalPoll);
   yadalPoll = setInterval(async () => {
-    const r = await apiFetch("./api/providers/yadal/auth/status");
-    if (handleUnauthorized(r)) { clearInterval(yadalPoll); return; }
-    const s = await r.json();
-    updateYadalBox(s);
-    if (s.done) {
-      clearInterval(yadalPoll);
-      loadConfig({ preserveForms: true });
-    }
+    try {
+      const r = await apiFetch("./api/providers/yadal/auth/status");
+      if (handleUnauthorized(r)) { clearInterval(yadalPoll); return; }
+      if (!r.ok) return;
+      const s = await r.json();
+      updateYadalBox(s);
+      if (s.done) {
+        clearInterval(yadalPoll);
+        loadConfig({ preserveForms: true });
+      }
+    } catch (_) {}
   }, 2000);
 }
 
@@ -2272,14 +2338,17 @@ async function startYamdlAuth() {
   updateYamdlBox(await res.json());
   clearInterval(yamdlPoll);
   yamdlPoll = setInterval(async () => {
-    const r = await apiFetch("./api/providers/yamdl/auth/status");
-    if (handleUnauthorized(r)) { clearInterval(yamdlPoll); return; }
-    const s = await r.json();
-    updateYamdlBox(s);
-    if (s.done) {
-      clearInterval(yamdlPoll);
-      loadConfig({ preserveForms: true });
-    }
+    try {
+      const r = await apiFetch("./api/providers/yamdl/auth/status");
+      if (handleUnauthorized(r)) { clearInterval(yamdlPoll); return; }
+      if (!r.ok) return;
+      const s = await r.json();
+      updateYamdlBox(s);
+      if (s.done) {
+        clearInterval(yamdlPoll);
+        loadConfig({ preserveForms: true });
+      }
+    } catch (_) {}
   }, 2000);
 }
 
@@ -2332,14 +2401,17 @@ async function startGamdlAuth() {
   document.getElementById("gamdl-pty-out").textContent = (await res.json()).output || "";
   clearInterval(gamdlPoll);
   gamdlPoll = setInterval(async () => {
-    const r = await apiFetch("./api/providers/gamdl/auth/status");
-    if (handleUnauthorized(r)) { clearInterval(gamdlPoll); return; }
-    const s = await r.json();
-    document.getElementById("gamdl-pty-out").textContent = s.output || "";
-    if (s.done) {
-      clearInterval(gamdlPoll);
-      loadConfig({ preserveForms: true });
-    }
+    try {
+      const r = await apiFetch("./api/providers/gamdl/auth/status");
+      if (handleUnauthorized(r)) { clearInterval(gamdlPoll); return; }
+      if (!r.ok) return;
+      const s = await r.json();
+      document.getElementById("gamdl-pty-out").textContent = s.output || "";
+      if (s.done) {
+        clearInterval(gamdlPoll);
+        loadConfig({ preserveForms: true });
+      }
+    } catch (_) {}
   }, 2000);
 }
 
@@ -2996,6 +3068,10 @@ async function adminBindNavidromeId() {
     showToast(d.detail || "Bind failed", "err");
     return;
   }
+  const ndInp = document.getElementById("adm-nd-id");
+  const bindBtn = document.getElementById("btn-adm-bind-nd");
+  if (ndInp) ndInp.readOnly = true;
+  if (bindBtn) bindBtn.style.display = "none";
   showToast(`${t("adm_nd_id_bound")} ${uname} (${ndId})`, "ok");
   loadAdminOverview();
 }
@@ -3018,10 +3094,9 @@ function fillAdminUser(u, st, occProfileNames = []) {
   document.getElementById("adm-sso").checked = Boolean(u.sso_enabled);
   document.getElementById("adm-active").checked = Boolean(u.service_active);
   document.getElementById("adm-quota").value = u.quota_gb;
-  const _ps = (u.playlist_params && u.playlist_params.saved) || {};
-  const _pt = document.getElementById("adm-pl-total"); if (_pt) _pt.value = _ps.total_tracks ?? "";
-  const _pa = document.getElementById("adm-pl-artist"); if (_pa) _pa.value = _ps.max_per_artist ?? "";
-  const _pl = document.getElementById("adm-pl-local"); if (_pl) _pl.value = _ps.local_pct ?? "";
+  const _pt = document.getElementById("adm-pl-total"); if (_pt) _pt.value = u.raw_pl_total_tracks ?? "";
+  const _pa = document.getElementById("adm-pl-artist"); if (_pa) _pa.value = u.raw_pl_max_per_artist ?? "";
+  const _pl = document.getElementById("adm-pl-local"); if (_pl) _pl.value = u.raw_pl_local_pct ?? "";
   document.getElementById("adm-mr").value = st.music_root || "";
   const ndLibsEl = document.getElementById("adm-nd-libs-hint");
   if (ndLibsEl) {
@@ -3224,6 +3299,10 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
   const res = await apiFetch("./api/user/profile", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
+  if (res.ok && data.ok) {
+    const _lbS = document.getElementById("lb-token-status");
+    if (_lbS) { _lbS.removeAttribute("data-verified"); _lbS.textContent = ""; }
+  }
   showToast(data.ok ? "Profile saved" : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
   loadConfig();
 });
@@ -3954,7 +4033,9 @@ function scrollDocsToAnchor(anchorId) {
   const body = document.querySelector("#docs-modal .docs-modal-body");
   const content = document.getElementById("docs-content");
   if (!body || !content || !anchorId) return;
-  const targetSlug = slugifyHeading(decodeURIComponent(anchorId));
+  let decodedAnchor = anchorId;
+  try { decodedAnchor = decodeURIComponent(anchorId); } catch (_) {}
+  const targetSlug = slugifyHeading(decodedAnchor);
   if (!targetSlug) return;
   const headings = content.querySelectorAll("h1, h2, h3, h4");
   for (const h of headings) {
@@ -4335,6 +4416,7 @@ document.addEventListener("click", (e) => {
     case "scan": triggerScan(arg || "all"); break;
     case "activate-svc": activateUserService(); break;
     case "deactivate-svc": deactivateUserService(); break;
+    case "lb-verify": verifyListenBrainzToken(); break;
     case "warmup-upload": uploadWarmupFile(); break;
     case "warmup-fav": startWarmupFavorites(arg); break;
     case "yadal-auth": startYadalAuth(); break;

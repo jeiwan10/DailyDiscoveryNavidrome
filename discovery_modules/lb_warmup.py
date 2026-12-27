@@ -2,6 +2,7 @@
 """Isolated ListenBrainz history warm-up importer (dedicated thread & SQLite tables)."""
 import contextlib
 import csv
+import hashlib
 import io
 import json
 import re
@@ -30,6 +31,118 @@ _WARMUP_STARTED = False
 _WARMUP_THREAD: threading.Thread | None = None
 
 _EXTINF_RE = re.compile(r"^#EXTINF:[^,]*,(.*)$", re.IGNORECASE)
+
+_LB_VAL_LOCK = threading.Lock()
+_LB_VAL_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
+_LB_VAL_MAX = 256
+_LB_VAL_OK_TTL = 600.0
+_LB_VAL_ERR_TTL = 60.0
+
+
+def validate_listenbrainz_token(
+    lb_token: str,
+    *,
+    lb_user: str = "",
+    user_id: str = "",
+    decrypt_status: str = "ok",
+    force: bool = False,
+) -> dict:
+    """
+    Validates a ListenBrainz token via /1/validate-token with short in-memory cache.
+    Returns {ok, status, token_user, detail} where status is one of:
+      'ok' | 'missing' | 'decrypt_error' | 'invalid' | 'user_mismatch' | 'unreachable'
+    """
+    if decrypt_status not in ("ok", "ok_legacy_plain", "empty"):
+        return {
+            "ok": False,
+            "status": "decrypt_error",
+            "token_user": "",
+            "detail": f"ListenBrainz token could not be decrypted ({decrypt_status}). Re-save your token in Profile.",
+        }
+    tok = (lb_token or "").strip()
+    if not tok:
+        return {
+            "ok": False,
+            "status": "missing",
+            "token_user": "",
+            "detail": "ListenBrainz token is not set in Profile.",
+        }
+    exp_user = (lb_user or "").strip()
+    tok_hash = hashlib.sha256(tok.encode("utf-8", errors="ignore")).hexdigest()[:24]
+    ckey = (str(user_id or ""), tok_hash, exp_user.casefold())
+    now_m = time.monotonic()
+    if not force:
+        with _LB_VAL_LOCK:
+            hit = _LB_VAL_CACHE.get(ckey)
+            if hit is not None and now_m < hit[0]:
+                return dict(hit[1])
+
+    ua = env_str("MB_USER_AGENT", "DailyDiscoveryYadal/1.0 (https://example.com; admin@example.com)")
+    req = urllib.request.Request(
+        "https://api.listenbrainz.org/1/validate-token",
+        headers={"Authorization": f"Token {tok}", "Accept": "application/json", "User-Agent": ua},
+        method="GET",
+    )
+    res: dict
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        valid = bool(data.get("valid"))
+        tok_user = str(data.get("user_name") or "").strip()
+        if not valid:
+            res = {
+                "ok": False,
+                "status": "invalid",
+                "token_user": tok_user,
+                "detail": "ListenBrainz rejected token (invalid or revoked).",
+            }
+        elif exp_user and tok_user and tok_user.casefold() != exp_user.casefold():
+            res = {
+                "ok": False,
+                "status": "user_mismatch",
+                "token_user": tok_user,
+                "detail": f"ListenBrainz token belongs to '{tok_user}', which does not match Profile user '{exp_user}'.",
+            }
+        else:
+            res = {
+                "ok": True,
+                "status": "ok",
+                "token_user": tok_user,
+                "detail": f"ListenBrainz token is valid (user={tok_user or exp_user or '?'})",
+            }
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            res = {
+                "ok": False,
+                "status": "invalid",
+                "token_user": "",
+                "detail": f"ListenBrainz rejected token (HTTP {exc.code}).",
+            }
+        else:
+            res = {
+                "ok": False,
+                "status": "unreachable",
+                "token_user": "",
+                "detail": f"ListenBrainz validation temporarily unavailable (HTTP {exc.code}).",
+            }
+    except Exception as exc:
+        res = {
+            "ok": False,
+            "status": "unreachable",
+            "token_user": "",
+            "detail": f"ListenBrainz validation unreachable: {redact_secrets(str(exc), [tok])[:120]}",
+        }
+
+    ttl = _LB_VAL_OK_TTL if res["status"] == "ok" else _LB_VAL_ERR_TTL
+    with _LB_VAL_LOCK:
+        if len(_LB_VAL_CACHE) >= _LB_VAL_MAX:
+            expired = [k for k, v in _LB_VAL_CACHE.items() if now_m >= v[0]]
+            for k in expired:
+                _LB_VAL_CACHE.pop(k, None)
+            if len(_LB_VAL_CACHE) >= _LB_VAL_MAX:
+                _LB_VAL_CACHE.clear()
+        _LB_VAL_CACHE[ckey] = (time.monotonic() + ttl, dict(res))
+    return dict(res)
 _PATH_PREFIX_RE = re.compile(r"^\s*\d{1,3}[\.\)\-]\s+")
 _EXT_RE = re.compile(r"\.(?:flac|mp3|m4a|aac|ogg|opus|wav|alac)$", re.IGNORECASE)
 
@@ -83,7 +196,10 @@ def parse_playlist_bytes(filename: str, raw_bytes: bytes) -> list[dict]:
 
     items: list[dict] = []
     if ext == ".json":
-        doc = json.loads(text)
+        try:
+            doc = json.loads(text)
+        except RecursionError as exc:
+            raise ValueError("JSON playlist nesting is too deep") from exc
         arr = doc
         if isinstance(doc, dict):
             arr = doc.get("tracks") or doc.get("payload") or doc.get("items") or doc.get("listens") or []
@@ -103,22 +219,25 @@ def parse_playlist_bytes(filename: str, raw_bytes: bytes) -> list[dict]:
         return deduplicate_items(items)
 
     if ext == ".csv":
-        reader = csv.DictReader(io.StringIO(text))
-        if reader.fieldnames:
-            norm_fields = {f.strip().lower(): f for f in reader.fieldnames if f}
-            a_col = next((norm_fields[k] for k in ("artist", "artist_name", "creator", "исполнитель") if k in norm_fields), None)
-            t_col = next((norm_fields[k] for k in ("title", "track", "track_name", "name", "трек", "название") if k in norm_fields), None)
-            al_col = next((norm_fields[k] for k in ("album", "release", "release_name", "альбом") if k in norm_fields), None)
-            if a_col and t_col:
-                for row in reader:
-                    artist = str(row.get(a_col) or "").strip()
-                    title = str(row.get(t_col) or "").strip()
-                    album = str(row.get(al_col) or "").strip() if al_col else ""
-                    if artist and title:
-                        items.append({"artist": artist[:200], "album": album[:200], "title": title[:200]})
-                    if len(items) >= MAX_WARMUP_ITEMS:
-                        break
-                return deduplicate_items(items)
+        try:
+            reader = csv.DictReader(io.StringIO(text))
+            if reader.fieldnames:
+                norm_fields = {f.strip().lower(): f for f in reader.fieldnames if f}
+                a_col = next((norm_fields[k] for k in ("artist", "artist_name", "creator", "исполнитель") if k in norm_fields), None)
+                t_col = next((norm_fields[k] for k in ("title", "track", "track_name", "name", "трек", "название") if k in norm_fields), None)
+                al_col = next((norm_fields[k] for k in ("album", "release", "release_name", "альбом") if k in norm_fields), None)
+                if a_col and t_col:
+                    for row in reader:
+                        artist = str(row.get(a_col) or "").strip()
+                        title = str(row.get(t_col) or "").strip()
+                        album = str(row.get(al_col) or "").strip() if al_col else ""
+                        if artist and title:
+                            items.append({"artist": artist[:200], "album": album[:200], "title": title[:200]})
+                        if len(items) >= MAX_WARMUP_ITEMS:
+                            break
+                    return deduplicate_items(items)
+        except csv.Error as exc:
+            raise ValueError(f"Malformed CSV playlist: {exc}") from exc
         # Fallback to plain line-by-line parsing
         return parse_text_tracks(text)
 
@@ -204,7 +323,7 @@ def fetch_navidrome_favorites(username: str) -> list[dict]:
 
 def fetch_yadal_favorites(username: str) -> list[dict]:
     from discovery_modules.providers.yadal import _load_tidal_session_auth, _tidal_api_get, get_user_session_files
-    from discovery_modules.security import read_encrypted_json
+    from discovery_modules.security import read_encrypted_json_v3
 
     sessions = get_user_session_files(username)
     if not sessions:
@@ -217,7 +336,8 @@ def fetch_yadal_favorites(username: str) -> list[dict]:
     user_id = ""
     p = Path(sess_file)
     try:
-        raw = read_encrypted_json(p, username=username) if p.suffix == ".enc" else json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        uid_y = resolve_user_id(username) or username
+        raw = read_encrypted_json_v3(p, user_id=uid_y, legacy_username=username) if p.suffix == ".enc" else json.loads(p.read_text(encoding="utf-8", errors="replace"))
         uinfo = raw.get("user_info") if isinstance(raw.get("user_info"), dict) else {}
         sess = raw.get("session") if isinstance(raw.get("session"), dict) else {}
         user_id = str(uinfo.get("id") or uinfo.get("userId") or sess.get("user_id") or sess.get("userId") or "").strip()
@@ -321,8 +441,16 @@ def enqueue_warmup_job(username: str, source: str, items: list[dict]) -> dict:
     u = get_user(username)
     if not u or not is_user_background_allowed(u):
         raise PermissionError("Account access is disabled.")
-    if not u.get("lb_token"):
-        raise PermissionError("ListenBrainz token is required. Save it in your Profile first.")
+    lb_chk = validate_listenbrainz_token(
+        u.get("lb_token") or "",
+        lb_user=u.get("lb_user") or "",
+        user_id=str(u["user_id"]),
+        decrypt_status=str(u.get("lb_token_decrypt_status") or "empty"),
+    )
+    if lb_chk["status"] in ("missing", "decrypt_error", "invalid", "user_mismatch"):
+        raise PermissionError(lb_chk["detail"])
+    if lb_chk["status"] == "unreachable":
+        log_msg(f"[LB-WARMUP] {lb_chk['detail']} (proceeding with queue)", level="WARN", user=str(u["username"]))
     uid = str(u["user_id"])
     snap_name = str(u["username"])
     clean = deduplicate_items(items)
@@ -546,14 +674,23 @@ def _warmup_loop() -> None:
                         )
                     log_msg(f"[LB-WARMUP {job_id}] Cancelled: account SSO/background access disabled", level="WARN", user=username)
                     continue
-                lb_token = (u.get("lb_token") or "") if u else ""
-                if not lb_token:
+                lb_chk = validate_listenbrainz_token(
+                    (u.get("lb_token") or "") if u else "",
+                    lb_user=(u.get("lb_user") or "") if u else "",
+                    user_id=job_uid,
+                    decrypt_status=str((u or {}).get("lb_token_decrypt_status") or "empty"),
+                )
+                if lb_chk["status"] in ("missing", "decrypt_error", "invalid", "user_mismatch"):
                     with db_tx() as tx:
                         tx.execute(
                             "UPDATE lb_warmup_jobs SET status='error', error=?, finished_at=? WHERE job_id=?",
-                            ("ListenBrainz token missing", time.time(), job_id),
+                            (lb_chk["detail"][:180], time.time(), job_id),
                         )
+                    log_msg(f"[LB-WARMUP {job_id}] Aborted: {lb_chk['detail']}", level="ERROR", user=username)
                     continue
+                if lb_chk["status"] == "unreachable":
+                    log_msg(f"[LB-WARMUP {job_id}] {lb_chk['detail']}", level="WARN", user=username)
+                lb_token = str((u or {}).get("lb_token") or "")
 
                 log_msg(f"[LB-WARMUP {job_id}] Starting import ({job['total_items']} tracks, source={job['source']})", user=username)
                 base_ts = int(time.time()) - 3600

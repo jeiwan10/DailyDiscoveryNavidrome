@@ -14,12 +14,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -32,12 +32,13 @@ jobs:
         run: |
           python -m py_compile daily_discovery.py mb_prefetch.py web_panel.py discovery_modules/*.py discovery_modules/*/*.py
           bash -n install.sh
+          if command -v node >/dev/null 2>&1; then node --check static/app.js static/footer_link.js; fi
 
       - name: Package release archives and generate SHA256SUMS
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
-            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v2.1.4")"
+            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v3.0.0")"
           fi
           ARCHIVE_BASE="DailyDiscoveryNavidrome-${TAG_NAME}"
 
@@ -58,7 +59,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
-            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v2.1.4")"
+            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v3.0.0")"
           fi
           ARCHIVE_BASE="DailyDiscoveryNavidrome-${TAG_NAME}"
           gh release create "$TAG_NAME" \

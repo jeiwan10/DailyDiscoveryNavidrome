@@ -210,8 +210,12 @@ def normalize_media_input(raw: str) -> str | None:
     return normalize_media_url_shared(raw)
 
 
-def _sanitize_filename(name: str, fallback: str = "download") -> str:
-    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|]+', " ", name)).strip(" .")[:180] or fallback
+def _sanitize_filename(name: str, fallback: str = "download", max_bytes: int = 160) -> str:
+    s = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', " ", str(name or ""))).strip(" .")
+    while len(s.encode("utf-8")) > max_bytes:
+        s = s[:-1]
+    s = s.rstrip(" .")
+    return s or fallback
 
 
 def _build_zip_basename(dl_dir: Path, files: list[Path]) -> str:
@@ -614,7 +618,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             update_job_progress(job_id, pct, stage, detail_txt)
 
         def _watchdog() -> None:
-            while not watch_stop.wait(1.0):
+            while not watch_stop.wait(3.0):
                 if cancel_ev.is_set():
                     return
                 if is_job_cancel_requested(job_id):
@@ -899,6 +903,15 @@ def _worker_loop(lane: str = "batch") -> None:
                 init_db()
                 cleanup_expired_zip_jobs(ZIP_ROOT)
                 cleanup_old_jobs()
+                with contextlib.suppress(Exception):
+                    c_b = get_conn()
+                    try:
+                        c_b.execute(
+                            "DELETE FROM playlist_schedule_batches WHERE completed_at > 0 AND completed_at < ?",
+                            (time.time() - 30 * 86400.0,),
+                        )
+                    finally:
+                        c_b.close()
                 _cleanup_orphan_zip_dirs()
                 _check_scheduled_playlist_runs()
                 last_cleanup = time.time()
@@ -920,7 +933,7 @@ def _worker_loop(lane: str = "batch") -> None:
                 username = str(user_obj.get("username") or username)
             user_lang = user_obj.get("ui_lang") or None
 
-            if job_type in ("discovery_run", "weekly_sync", "provider_download"):
+            if job_type in ("discovery_run", "weekly_sync", "provider_download", "nextcloud_scan"):
                 g_ok, g_err = _verify_job_grant(user_id or username, job_type, payload)
                 if not g_ok:
                     log_msg(f"[JOB {job_id}] Cancelled before execution: {g_err}", level="WARN", user=username)

@@ -71,7 +71,7 @@ def load_env_file(env_path: Path = SCRIPT_DIR / ".env", *, override: bool = True
             os.environ[key] = val
 
 
-load_env_file()
+load_env_file(override=False)
 
 STATE_DIR = Path(os.getenv("STATE_DIR") or str(SCRIPT_DIR / "state"))
 LOGS_DIR = Path(os.getenv("LOGS_DIR") or str(SCRIPT_DIR / "logs"))

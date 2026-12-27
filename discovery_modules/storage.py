@@ -2,6 +2,7 @@
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -30,7 +31,7 @@ from discovery_modules.db import (
 )
 from discovery_modules.i18n import tr
 from discovery_modules.logger import log_debug, log_msg
-from discovery_modules.providers.base import build_sanitized_subprocess_env
+from discovery_modules.providers.base import build_sanitized_subprocess_env, move_file_unique_atomic
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wave", ".alac", ".aiff", ".aif", ".ape", ".wv", ".tta", ".wma", ".mka", ".dsf", ".dff"}
 
@@ -530,7 +531,8 @@ def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
                 if (
                     not re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?", u_spec)
                     or u_parts[0] in ("0", "root")
-                    or (len(u_parts) == 2 and u_parts[1] in ("0", "root"))
+                    or (u_parts[0].lstrip("+").isdigit() and int(u_parts[0]) == 0)
+                    or (len(u_parts) == 2 and (u_parts[1] in ("0", "root") or (u_parts[1].lstrip("+").isdigit() and int(u_parts[1]) == 0)))
                 ):
                     return False, "Invalid container user/group for occ."
                 idx += 2
@@ -627,7 +629,7 @@ def _is_allowed_symlink_target(full_path: Path, username: str) -> bool:
                 return target_real == Path(str(row["target_path"])).resolve()
             except OSError:
                 return False
-        if env_bool("DEDUP_CROSS_USER", False):
+        if get_dedup_settings(probe_fs=False)["dedup_cross_user"]:
             if conn.execute("SELECT 1 FROM global_library_index WHERE file_path=?", (str(target_real),)).fetchone():
                 return os.access(target_real, os.R_OK)
         else:
@@ -840,6 +842,8 @@ def confirm_and_setup_user_storage(
 
     root_p = Path(music_root).resolve()
     disc_p = Path(discovery_dir).resolve()
+    var_p = Path(various_dir).resolve()
+    var_alb_p = Path(various_albums_dir).resolve()
     if disc_p == root_p:
         msg = "discovery_dir must be inside music_root and cannot equal music_root"
         _report("error", 100, msg)
@@ -848,6 +852,14 @@ def confirm_and_setup_user_storage(
         disc_p.relative_to(root_p)
     except ValueError:
         msg = "discovery_dir must be inside music_root"
+        _report("error", 100, msg)
+        return False, msg
+    if var_p == disc_p or var_p.is_relative_to(disc_p) or disc_p.is_relative_to(var_p):
+        msg = "various_dir and discovery_dir must not overlap"
+        _report("error", 100, msg)
+        return False, msg
+    if var_alb_p == disc_p or var_alb_p.is_relative_to(disc_p) or disc_p.is_relative_to(var_alb_p):
+        msg = "various_albums_dir and discovery_dir must not overlap"
         _report("error", 100, msg)
         return False, msg
 
@@ -888,15 +900,25 @@ def confirm_and_setup_user_storage(
                 pre_existing.append((label, d, old_mode))
                 touched_perms.append((d, old_mode))
             else:
+                missing_chain: list[Path] = []
+                cur_p = d
+                while not cur_p.exists() and cur_p != cur_p.parent:
+                    missing_chain.append(cur_p)
+                    cur_p = cur_p.parent
                 d.mkdir(parents=True, exist_ok=True)
-                newly_created.append(d)
+                newly_created.extend(reversed(missing_chain))
 
         _report("setting_perms", 60, "Applying 1775 permissions...")
         for _, d in dirs_to_prepare:
             os.chmod(d, 0o1775)
-            probe = d / f".dd_probe_{os.getpid()}"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
+            probe = d / f".dd_probe_{os.getpid()}_{os.urandom(3).hex()}"
+            pfd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                with os.fdopen(pfd, "wb") as pfh:
+                    pfh.write(b"ok")
+            finally:
+                with contextlib.suppress(OSError):
+                    probe.unlink(missing_ok=True)
 
         if nextcloud_enabled:
             _report("scanning_nc", 80, "Running Nextcloud occ scan...")
@@ -1131,7 +1153,11 @@ def enforce_user_quota(
             size_b = int(inode_size.get(ino_key, 0))
         log_msg(tr("quota_evict", mb=size_b / (1024 * 1024), name=fp.name), user=username)
         if not dry_run:
-            fp.unlink(missing_ok=True)
+            ok_u, u_reason = _safe_unlink_managed_nofollow(fp, discovery_dir, entry, username=username)
+            if not ok_u:
+                if u_reason == "missing":
+                    unregister_managed_file(fp)
+                continue
             unregister_managed_file(fp)
             changed = True
         if ino_key is not None:
@@ -1285,20 +1311,28 @@ def find_and_link_from_global_index(
             return actual_dst
 
         if eff_mode == "hardlink" and src_dev == target_dev:
-            log_msg(tr("dedup_hardlink", name=src_res.name), user=username)
-            if not dry_run:
-                cand_hl = dst
-                hl_idx = 0
-                while True:
-                    try:
-                        os.link(str(src_res), str(cand_hl))
-                        hl_res = cand_hl.resolve()
-                        register_managed_file(username, hl_res, norm, "dedup_hardlink")
-                        return hl_res
-                    except FileExistsError:
-                        hl_idx += 1
-                        cand_hl = dst.parent / f"{dst.stem}_{hl_idx}{dst.suffix}"
-            return dst
+            if dry_run:
+                log_msg(tr("dedup_hardlink", name=src_res.name), user=username)
+                return dst
+            cand_hl = dst
+            hl_idx = 0
+            while True:
+                try:
+                    os.link(str(src_res), str(cand_hl))
+                    log_msg(tr("dedup_hardlink", name=src_res.name), user=username)
+                    hl_res = cand_hl.resolve()
+                    register_managed_file(username, hl_res, norm, "dedup_hardlink")
+                    return hl_res
+                except FileExistsError:
+                    hl_idx += 1
+                    cand_hl = dst.parent / f"{dst.stem}_{hl_idx}{dst.suffix}"
+                except OSError as hl_exc:
+                    if hl_exc.errno not in (errno.EPERM, errno.EXDEV, errno.EMLINK, errno.EACCES):
+                        raise
+                    log_msg(f"[DEDUP] Hardlink blocked (errno={hl_exc.errno}) for {src_res.name}; falling back to copy", level="WARN", user=username)
+                    actual_dst = _safe_copy_regular_nofollow(src_res, dst)
+                    register_managed_file(username, actual_dst, norm, "dedup_copy")
+                    return actual_dst
 
         if not nextcloud_enabled and eff_mode == "hardlink":
             log_msg(tr("dedup_symlink", name=src_res.name), user=username)
@@ -1324,6 +1358,91 @@ def find_and_link_from_global_index(
     return None
 
 
+def _safe_unlink_managed_nofollow(
+    full_path: Path,
+    discovery_dir: Path,
+    rec: dict,
+    *,
+    username: str = "",
+) -> tuple[bool, str]:
+    """Verifies parent dir_fd + O_NOFOLLOW fingerprint right before unlinking inside discovery_dir."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    f_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        disc_rp = discovery_dir.resolve(strict=True)
+        parent_rp = full_path.parent.resolve(strict=True)
+        if parent_rp != disc_rp and not parent_rp.is_relative_to(disc_rp):
+            return False, "outside_root"
+        p_fd = os.open(str(parent_rp), dir_flags)
+    except OSError:
+        return False, "missing"
+    try:
+        id_status = str(rec.get("identity_status") or "verified")
+        rec_ino = int(rec.get("inode") or 0)
+        rec_sym = str(rec.get("symlink_target") or "")
+        if id_status == "legacy_unverified" or rec_ino <= 0:
+            if not env_bool("MANAGED_ALLOW_LEGACY_UNVERIFIED", False):
+                return False, "legacy_unverified"
+            try:
+                lst = os.lstat(full_path.name, dir_fd=p_fd)
+            except FileNotFoundError:
+                return False, "missing"
+            if not (stat.S_ISREG(lst.st_mode) or stat.S_ISLNK(lst.st_mode)):
+                return False, "not_regular_file"
+            os.unlink(full_path.name, dir_fd=p_fd)
+            return True, "ok"
+
+        if rec_sym:
+            try:
+                lst = os.lstat(full_path.name, dir_fd=p_fd)
+            except FileNotFoundError:
+                return False, "missing"
+            if (
+                not stat.S_ISLNK(lst.st_mode)
+                or int(lst.st_dev) != int(rec.get("dev_id") or 0)
+                or int(lst.st_ino) != rec_ino
+                or int(lst.st_mtime_ns) != int(rec.get("mtime_ns") or 0)
+            ):
+                mark_managed_file_status(full_path, "conflict")
+                return False, "identity_conflict"
+            os.unlink(full_path.name, dir_fd=p_fd)
+            return True, "ok"
+
+        try:
+            fd = os.open(full_path.name, f_flags, dir_fd=p_fd)
+        except FileNotFoundError:
+            return False, "missing"
+        except OSError as oexc:
+            if oexc.errno == errno.ELOOP:
+                mark_managed_file_status(full_path, "conflict")
+                return False, "identity_conflict"
+            return False, "io_error"
+        try:
+            st_f = os.fstat(fd)
+            if not stat.S_ISREG(st_f.st_mode):
+                mark_managed_file_status(full_path, "conflict")
+                return False, "identity_conflict"
+            c_sha = hashlib.sha256(os.read(fd, 65536)).hexdigest()
+            if (
+                int(st_f.st_dev) != int(rec.get("dev_id") or 0)
+                or int(st_f.st_ino) != rec_ino
+                or int(st_f.st_size) != int(rec.get("size_bytes") or 0)
+                or int(st_f.st_mtime_ns) != int(rec.get("mtime_ns") or 0)
+                or (rec.get("sha256_prefix") and c_sha != str(rec.get("sha256_prefix")))
+            ):
+                mark_managed_file_status(full_path, "conflict")
+                log_msg(f"[F01] Refusing unlink on modified/replaced file '{full_path.name}'", level="WARN", user=username)
+                return False, "identity_conflict"
+        finally:
+            os.close(fd)
+        os.unlink(full_path.name, dir_fd=p_fd)
+        return True, "ok"
+    except OSError:
+        return False, "io_error"
+    finally:
+        os.close(p_fd)
+
+
 def safe_handle_managed_file(
     username: str,
     full_path: Path,
@@ -1346,24 +1465,27 @@ def safe_handle_managed_file(
 
     if action == "move":
         various_dir.mkdir(parents=True, exist_ok=True)
-        target = pick_free_target(various_dir, full_path)
         log_msg(tr("keep_liked", name=full_path.name), user=username)
         if full_path.is_symlink():
             if full_path.exists():
                 if not _is_allowed_symlink_target(full_path, username):
                     log_msg(tr("dd_path_guard", path=str(full_path), reason="symlink_target_rejected"), level="WARN", user=username)
                     return False
-                shutil.copy2(str(full_path.resolve(strict=True)), str(target))
-                with contextlib.suppress(OSError):
-                    if not target.is_symlink() and target.is_file():
-                        os.chmod(target, 0o644)
-            full_path.unlink(missing_ok=True)
+                src_real = full_path.resolve(strict=True)
+                _safe_copy_regular_nofollow(src_real, various_dir / full_path.name)
+            ok_u, u_reason = _safe_unlink_managed_nofollow(full_path, discovery_dir, m_rec, username=username)
+            if not ok_u and u_reason != "missing":
+                return False
         else:
-            shutil.move(str(full_path), str(target))
+            move_file_unique_atomic(full_path, various_dir, full_path.stem, full_path.suffix)
         unregister_managed_file(full_path)
         return True
     elif action == "delete":
-        full_path.unlink(missing_ok=True)
+        ok_u, u_reason = _safe_unlink_managed_nofollow(full_path, discovery_dir, m_rec, username=username)
+        if not ok_u:
+            if u_reason == "missing":
+                unregister_managed_file(full_path)
+            return False
         unregister_managed_file(full_path)
         return True
     return False

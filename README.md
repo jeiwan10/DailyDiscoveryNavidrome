@@ -157,7 +157,7 @@ All credentials are encrypted per user with HKDF-SHA256 (bound to immutable UUID
   - `Folder (optional)`: Custom subfolder name inside your destination.
   - `Destination`: Choose `Various`, `Various Albums`, `music`, or `Download ZIP`.
 - **Multipart ZIP Archives:** Large downloads are automatically split into manageable parts (e.g. 1.8 GB). Each part can be downloaded with a single click via secure temporary cookies and cleaned up afterwards with `Delete archive`.
-- **Yandex Music Lossy Policy (`auto` / `yes` / `no`):** In Downloaders Auth -> Yandex Music, choose *Download lossy if no lossless*: `Automatically` (default: scheduled runs download best available without prompting; manual UI downloads ask **once** if lossless is missing, resuming via `resume_from_idx`), `Yes` (never asks, falls back to max lossy), or `No` (never asks, strictly skips tracks without lossless).
+- **Yandex Music Lossy Policy (`auto` / `yes` / `no`):** In Downloaders Auth -> Yandex Music, choose *Download lossy if no lossless*: `Automatically` (default: scheduled runs download best available without prompting; manual UI downloads ask **once** if lossless is missing (when `yamdl_native` is enabled; pre-submit prompt applies to playlists), resuming via `resume_from_idx`), `Yes` (never asks, falls back to max lossy), or `No` (never asks, strictly skips tracks without lossless).
 - **Safe Task Cancellation:** Stopping an active download gives you the option to keep or delete partially downloaded files.
 
 ---
@@ -394,7 +394,7 @@ sudo bash install.sh --downloaders-only
   - `Папка (опционально)`: Имя подпапки в месте назначения.
   - `Назначение`: `Various`, `Various Albums`, `music` или `Скачать ZIP`.
 - **Многочастные ZIP-архивы:** Большие загрузки автоматически делятся на части (например по 1.8 ГБ). Каждая часть скачивается по защищённой временной cookie и может быть удалена кнопкой `Удалить архив`.
-- **Политика качества Яндекс.Музыки (`auto` / `yes` / `no`):** В настройках Яндекс.Музыки (вкладка «Загрузчики») доступен выбор «Качать в lossy, если нет lossless»: `Автоматически` (по умолчанию: автосборка по таймеру качает как получится без вопросов, а ручная загрузка в UI спрашивает **1 раз** при проблемах с lossless с продолжением по `resume_from_idx`), `Да` (никогда не спрашивает, всегда докачивает макс. доступный lossy) или `Нет` (никогда не спрашивает, строго пропускает треки без lossless).
+- **Политика качества Яндекс.Музыки (`auto` / `yes` / `no`):** В настройках Яндекс.Музыки (вкладка «Загрузчики») доступен выбор «Качать в lossy, если нет lossless»: `Автоматически` (по умолчанию: автосборка по таймеру качает как получится без вопросов, а ручная загрузка в UI спрашивает **1 раз** при проблемах с lossless (при активном плагине `yamdl_native`; предварительный выбор — для плейлистов) с продолжением по `resume_from_idx`), `Да` (никогда не спрашивает, всегда докачивает макс. доступный lossy) или `Нет` (никогда не спрашивает, строго пропускает треки без lossless).
 - **Безопасная отмена загрузки:** При остановке активного скачивания система предложит сохранить или удалить частично скачанные файлы.
 
 ---

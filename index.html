@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="icon" type="image/svg+xml" href="./static/favicon.svg">
 <link rel="stylesheet" href="./static/styles.css?v=w6">
@@ -207,7 +207,8 @@
             <form id="profileForm" method="post" autocomplete="off">
               <div class="form-row"><label data-i18n="lbl_service_active">Service active:</label><input type="checkbox" id="prof-active" name="service_active" value="1" class="switch-input" checked></div>
               <div class="form-row"><label for="prof-lb-user" data-i18n="lbl_lb_user">ListenBrainz user:</label><input type="text" id="prof-lb-user" name="lb_user" class="input-retro" autocomplete="off"></div>
-              <div class="form-row"><label for="prof-lb-token" data-i18n="lbl_lb_token">ListenBrainz token:</label><input type="password" id="prof-lb-token" name="lb_token" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
+              <div class="form-row"><label for="prof-lb-token" data-i18n="lbl_lb_token">ListenBrainz token:</label><input type="password" id="prof-lb-token" name="lb_token" class="input-retro" autocomplete="new-password" data-i18n-placeholder="ph_lb_token_missing" placeholder="Not set — enter ListenBrainz token"><button type="button" id="btn-lb-verify" class="btn-retro btn-tonal" data-action="lb-verify" data-i18n="btn_lb_verify">Verify</button></div>
+              <div id="lb-token-status" class="status-meta" style="margin:-2px 0 6px 0;"></div>
                             <input type="hidden" id="prof-prio" name="provider_priority" value="yadal,yamdl,gamdl">
               <div class="prio-header-row">
                 <span data-i18n="lbl_prio">Downloader priority:</span>
@@ -934,6 +935,6 @@
 
   <div id="dd-toast-container" class="dd-toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=y14"></script>
+  <script src="./static/app.js?v=y15"></script>
 </body>
 </html>

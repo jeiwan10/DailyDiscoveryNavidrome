@@ -82,7 +82,7 @@ To protect against unauthenticated resource exhaustion and denial-of-service via
 ```
 
 ### 3.1 Immutable UUID Identity & Per-User Key Derivation (v3.0.0)
-- **Immutable User Identity (W01):** Accounts are permanently keyed by an immutable 32-character hexadecimal UUIDv4 (`user_id`). In Navidrome mode, accounts are anchored to the tuple `(nd_instance_key, nd_external_id)`. Renaming usernames in Navidrome preserves all tokens, settings, and file history without credential re-encryption. Reusing a username with a different external account is rejected with `HTTP 403 Forbidden`.
+- **Immutable User Identity:** Accounts are permanently keyed by an immutable 32-character hexadecimal UUIDv4 (`user_id`). In Navidrome mode, accounts are anchored to the tuple `(nd_instance_key, nd_external_id)`. Renaming usernames in Navidrome preserves all tokens, settings, and file history without credential re-encryption. Reusing a username with a different external account is rejected with `HTTP 403 Forbidden`.
 - **HKDF-SHA256 Derivation:** Individual user encryption keys (`u3enc:`) are derived on-the-fly using `HKDF-SHA256` with the immutable user UUID:
   ```python
   HKDF(
@@ -92,7 +92,7 @@ To protect against unauthenticated resource exhaustion and denial-of-service via
       info=b"daily-discovery-user-key-v1"
   ).derive(master_key)
   ```
-- **Master Key Fail-Closed Protection (O02, #1):** The server verifies `.master.key` integrity against the database sentinel (`master_key_check`) and pre-existing encrypted entries during startup. If the key file is missing, empty, or unreadable, it fails closed with `MasterKeyMissingError`. If a key is present but does not decrypt the sentinel or database secrets, startup aborts immediately with `MasterKeyMismatchError`, and all write operations (`encrypt_user_secret`, `write_encrypted_bytes*`) are strictly blocked to prevent irreversible data corruption.
+- **Master Key Fail-Closed Protection:** The server verifies `.master.key` integrity against the database sentinel (`master_key_check`) and pre-existing encrypted entries during startup. If the key file is missing, empty, or unreadable, it fails closed with `MasterKeyMissingError`. If a key is present but does not decrypt the sentinel or database secrets, startup aborts immediately with `MasterKeyMismatchError`, and all write operations (`encrypt_user_secret`, `write_encrypted_bytes*`) are strictly blocked to prevent irreversible data corruption.
 
 ### 3.2 Collision-Free State Directories
 User state directories are derived strictly from the verified immutable UUID:
@@ -116,7 +116,7 @@ When launching external downloader binaries (`yadal`, `yamdl`, `gamdl`), the exe
 - **Per-User Encrypted Proxy:** Users can configure personal HTTP, HTTPS, SOCKS5, or SOCKS5h proxies via the UI. Proxy credentials are encrypted at rest in `yamdl_proxy.enc` and masked in logs (`user:pass@host` becomes `***:***@host`).
 - **Runtime `--token` Argument Limitation:** Upstream `yamdl download` accepts tokens only via command-line arguments. While Daily Discovery redacts tokens in logs, the Linux `/proc/<pid>/cmdline` file exposes process arguments to local users under default kernel permissions.
 - **Mitigation Options:**
-  1. Use the optional `DailyDiscoveryNavidrome-yamdl-native` plugin (`v1.3.1`), which keeps tokens and `encraw` decryption in Python RAM without invoking the `yamdl` CLI binary (both for `download_track` and `download_url`). Temporary audio staging uses `.yn_stage_*` under `outdir`, and `ffprobe`/`ffmpeg` run with sanitized env.
+  1. Use the optional `DailyDiscoveryNavidrome-yamdl-native` plugin (`v1.3.2`), which keeps tokens and `encraw` decryption in Python RAM without invoking the `yamdl` CLI binary (both for `download_track` and `download_url`). Temporary audio staging uses `.yn_stage_*` under `outdir`, and `ffprobe`/`ffmpeg` run with sanitized env.
   2. Multi-user systems can mount `/proc` with `hidepid=2` or `hidepid=invisible`.
 
 ---
@@ -236,7 +236,7 @@ Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'
 ## 3. Хранение учётных данных, шифрование и изоляция процессов
 
 ### 3.1 Неизменяемая идентичность UUID и производные ключи HKDF-SHA256 (v3.0.0)
-- **Неизменяемый ключ идентичности (W01):** В архитектуре v3.0.0 первичным ключом пользователя является 32-символьный hex UUIDv4 (`user_id`). В режиме Navidrome запись привязывается к паре `(nd_instance_key, nd_external_id)`. Переименование пользователя в Navidrome полностью сохраняет все токены, настройки и историю файлов. Повторное использование старого логина новым внешним аккаунтом блокируется с `HTTP 403 Forbidden`.
+- **Неизменяемый ключ идентичности:** В архитектуре v3.0.0 первичным ключом пользователя является 32-символьный hex UUIDv4 (`user_id`). В режиме Navidrome запись привязывается к паре `(nd_instance_key, nd_external_id)`. Переименование пользователя в Navidrome полностью сохраняет все токены, настройки и историю файлов. Повторное использование старого логина новым внешним аккаунтом блокируется с `HTTP 403 Forbidden`.
 - **Производные ключи HKDF-SHA256:** Ключи шифрования пользователей (`u3enc:`) вычисляются в оперативной памяти по неизменяемому UUID:
   ```python
   HKDF(
@@ -246,7 +246,7 @@ Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'
       info=b"daily-discovery-user-key-v1"
   ).derive(master_key)
   ```
-- **Защита мастер-ключа от подмены и порчи (O02, #1):** Сервер проверяет соответствие `.master.key` маркеру базы (`master_key_check`) и существующим зашифрованным записям. Если ключ отсутствует или пуст при наличии зашифрованных данных, запуск прерывается с `MasterKeyMissingError`. Если ключ подменён или повреждён, старт останавливается с `MasterKeyMismatchError`, а любые операции шифрования и записи секретов немедленно блокируются во избежание безвозвратной порчи данных.
+- **Защита мастер-ключа от подмены и порчи:** Сервер проверяет соответствие `.master.key` маркеру базы (`master_key_check`) и существующим зашифрованным записям. Если ключ отсутствует или пуст при наличии зашифрованных данных, запуск прерывается с `MasterKeyMissingError`. Если ключ подменён или повреждён, старт останавливается с `MasterKeyMismatchError`, а любые операции шифрования и записи секретов немедленно блокируются во избежание безвозвратной порчи данных.
 
 ### 3.2 Изолированные каталоги пользователей
 Каталоги пользователей на диске формируются строго по неизменяемому UUID:
@@ -269,7 +269,7 @@ state/users/id_<user_id>/
 ### 3.5 Прокси и особенности Яндекс.Музыки
 - **Персональный зашифрованный прокси:** Пользователь может настроить HTTP/SOCKS5 прокси в веб-панели. Данные шифруются в `yamdl_proxy.enc`, а пароли маскируются в логах.
 - **Особенность CLI yamdl:** Бинарник `yamdl` принимает токен через аргумент `--token`. В Linux параметры запущенных процессов видны в `/proc/<pid>/cmdline`.
-- **Решение:** Для максимальной изоляции используйте плагин `yamdl_native` v1.3.1 (токены и расшифровка `encraw` выполняются в памяти Python без вызова внешнего CLI; временные медиафайлы `.yn_stage_*` размещаются на диске в `outdir`, а `ffprobe`/`ffmpeg` запускаются с очищенным окружением) либо смонтируйте `/proc` с параметром `hidepid=2`.
+- **Решение:** Для максимальной изоляции используйте плагин `yamdl_native` v1.3.2 (токены и расшифровка `encraw` выполняются в памяти Python без вызова внешнего CLI; временные медиафайлы `.yn_stage_*` размещаются на диске в `outdir`, а `ffprobe`/`ffmpeg` запускаются с очищенным окружением) либо смонтируйте `/proc` с параметром `hidepid=2`.
 
 ---
 
@@ -324,7 +324,7 @@ state/users/id_<user_id>/
 
 ## 8. Additional Security Boundaries & Limitations / Дополнительные границы безопасности
 
-- **Server-Side Cookie Sessions & CSRF Protection (EN):** Browser authentication uses opaque 256-bit server-side sessions stored in `web_sessions` and transported via an `HttpOnly; SameSite=Strict` cookie (`dd_session`). Tokens are never stored in `localStorage`. All mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) enforce double-submit CSRF verification (`X-CSRF-Token` header matched against `csrf_token_hash`). Plaintext Navidrome JWT tokens are encrypted at rest on the server (`u3enc:`) and validated via in-memory cache (`AUTH_CACHE_TTL_SEC=15`). Deploying on a dedicated subdomain/origin is still recommended when exposing to the internet.
+- **Server-Side Cookie Sessions & CSRF Protection (EN):** Browser authentication uses opaque 256-bit server-side sessions stored in `web_sessions` and transported via an `HttpOnly; SameSite=Strict` cookie (`dd_session`). Tokens are never stored in `localStorage`. All mutating cookie-authenticated requests (`POST`/`PUT`/`PATCH`/`DELETE`) enforce double-submit CSRF verification (`X-CSRF-Token` header matched against `csrf_token_hash`); non-ambient `Bearer` / `X-ND-Token` API requests do not require CSRF. Plaintext Navidrome JWT tokens are encrypted at rest on the server (`u3enc:`) and validated via in-memory cache (`AUTH_CACHE_TTL_SEC=15`). Deploying on a dedicated subdomain/origin is still recommended when exposing to the internet.
 - **Token Revocation & Global Logout (EN):** Logging out is global across all browser sessions of the user: it bumps `auth_version`, revokes all `web_sessions`, pairing tokens, and `dd_zip_*` cookies for the user, and records verified Navidrome tokens up to their verified expiry (`REVOKED_VERIFIED_TOKEN_MAX_DAYS=365`; unverified tokens capped to `REVOKED_TOKEN_MAX_DAYS=7`). Transient Navidrome outages (`HTTP 503`) preserve existing `web_sessions` without false logout. Login requests verify `Origin` (scheme + host) and `Sec-Fetch-Site` against Login CSRF. If the server is unreachable during logout, the UI notifies the user that server-side revocation could not be confirmed.
 - **Grants & Account Lifecycle (EN):** Pairing tokens and ZIP download grants are bound to immutable `(user_id, auth_version)`. Password resets, role changes, SSO deactivation, or account deletion bump `auth_version`, immediately revoke all active web sessions, and automatically cancel queued background tasks (`discovery_run`, `weekly_sync`, `provider_download`, `lb_warmup_jobs`). Non-empty unbound profiles (`is_profile_non_empty`) require explicit administrator binding (`POST /api/admin/user/bind-nd-id`). Legacy `?ticket=` ZIP query parameters are disabled by default (`ZIP_ALLOW_QUERY_TICKET=0`).
 - **Space-Saving Deduplication Modes & Inode Safety (EN):** When cross-user library reuse is enabled (`DEDUP_CROSS_USER=1`), three modes are supported:

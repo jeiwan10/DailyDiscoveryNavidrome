@@ -110,7 +110,12 @@ def normalize_media_url_shared(raw: str) -> str | None:
             return f"isrc:{code}"
         return None
     sp = urlsplit(val)
-    if sp.scheme.lower() != "https":
+    if sp.scheme.lower() != "https" or sp.username is not None or sp.password is not None:
+        return None
+    try:
+        if sp.port not in (None, 443):
+            return None
+    except ValueError:
         return None
     host = (sp.hostname or "").lower()
     if any(host in hosts for hosts in PROVIDER_ALLOWED_HOSTS.values()):
@@ -243,8 +248,11 @@ _MASK_RE = re.compile(
     re.IGNORECASE,
 )
 _REDACT_PATTERNS = (
-    (re.compile(r"([?&](?:t|s|token|access_token|refresh_token|password|pass|secret|lb_token|nd_token)=)[^&\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"([?&](?:t|s|token|access_token|refresh_token|password|pass|secret|lb_token|nd_token|csrf_token|api_key)=)[^&\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"((?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|token|oauth|basic)\s+)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"((?:x-pairing-token|x-csrf-token)\s*[:=]\s*)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\b(dd_session|dd_csrf|dd_zip_\d+)=[^;\s\"'<>]+", re.I), r"\1=<REDACTED>"),
+    (re.compile(r"((?:set-)?cookie\s*[:=]\s*)[^\r\n]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"(--token(?:=|\s+))[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"(media-user-token=)[^;\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"\by0_[A-Za-z0-9_-]{16,}\b"), "<REDACTED>"),
@@ -289,9 +297,9 @@ def move_file_unique_atomic(src: Path, dst_dir: Path, base_stem: str, suffix: st
         except FileExistsError:
             continue
         except OSError as exc:
-            if exc.errno != errno.EXDEV:
+            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EACCES):
                 raise
-            # Cross-device fallback: copy to hidden temp inside dst_dir, then atomic link
+            # Cross-device or protected-hardlink fallback: copy to hidden temp inside dst_dir, then atomic link
             tmp = dst_dir / f".dd_mv_{os.getpid()}_{os.urandom(4).hex()}{suffix}"
             try:
                 shutil.copy2(str(src), str(tmp))

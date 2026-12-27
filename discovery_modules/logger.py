@@ -15,8 +15,11 @@ _DEBUG_CACHE_VAL = False
 _DEBUG_CACHE_TS = 0.0
 _DEBUG_CACHE_TTL = 3.0
 _TB_REDACT = (
-    (re.compile(r"([?&](?:t|s|token|access_token|refresh_token|password|pass|secret|lb_token|nd_token)=)[^&\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"([?&](?:t|s|token|access_token|refresh_token|password|pass|secret|lb_token|nd_token|csrf_token|api_key)=)[^&\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"((?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|token|oauth|basic)\s+)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"((?:x-pairing-token|x-csrf-token)\s*[:=]\s*)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\b(dd_session|dd_csrf|dd_zip_\d+)=[^;\s\"'<>]+", re.I), r"\1=<REDACTED>"),
+    (re.compile(r"((?:set-)?cookie\s*[:=]\s*)[^\r\n]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"(--token(?:=|\s+))[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"(media-user-token=)[^;\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"\by0_[A-Za-z0-9_-]{16,}\b"), "<REDACTED>"),
@@ -46,7 +49,14 @@ def _resolve_log_user(raw_user: str) -> tuple[str, str]:
         return "", ""
     now = time.monotonic()
     with _USER_MAP_LOCK:
-        stale = (now - float(_USER_MAP_CACHE["ts"])) >= _USER_MAP_TTL
+        low_chk = val.lower()
+        in_cache = (
+            (low_chk in _USER_MAP_CACHE["by_uid"])
+            if _USER_ID_HEX_RE.fullmatch(low_chk)
+            else (val.casefold() in _USER_MAP_CACHE["by_name"])
+        )
+        age = now - float(_USER_MAP_CACHE["ts"])
+        stale = (age >= _USER_MAP_TTL) or (not in_cache and age >= 1.0)
     if stale and DB_FILE.is_file():
         by_uid: dict[str, str] = {}
         by_name: dict[str, tuple[str, str]] = {}

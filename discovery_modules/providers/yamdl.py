@@ -96,7 +96,14 @@ def set_private_proxy_allowed(enabled: bool) -> bool:
     return bool(enabled)
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        return True
     return bool(
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -125,7 +132,7 @@ def _check_proxy_host_ssrf(host: str, *, allow_private: bool) -> tuple[bool, str
     try:
         infos = socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
     except OSError:
-        return True, ""
+        return False, "Could not resolve proxy hostname (DNS check failed)."
     for info in infos:
         addr_s = info[4][0]
         try:
@@ -269,7 +276,8 @@ def create_ym_client(token: str, username: str = ""):
     from yandex_music import Client
     proxy = get_user_proxy(username) if username else env_str("YAMDL_PROXY", "").strip()
     tok_hash = hashlib.sha256((token or "").encode("utf-8", errors="ignore")).hexdigest()[:16]
-    ckey = (username or "", tok_hash, proxy)
+    norm_user = (resolve_user_id(username) or username) if username else ""
+    ckey = (norm_user, tok_hash, proxy)
     now_m = time.monotonic()
     with _YM_CLIENT_LOCK:
         cached = _YM_CLIENT_CACHE.get(ckey)
@@ -370,11 +378,18 @@ def start_device_auth(username: str) -> dict:
             state["verification_url"] = getattr(code, "verification_url", "") or ""
             state["user_code"] = getattr(code, "user_code", "") or ""
 
+    proxy = get_user_proxy(username)
+
     def worker() -> None:
         try:
-            client = Client()
+            if proxy:
+                from yandex_music.utils.request import Request as YMRequest
+                client = Client(request=YMRequest(proxy_url=proxy))
+            else:
+                client = Client()
             token_obj = client.device_auth(on_code=on_code)
             access_token = getattr(token_obj, "access_token", "") or ""
+            should_save = False
             with _YM_LOCK:
                 cur = _YM_AUTH_FLOWS.get(username)
                 stale = (cur is not state) or (cur.get("_gen") != gen) or bool(state.get("_cancelled"))
@@ -385,10 +400,14 @@ def start_device_auth(username: str) -> dict:
                     return
                 state["status"] = "finishing"
                 if access_token:
-                    save_user_token(username, access_token)
-                    state["ok"] = True
+                    should_save = True
                 else:
                     state["error"] = "Empty access_token"
+            if should_save:
+                save_user_token(username, access_token)
+                with _YM_LOCK:
+                    if _YM_AUTH_FLOWS.get(username) is state and state.get("_gen") == gen and not state.get("_cancelled"):
+                        state["ok"] = True
         except Exception as exc:
             with _YM_LOCK:
                 if _YM_AUTH_FLOWS.get(username) is state and not state.get("_cancelled"):
@@ -671,7 +690,7 @@ class YamdlProvider(BaseProvider):
         # Automated playlist mode never pauses to prompt: 'auto' and 'yes' download best available, 'no' requires lossless.
         allow_lossy = (policy in ("auto", "yes"))
         skip_non_lossless = (policy == "no")
-        fmt = "mp3" if policy == "yes" else env_str("YAMDL_FORMAT", "flac")
+        fmt = env_str("YAMDL_FORMAT", "flac")
 
         if dry_run:
             log_msg(f"[DRY-RUN] yamdl ({backend}/{policy}): {query.artist} - {query.title} ({url}) -> {outdir}", user=username)
@@ -1007,6 +1026,7 @@ class YamdlProvider(BaseProvider):
                         or det_s.startswith("resumed_no_more_tracks")
                         or (skip_non_lossless and det_s.startswith("lossless_unavailable"))
                         or "auth_error" in det_s
+                        or "Playlist not found" in det_s
                     ):
                         return ok_n, detail_n
                     if backend == "native":

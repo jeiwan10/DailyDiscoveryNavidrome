@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import random
+import re
 import socket
 import ssl
 import sys
@@ -20,6 +21,7 @@ from discovery_modules.db import (
     get_mb_cache_bulk,
     get_mb_retry_queue,
     get_setting,
+    get_user,
     is_user_background_allowed,
     list_users,
     migrate_legacy_json_if_needed,
@@ -28,9 +30,12 @@ from discovery_modules.db import (
     set_setting,
 )
 from discovery_modules.i18n import tr
+from discovery_modules.lb_warmup import validate_listenbrainz_token
 from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_debug, log_msg
 from discovery_modules.security import decrypt_user_secret
+
+_MBID_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
 class TransientMBError(RuntimeError):
@@ -109,7 +114,7 @@ def fetch_listenbrainz_mbids(username: str, token: str, limit: int, ua: str) -> 
     if "json" not in ctype or raw.lstrip().startswith("<"):
         log_msg(tr("pf_lb_non_json", ctype=ctype or "unknown"))
         return []
-    return [str(i["recording_mbid"]).strip() for i in json.loads(raw).get("payload", {}).get("mbids", []) if i.get("recording_mbid")]
+    return [m for m in (str(i["recording_mbid"]).strip().lower() for i in json.loads(raw).get("payload", {}).get("mbids", []) if i.get("recording_mbid")) if _MBID_UUID_RE.fullmatch(m)]
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -125,7 +130,10 @@ def _is_timeout_error(exc: BaseException) -> bool:
 
 
 def resolve_recording(mbid: str, ua: str) -> dict | None:
-    url = f"https://musicbrainz.org/ws/2/recording/{mbid}?inc=artist-credits+isrcs&fmt=json"
+    clean_mbid = str(mbid or "").strip().lower()
+    if not _MBID_UUID_RE.fullmatch(clean_mbid):
+        return None
+    url = f"https://musicbrainz.org/ws/2/recording/{clean_mbid}?inc=artist-credits+isrcs&fmt=json"
     headers = {"User-Agent": ua, "Accept": "application/json"}
     for attempt in range(3):
         try:
@@ -267,14 +275,40 @@ def main() -> None:
                 candidates.append(m)
 
         lb_pairs: list[tuple[str, str, str]] = []
+        skipped_bad_token = 0
         for u in list_users():
             if u.get("service_active") and u.get("lb_user") and is_user_background_allowed(u):
-                lb_pairs.append((u["username"], u["lb_user"], decrypt_user_secret(u.get("lb_token_enc") or "", u["user_id"], legacy_username=u["username"])))
-        if not lb_pairs and env_str("LISTENBRAINZ_USER"):
-            lb_pairs.append(("", env_str("LISTENBRAINZ_USER"), env_str("LISTENBRAINZ_TOKEN")))
+                u_full = get_user(u["user_id"]) or {}
+                tok_val = decrypt_user_secret(u.get("lb_token_enc") or "", u["user_id"], legacy_username=u["username"])
+                dec_st = str(u_full.get("lb_token_decrypt_status") or ("ok" if tok_val else "empty"))
+                lb_chk = validate_listenbrainz_token(
+                    tok_val,
+                    lb_user=str(u.get("lb_user") or ""),
+                    user_id=str(u["user_id"]),
+                    decrypt_status=dec_st,
+                )
+                if lb_chk["status"] in ("decrypt_error", "invalid", "user_mismatch"):
+                    skipped_bad_token += 1
+                    log_msg(f"[MB-PREFETCH] Skipping '{u['username']}': {lb_chk['detail']}", level="ERROR", user=u["username"])
+                    continue
+                if lb_chk["status"] == "missing":
+                    log_msg(f"[MB-PREFETCH] ListenBrainz token not set for '{u['username']}'; attempting public CF fetch", level="WARN", user=u["username"])
+                lb_pairs.append((u["username"], u["lb_user"], tok_val))
+        if not lb_pairs and skipped_bad_token == 0 and env_str("LISTENBRAINZ_USER"):
+            env_u = env_str("LISTENBRAINZ_USER")
+            env_t = env_str("LISTENBRAINZ_TOKEN")
+            if env_t:
+                ev_chk = validate_listenbrainz_token(env_t, lb_user=env_u)
+                if ev_chk["status"] in ("invalid", "user_mismatch"):
+                    skipped_bad_token += 1
+                    log_msg(f"[MB-PREFETCH] Env ListenBrainz token error: {ev_chk['detail']}", level="ERROR")
+                else:
+                    lb_pairs.append(("", env_u, env_t))
+            else:
+                lb_pairs.append(("", env_u, ""))
 
         if not lb_pairs and not candidates:
-            set_setting("mb_prefetch_last_status", "no_lb_user")
+            set_setting("mb_prefetch_last_status", "lb_token_error" if skipped_bad_token > 0 else "no_lb_user")
             log_debug(tr("pf_no_lb_user"), cli_debug=args.debug)
             return
 
@@ -326,7 +360,7 @@ def main() -> None:
                 set_setting("mb_prefetch_last_success_at", str(time.time()))
                 set_setting("mb_prefetch_retry_after", "0")
                 set_setting("mb_prefetch_lb_streak", "0")
-                set_setting("mb_prefetch_last_status", "ok")
+                set_setting("mb_prefetch_last_status", "partial_token_error" if skipped_bad_token > 0 else "ok")
             else:
                 set_setting("mb_prefetch_last_status", "no_lb_user")
             return
@@ -396,7 +430,7 @@ def main() -> None:
             set_setting("mb_prefetch_last_success_at", str(time.time()))
             set_setting("mb_prefetch_retry_after", "0")
             set_setting("mb_prefetch_lb_streak", "0")
-            set_setting("mb_prefetch_last_status", "ok")
+            set_setting("mb_prefetch_last_status", "partial_token_error" if skipped_bad_token > 0 else "ok")
         else:
             set_setting("mb_prefetch_last_status", "partial_pending")
 

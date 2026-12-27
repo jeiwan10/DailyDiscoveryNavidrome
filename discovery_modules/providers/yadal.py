@@ -712,6 +712,16 @@ def start_pty_auth(username: str) -> dict:
                 if proc.poll() is not None:
                     break
         finally:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=3)
             with state["fd_lock"]:
                 if not state["fd_closed"]:
                     state["fd_closed"] = True
@@ -719,17 +729,25 @@ def start_pty_auth(username: str) -> dict:
                         os.close(master_fd)
             with _PTY_LOCK:
                 is_current = (_PTY_SESSIONS.get(username) is state and state["_gen"] == gen)
+                out_snap = str(state["output"])
                 if is_current:
                     state["status"] = "finishing"
             if is_current:
                 alt_sess = tmp_dir / "yadal" / "session.json"
                 src_sess = session_tmp if session_tmp.is_file() else (alt_sess if alt_sess.is_file() else None)
+                ok_val = False
                 if src_sess and src_sess.stat().st_size > 10:
-                    with _yadal_session_lock(username):
-                        write_encrypted_bytes_v3(enc_target, src_sess.read_bytes(), user_id=username)
-                    ok_val = True
-                else:
-                    ok_val = ("logged in as:" in state["output"]) or ("using token from session file" in state["output"])
+                    raw_s = src_sess.read_bytes()
+                    try:
+                        parsed_s = json.loads(raw_s.decode("utf-8", errors="strict"))
+                    except Exception:
+                        parsed_s = None
+                    if isinstance(parsed_s, dict) and parsed_s:
+                        with _yadal_session_lock(username):
+                            write_encrypted_bytes_v3(enc_target, raw_s, user_id=username)
+                        ok_val = True
+                if not ok_val:
+                    ok_val = ("logged in as:" in out_snap) or ("using token from session file" in out_snap)
                 with _PTY_LOCK:
                     state["ok"] = ok_val
                     state["status"] = "done"

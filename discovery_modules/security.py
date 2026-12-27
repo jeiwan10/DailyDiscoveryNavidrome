@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 from pathlib import Path
@@ -615,16 +616,17 @@ def ephemeral_decrypted_file(
     orig_bytes = read_encrypted_bytes(enc_path, username=username)
     if orig_bytes:
         fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, orig_bytes)
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(orig_bytes)
     try:
         yield tmp_file
-        if write_back and tmp_file.is_file():
-            new_bytes = tmp_file.read_bytes()
-            if new_bytes and new_bytes != orig_bytes:
-                write_encrypted_bytes(enc_path, new_bytes, username=username)
+        if write_back and tmp_file.exists() and not tmp_file.is_symlink():
+            rfd = os.open(str(tmp_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(rfd, "rb") as rfh:
+                if stat.S_ISREG(os.fstat(rfh.fileno()).st_mode):
+                    new_bytes = rfh.read()
+                    if new_bytes and new_bytes != orig_bytes:
+                        write_encrypted_bytes(enc_path, new_bytes, username=username)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -905,15 +907,16 @@ def ephemeral_decrypted_file_v3(
     orig_bytes = read_encrypted_bytes_v3(enc_path, user_id=user_id)
     if orig_bytes:
         fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, orig_bytes)
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(orig_bytes)
     try:
         yield tmp_file
-        if write_back and tmp_file.is_file():
-            new_bytes = tmp_file.read_bytes()
-            if new_bytes and new_bytes != orig_bytes:
-                write_encrypted_bytes_v3(enc_path, new_bytes, user_id=user_id)
+        if write_back and tmp_file.exists() and not tmp_file.is_symlink():
+            rfd = os.open(str(tmp_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(rfd, "rb") as rfh:
+                if stat.S_ISREG(os.fstat(rfh.fileno()).st_mode):
+                    new_bytes = rfh.read()
+                    if new_bytes and new_bytes != orig_bytes:
+                        write_encrypted_bytes_v3(enc_path, new_bytes, user_id=user_id)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -35,6 +35,7 @@ def download_with_fallback(
     any_policy_rejected = False
     last_error = ""
     last_provider = ""
+    last_error_provider = ""
 
     for pname in priority_list:
         prov = get_provider(pname)
@@ -62,6 +63,7 @@ def download_with_fallback(
                 return res
             any_error = True
             last_error = "No audio file produced"
+            last_error_provider = pname
             log_msg(f"[{pname}] Reported success without audio file for {query.artist} - {query.title}; trying next provider", level="WARN", user=username)
             continue
         if dry_run and not res.failed and not res.not_found:
@@ -69,6 +71,7 @@ def download_with_fallback(
         if res.failed:
             any_error = True
             last_error = res.error
+            last_error_provider = pname
             log_msg(f"[{pname}] Failed for {query.artist} - {query.title}: {res.error}; trying next provider", level="WARN", user=username)
             continue
         if res.reason == "policy_rejected":
@@ -86,7 +89,7 @@ def download_with_fallback(
         )
     if any_error:
         return DownloadResult(
-            ok=False, failed=True, not_found=False, provider=last_provider,
+            ok=False, failed=True, not_found=False, provider=last_error_provider or last_provider,
             error=last_error or "Provider error", reason="temp_error",
         )
     if any_policy_rejected:

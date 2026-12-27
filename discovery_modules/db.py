@@ -638,7 +638,7 @@ def cancel_user_background_jobs(
 ) -> dict:
     """Cancels queued background tasks (and active/queued lb_warmup) for a user and returns report dict."""
     now = time.time()
-    target_types = job_types or ("discovery_run", "weekly_sync", "provider_download")
+    target_types = job_types or ("discovery_run", "weekly_sync", "provider_download", "nextcloud_scan")
 
     def _run(c: sqlite3.Connection) -> dict:
         uid = resolve_user_id(identifier, conn=c)
@@ -1565,7 +1565,7 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT job_id, status, result_json FROM jobs_queue "
+            "SELECT job_id FROM jobs_queue "
             "WHERE status IN ('ready', 'downloading', 'interrupted', 'error', 'cancelled', 'expired', 'downloaded')"
         ).fetchall()
     finally:
@@ -1573,85 +1573,109 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
 
     for r in rows:
         job_id = str(r["job_id"])
-        st = str(r["status"])
-        res: dict = {}
-        with contextlib.suppress(Exception):
-            res = json.loads(r["result_json"] or "{}")
-            if not isinstance(res, dict):
-                res = {}
+        files_to_unlink: list[Path] = []
+        dir_to_rmtree: Path | None = None
 
-        jdir_str = str(res.get("job_dir") or "").strip()
-        jdir = Path(jdir_str) if jdir_str else (zip_root / job_id if zip_root else None)
-
-        safe_jdir: Path | None = None
-        if jdir is not None and zip_root is not None:
+        with db_tx() as wconn:
+            cur = wconn.execute("SELECT status, result_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
+            if not cur:
+                continue
+            st = str(cur["status"])
+            if st not in ("ready", "downloading", "interrupted", "error", "cancelled", "expired", "downloaded"):
+                continue
+            res: dict = {}
             with contextlib.suppress(Exception):
-                zr = zip_root.resolve()
-                jr = jdir.resolve()
-                jr.relative_to(zr)
-                if jr != zr:
-                    safe_jdir = jr
+                res = json.loads(cur["result_json"] or "{}")
+                if not isinstance(res, dict):
+                    res = {}
 
-        if st in ("ready", "downloading"):
-            parts = res.get("parts")
-            if isinstance(parts, list) and parts:
-                changed = False
-                alive_count = 0
-                downloaded_count = 0
-                for pt in parts:
-                    if not isinstance(pt, dict):
-                        continue
-                    zp_s = str(pt.get("zip_path") or "").strip()
-                    p_exp = float(pt.get("ticket_exp") or 0.0)
-                    p_done = bool(pt.get("downloaded"))
-                    zp_obj = Path(zp_s) if zp_s else None
-                    file_exists = bool(zp_obj and zp_obj.is_file())
-                    if p_done:
-                        downloaded_count += 1
-                    if not file_exists or (p_exp and now > p_exp):
-                        if file_exists and safe_jdir and zp_obj is not None:
-                            with contextlib.suppress(Exception):
-                                if zp_obj.resolve().is_relative_to(safe_jdir):
-                                    zp_obj.unlink(missing_ok=True)
-                        if not pt.get("expired"):
-                            pt["expired"] = True
-                            pt.pop("ticket", None)
-                            pt.pop("in_flight", None)
-                            changed = True
-                    else:
-                        alive_count += 1
-                if alive_count == 0:
-                    if safe_jdir and safe_jdir.exists():
-                        shutil.rmtree(safe_jdir, ignore_errors=True)
-                    final_st = "downloaded" if downloaded_count >= len(parts) else "expired"
-                    finish_job(job_id, final_st, result={"status": final_st, "parts": []}, error="" if final_st == "downloaded" else "ZIP expired")
-                elif changed:
-                    with db_tx() as wconn:
+            jdir_str = str(res.get("job_dir") or "").strip()
+            jdir = Path(jdir_str) if jdir_str else (zip_root / job_id if zip_root else None)
+
+            safe_jdir: Path | None = None
+            if jdir is not None and zip_root is not None:
+                with contextlib.suppress(Exception):
+                    zr = zip_root.resolve()
+                    jr = jdir.resolve()
+                    jr.relative_to(zr)
+                    if jr != zr:
+                        safe_jdir = jr
+
+            if st in ("ready", "downloading"):
+                parts = res.get("parts")
+                if isinstance(parts, list) and parts:
+                    changed = False
+                    alive_count = 0
+                    downloaded_count = 0
+                    for pt in parts:
+                        if not isinstance(pt, dict):
+                            continue
+                        if pt.get("in_flight"):
+                            alive_count += 1
+                            continue
+                        zp_s = str(pt.get("zip_path") or "").strip()
+                        p_exp = float(pt.get("ticket_exp") or 0.0)
+                        p_done = bool(pt.get("downloaded"))
+                        zp_obj = Path(zp_s) if zp_s else None
+                        file_exists = bool(zp_obj and zp_obj.is_file())
+                        if p_done:
+                            downloaded_count += 1
+                        if not file_exists or (p_exp and now > p_exp):
+                            if file_exists and safe_jdir and zp_obj is not None:
+                                with contextlib.suppress(Exception):
+                                    if zp_obj.resolve().is_relative_to(safe_jdir):
+                                        files_to_unlink.append(zp_obj)
+                            if not pt.get("expired"):
+                                pt["expired"] = True
+                                pt.pop("ticket", None)
+                                pt.pop("in_flight", None)
+                                changed = True
+                        else:
+                            alive_count += 1
+                    if alive_count == 0:
+                        if safe_jdir and safe_jdir.exists():
+                            dir_to_rmtree = safe_jdir
+                        final_st = "downloaded" if downloaded_count >= len(parts) else "expired"
+                        wconn.execute(
+                            "UPDATE jobs_queue SET status=?, finished_at=?, result_json=?, error=?, progress_stage=? WHERE job_id=?",
+                            (final_st, now, json.dumps({"status": final_st, "parts": []}, ensure_ascii=False), "" if final_st == "downloaded" else "ZIP expired", final_st, job_id),
+                        )
+                    elif changed:
                         wconn.execute(
                             "UPDATE jobs_queue SET result_json=? WHERE job_id=?",
                             (json.dumps(res, ensure_ascii=False), job_id),
                         )
+                else:
+                    if res.get("in_flight"):
+                        continue
+                    exp = float(res.get("ticket_exp") or 0.0)
+                    zp = str(res.get("zip_path") or "").strip()
+                    missing_file = bool(zp) and not Path(zp).is_file()
+                    if (exp and now > exp) or missing_file:
+                        if safe_jdir and safe_jdir.exists():
+                            dir_to_rmtree = safe_jdir
+                        wconn.execute(
+                            "UPDATE jobs_queue SET status='expired', finished_at=?, result_json=?, error='ZIP expired', progress_stage='expired' WHERE job_id=?",
+                            (now, json.dumps({"status": "expired"}, ensure_ascii=False), job_id),
+                        )
             else:
-                exp = float(res.get("ticket_exp") or 0.0)
-                zp = str(res.get("zip_path") or "").strip()
-                missing_file = bool(zp) and not Path(zp).is_file()
-                if (exp and now > exp) or missing_file:
-                    if safe_jdir and safe_jdir.exists():
-                        shutil.rmtree(safe_jdir, ignore_errors=True)
-                    finish_job(job_id, "expired", result={"status": "expired"}, error="ZIP expired")
-        else:
-            if safe_jdir and safe_jdir.exists():
-                shutil.rmtree(safe_jdir, ignore_errors=True)
-            if jdir_str or res.get("zip_path") or res.get("ticket"):
-                cleaned = dict(res)
-                cleaned.pop("job_dir", None)
-                cleaned.pop("zip_path", None)
-                cleaned.pop("ticket", None)
-                with db_tx() as wconn:
+                if safe_jdir and safe_jdir.exists():
+                    dir_to_rmtree = safe_jdir
+                if jdir_str or res.get("zip_path") or res.get("ticket"):
+                    cleaned = dict(res)
+                    cleaned.pop("job_dir", None)
+                    cleaned.pop("zip_path", None)
+                    cleaned.pop("ticket", None)
                     wconn.execute(
                         "UPDATE jobs_queue SET result_json=? WHERE job_id=?",
                         (json.dumps(cleaned, ensure_ascii=False), job_id),
                     )
+
+        for fp_u in files_to_unlink:
+            with contextlib.suppress(OSError):
+                fp_u.unlink(missing_ok=True)
+        if dir_to_rmtree is not None:
+            shutil.rmtree(dir_to_rmtree, ignore_errors=True)
 
 
 def get_jobs_retention_settings() -> dict:
@@ -1980,7 +2004,7 @@ def record_job_files(job_id: str, identifier: str, paths: list[Path | str]) -> N
         rows.append((job_id, uid, mpath, dev_id, inode, size_b, mtime_ns, sha_pref, "present", now))
     if not rows:
         return
-    with contextlib.suppress(Exception):
+    try:
         with db_tx() as conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO job_files"
@@ -1988,6 +2012,8 @@ def record_job_files(job_id: str, identifier: str, paths: list[Path | str]) -> N
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
+    except Exception as exc:
+        log_msg(f"[JOB {job_id}] Failed to record job_files: {exc}", level="WARN", user=uid)
 
 
 def list_job_files(job_id: str) -> list[str]:
