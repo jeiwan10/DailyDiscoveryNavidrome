@@ -3,6 +3,7 @@ import base64
 import collections
 import contextlib
 import errno
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -112,7 +113,7 @@ from discovery_modules.local_auth import (
 )
 from discovery_modules.logger import is_debug_enabled, log_debug, log_msg
 from discovery_modules.providers import get_all_providers, get_provider
-from discovery_modules.providers.base import PROVIDER_ALLOWED_HOSTS, detect_provider_from_url_shared, request_job_cancel
+from discovery_modules.providers.base import PROVIDER_ALLOWED_HOSTS, detect_provider_from_url_shared, redact_secrets, request_job_cancel
 from discovery_modules.providers import gamdl as gamdl_mod
 from discovery_modules.providers import yadal as yadal_mod
 from discovery_modules.providers import yamdl as yamdl_mod
@@ -132,10 +133,12 @@ from discovery_modules.storage import (
     validate_nc_path,
     check_occ_runtime_compatibility,
     is_no_new_privs_active,
+    run_nextcloud_scan_for_user,
     validate_occ_command,
 )
 from discovery_modules.worker import (
     ZIP_ROOT,
+    _admin_start_scan,
     _dir_usage_stats,
     detect_provider_from_url,
     ensure_worker_started,
@@ -151,6 +154,16 @@ SUPPORTED_THEMES = ("retro", "light", "dark", "metro", "y2k")
 _PREFIX_RE = re.compile(r"^/[A-Za-z0-9_/-]*$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 MAX_LOG_SCAN_BYTES = 2 * 1024 * 1024
+
+
+def _safe_json_dict(raw: object) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
 _ENV_WRITE_LOCK = threading.Lock()
 _STORAGE_PROGRESS_LOCK = threading.Lock()
@@ -835,26 +848,51 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _cancel_provider_auth_flows(uid: str) -> None:
+    if not uid:
+        return
+    for fn in (
+        gamdl_mod.cancel_api_auth,
+        gamdl_mod.cancel_pty_auth,
+        yadal_mod.cancel_pty_auth,
+        yamdl_mod.cancel_device_auth,
+    ):
+        with contextlib.suppress(Exception):
+            fn(uid)
+
+
 def get_lock_info(lock_path: Path) -> dict:
-    if not lock_path.exists():
+    if not lock_path.exists() or lock_path.is_symlink():
         return {"held": False, "holder": "", "age_sec": 0}
+    fd = -1
     try:
-        age_sec = max(0, int(time.time() - lock_path.stat().st_mtime))
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), flags)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return {"held": False, "holder": "", "age_sec": 0}
+        except BlockingIOError:
+            pass
+        age_sec = max(0, int(time.time() - os.fstat(fd).st_mtime))
         content = lock_path.read_text(encoding="utf-8", errors="replace").strip()
         pid = int(content.splitlines()[0].strip()) if content else 0
-        if not _pid_alive(pid):
-            return {"held": False, "holder": "", "age_sec": 0}
-        holder = f"pid {pid}"
-        proc_cmd = Path(f"/proc/{pid}/cmdline")
-        if proc_cmd.is_file():
-            cmdline = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
-            if "mb_prefetch.py" in cmdline:
-                holder = "mb_prefetch"
-            elif "daily_discovery.py" in cmdline:
-                holder = "daily_discovery"
+        holder = f"pid {pid}" if pid > 0 else "locked"
+        if pid > 0 and _pid_alive(pid):
+            proc_cmd = Path(f"/proc/{pid}/cmdline")
+            if proc_cmd.is_file():
+                cmdline = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
+                if "mb_prefetch.py" in cmdline:
+                    holder = "mb_prefetch"
+                elif "daily_discovery.py" in cmdline:
+                    holder = "daily_discovery"
         return {"held": True, "holder": holder, "age_sec": age_sec}
     except Exception:
         return {"held": False, "holder": "", "age_sec": 0}
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def read_log_tail(
@@ -1391,6 +1429,7 @@ def auth_logout(request: Request) -> JSONResponse:
             increment_user_auth_version(verified_uid)
             revoke_all_web_sessions(verified_uid)
             gamdl_mod.revoke_pairing_tokens(verified_uid)
+            _cancel_provider_auth_flows(verified_uid)
 
     if not cookie_handled and tok:
         if is_downloaders_only():
@@ -1401,6 +1440,7 @@ def auth_logout(request: Request) -> JSONResponse:
                 revoke_all_web_sessions(verified_uid)
                 revoke_all_local_sessions(verified_uid)
                 gamdl_mod.revoke_pairing_tokens(verified_uid)
+                _cancel_provider_auth_flows(verified_uid)
             revoke_local_session(tok)
         else:
             # W03: Never mutate account state from an unverified JWT payload!
@@ -1423,6 +1463,7 @@ def auth_logout(request: Request) -> JSONResponse:
                     increment_user_auth_version(verified_uid)
                     revoke_all_web_sessions(verified_uid)
                     gamdl_mod.revoke_pairing_tokens(verified_uid)
+                    _cancel_provider_auth_flows(verified_uid)
 
     resp = JSONResponse({"ok": True})
     if env_bool("DD_CLEAR_SITE_DATA", False):
@@ -1731,7 +1772,7 @@ def save_user_profile(
     lb_user: str = Form(""),
     lb_token: str = Form(""),
     provider_priority: str | None = Form(None),
-    weekly_playlists_enabled: str = Form("1"),
+    weekly_playlists_enabled: str | None = Form(None),
     weekly_download_missing: str | None = Form(None),
     service_active: str | None = Form(None),
     user: dict = Depends(check_auth),
@@ -1741,22 +1782,29 @@ def save_user_profile(
     prev_u = get_user(uid) or {}
     kwargs: dict = {
         "lb_user": lb_user,
-        "weekly_playlists_enabled": weekly_playlists_enabled in ("1", "true", "on"),
     }
+    if weekly_playlists_enabled is not None:
+        kwargs["weekly_playlists_enabled"] = weekly_playlists_enabled in ("1", "true", "on")
     if provider_priority is not None:
         clean_raw = provider_priority.strip().lower()
         if clean_raw in ("", "none"):
             kwargs["provider_priority"] = []
         else:
-            kwargs["provider_priority"] = [
-                p.strip().lower() for p in clean_raw.split(",") if p.strip() in ("yadal", "yamdl", "gamdl")
-            ]
+            seen_p: set[str] = set()
+            dedup_p: list[str] = []
+            for raw_p in clean_raw.split(","):
+                cand_p = raw_p.strip().lower()
+                if cand_p in ("yadal", "yamdl", "gamdl") and cand_p not in seen_p:
+                    seen_p.add(cand_p)
+                    dedup_p.append(cand_p)
+            kwargs["provider_priority"] = dedup_p
     if weekly_download_missing is not None:
         kwargs["weekly_download_missing"] = weekly_download_missing in ("1", "true", "on")
     if lb_token.strip():
         kwargs["lb_token"] = lb_token.strip()
 
     want_active_opt: bool | None = None
+    needs_storage_setup = False
     if service_active is not None and not is_downloaders_only():
         want_active_opt = service_active in ("1", "true", "on")
         if want_active_opt:
@@ -1770,13 +1818,10 @@ def save_user_profile(
             if not ok_pre:
                 raise HTTPException(status_code=400, detail=err_pre)
             st_cur = get_user_storage(uid)
-            if not (st_cur.get("dirs_confirmed") and st_cur.get("discovery_dir")):
-                ok_st, msg_st = _set_user_service_state(uid, True, is_admin_actor=bool(user["is_admin"]), skip_precheck=True)
-                if not ok_st:
-                    raise HTTPException(status_code=400, detail=msg_st)
+            needs_storage_setup = not (st_cur.get("dirs_confirmed") and st_cur.get("discovery_dir"))
 
     with db_tx() as conn:
-        if want_active_opt is not None:
+        if want_active_opt is not None and not (want_active_opt is True and needs_storage_setup):
             kwargs["service_active"] = want_active_opt
         update_user_profile(uid, conn=conn, **kwargs)
         if want_active_opt is False:
@@ -1787,7 +1832,11 @@ def save_user_profile(
                 conn=conn,
             )
 
-    if not is_downloaders_only():
+    if want_active_opt is True and needs_storage_setup:
+        ok_st, msg_st = _set_user_service_state(uid, True, is_admin_actor=bool(user["is_admin"]), skip_precheck=True)
+        if not ok_st:
+            raise HTTPException(status_code=400, detail=msg_st)
+    elif not is_downloaders_only():
         if want_active_opt is True and not bool(prev_u.get("service_active")):
             _request_mb_prefetch_for_user(uid)
         elif lb_user.strip() and not prev_u.get("lb_user") and prev_u.get("service_active"):
@@ -1821,6 +1870,7 @@ def save_user_playlist_settings(
     total_tracks: int = Form(...),
     max_per_artist: int = Form(...),
     local_pct: int = Form(...),
+    enhance_uniqueness: str | None = Form(None),
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     require_full_mode()
@@ -1836,15 +1886,22 @@ def save_user_playlist_settings(
             status_code=400,
             detail=f"Own library share must be {limits['min_local_pct']}..100% (max recommendations: {limits['max_rec_pct']}%)",
         )
+    uid = user["user_id"]
     uname = user["username"]
+    uniq_opt = (enhance_uniqueness in ("1", "true", "on")) if enhance_uniqueness is not None else None
     update_user_profile(
-        uname,
+        uid,
         pl_total_tracks=int(total_tracks),
         pl_max_per_artist=int(max_per_artist),
         pl_local_pct=int(local_pct),
+        pl_enhance_uniqueness=uniq_opt,
     )
-    log_msg(f"Updated playlist settings: total={total_tracks}, max_per_artist={max_per_artist}, own={local_pct}%", user=uname)
-    return JSONResponse({"ok": True, "playlist_params": resolve_effective_playlist_params(get_user(uname))})
+    eff_uniq_val = uniq_opt if uniq_opt is not None else bool((get_user(uid) or {}).get("pl_enhance_uniqueness"))
+    log_msg(
+        f"Updated playlist settings: total={total_tracks}, max_per_artist={max_per_artist}, own={local_pct}%, enhance_uniqueness={eff_uniq_val}",
+        user=uname,
+    )
+    return JSONResponse({"ok": True, "playlist_params": resolve_effective_playlist_params(get_user(uid))})
 
 
 @router.post("/api/admin/playlist-schedule")
@@ -2613,8 +2670,8 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
     out: list[dict] = []
     for r in rows:
         st = str(r.get("status") or "")
-        payload = json.loads(r.get("payload_json") or "{}")
-        res = json.loads(r.get("result_json") or "{}")
+        payload = _safe_json_dict(r.get("payload_json"))
+        res = _safe_json_dict(r.get("result_json"))
         jtype = str(r.get("job_type") or "")
         created_at = float(r.get("created_at") or 0.0)
         finished_at = float(r.get("finished_at") or 0.0)
@@ -2720,7 +2777,7 @@ def confirm_lossy_download(job_id: str, user: dict = Depends(check_auth)) -> JSO
         raise HTTPException(status_code=404, detail="Job not found")
     if str(job.get("user_id") or "") != str(user["user_id"]):
         raise HTTPException(status_code=403, detail="Only the job owner can confirm lossy fallback")
-    res = json.loads(job.get("result_json") or "{}")
+    res = _safe_json_dict(job.get("result_json"))
     resume_idx = max(1, int(res.get("resume_from_idx") or 1))
     ident = get_user_identity(user["username"])
     requeue_updates = {
@@ -2781,7 +2838,7 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
                 raise HTTPException(status_code=409, detail="Only running download jobs can be cancelled mid-operation")
             if stage in ("scanning_nc", "done", "ready"):
                 raise HTTPException(status_code=409, detail=f"Job cannot be cancelled in stage '{stage}'")
-            res = json.loads(row["result_json"] or "{}")
+            res = _safe_json_dict(row["result_json"])
             if want_del:
                 res["delete_on_cancel"] = True
             mark_job_cancel_requested(jid, conn=conn)
@@ -2820,24 +2877,46 @@ def delete_downloaded_job_files(job_id: str, user: dict = Depends(check_auth)) -
         raise HTTPException(status_code=403, detail="Cannot delete another user's files")
     if job["status"] in ("queued", "running"):
         raise HTTPException(status_code=409, detail="Job is still active; cancel it first.")
-    st_del = delete_job_files_detailed(jid, _allowed_delete_roots(str(job.get("user_id") or owner)))
+    owner_id = str(job.get("user_id") or owner)
+    st_del = delete_job_files_detailed(jid, _allowed_delete_roots(owner_id))
     log_msg(
         f"[DL {jid}] User deleted {st_del['deleted']} file(s) (missing={st_del['missing']}, conflict={st_del['conflict']}, io_error={st_del['io_error']})",
         user=user["username"],
     )
+    if st_del.get("deleted", 0) > 0:
+        owner_st = get_user_storage(owner_id)
+        can_nd_scan = (not is_downloaders_only()) and (bool(user.get("is_admin")) or env_bool("ALLOW_SYSTEM_STARTSCAN", True))
+        nc_paths = [
+            p for p in (
+                owner_st.get("nc_path_discovery", ""),
+                owner_st.get("nc_path_various", ""),
+                owner_st.get("nc_path_various_albums", ""),
+                owner_st.get("nc_path_music", ""),
+            ) if p
+        ] if owner_st.get("nextcloud_enabled") else []
+
+        def _post_delete_scan() -> None:
+            if nc_paths:
+                with contextlib.suppress(Exception):
+                    run_nextcloud_scan_for_user(owner_st, nc_paths, tag=f"DEL {jid}", username=owner)
+            if can_nd_scan:
+                with contextlib.suppress(Exception):
+                    _admin_start_scan()
+
+        if nc_paths or can_nd_scan:
+            threading.Thread(target=_post_delete_scan, daemon=True, name=f"dd-postdel-{jid[:8]}").start()
     return JSONResponse({"ok": True, **st_del})
 
 
 @router.get("/api/tidal/jobs")
 def tidal_jobs_list(user: dict = Depends(check_auth)) -> JSONResponse:
-    cleanup_expired_zip_jobs(ZIP_ROOT)
     rows = list_jobs(identifier=user["user_id"], limit=20)
     out = []
     for r in rows:
         if r.get("job_type") != "provider_download":
             continue
-        payload = json.loads(r.get("payload_json") or "{}")
-        res = json.loads(r.get("result_json") or "{}")
+        payload = _safe_json_dict(r.get("payload_json"))
+        res = _safe_json_dict(r.get("result_json"))
         st = r["status"]
         if st in ("queued", "running", "ready", "downloading", "done_scan_failed") or (
             payload.get("target") == "zip" and (time.time() - float(r.get("created_at") or 0.0)) < 900
@@ -3374,7 +3453,6 @@ def admin_save_global_nextcloud(
 
 @router.get("/api/admin/jobs")
 def admin_all_jobs(limit: int = 200, _: dict = Depends(check_admin)) -> JSONResponse:
-    cleanup_expired_zip_jobs(ZIP_ROOT)
     lim = max(1, min(int(limit), 300))
     conn = get_conn()
     try:
@@ -3395,7 +3473,7 @@ def admin_all_jobs(limit: int = 200, _: dict = Depends(check_admin)) -> JSONResp
         st = str(r["status"] or "")
         jtype = str(r["job_type"] or "")
         stage = str(r["progress_stage"] or st)
-        payload = json.loads(r["payload_json"] or "{}")
+        payload = _safe_json_dict(r["payload_json"])
         target = str(payload.get("target") or payload.get("scope") or "")
         prov = str(payload.get("provider") or "")
         url_val = str(payload.get("url") or "")
@@ -3557,6 +3635,12 @@ def admin_update_user(
             if not ok_np:
                 raise HTTPException(status_code=400, detail=np_err)
 
+    prev_target = get_user(target)
+    if not prev_target:
+        raise HTTPException(status_code=404, detail=f"User '{target}' not found")
+    if not is_downloaders_only() and prev_target.get("is_admin") and sso_enabled is not None and (sso_enabled not in ("1", "true", "on")):
+        raise HTTPException(status_code=400, detail="Cannot disable SSO for a Navidrome administrator account.")
+
     trusted_profiles = get_trusted_occ_profiles()
     if nc_occ_profile is not None and nc_occ_profile.strip() and nc_occ_profile.strip() not in trusted_profiles:
         raise HTTPException(status_code=400, detail=f"Unknown trusted OCC profile: {nc_occ_profile.strip()}")
@@ -3654,11 +3738,6 @@ def admin_update_user(
                 raise HTTPException(status_code=400, detail="pl_local_pct must be 0..100")
             prof_kwargs["pl_local_pct"] = v_loc
 
-    prev_target = get_user(target)
-    if not prev_target:
-        raise HTTPException(status_code=404, detail=f"User '{target}' not found")
-    if not is_downloaders_only() and prev_target.get("is_admin") and prof_kwargs.get("sso_enabled") is False:
-        raise HTTPException(status_code=400, detail="Cannot disable SSO for a Navidrome administrator account.")
     prev_sso = bool(prev_target.get("sso_enabled"))
     prev_active = bool(prev_target.get("service_active"))
     sso_report: dict | None = None
@@ -3713,6 +3792,7 @@ def admin_update_user(
     if prof_kwargs.get("sso_enabled") is False:
         revoked_pairing = gamdl_mod.revoke_pairing_tokens(t_uid or target)
         revoked_web_sess = revoke_all_web_sessions(t_uid or target)
+        _cancel_provider_auth_flows(t_uid or target)
         signalled_running = 0
         for r_jid in running_dl_ids:
             if request_job_cancel(r_jid):
@@ -3991,7 +4071,11 @@ async def prefix_middleware(request: Request, call_next):
 
     # Pre-body auth guard on multipart uploads (byte limits are enforced by _StrictBodyLimitASGI)
     raw_path = request.url.path
-    norm_path = raw_path[len(prefix):] if (prefix and raw_path.startswith(prefix)) else raw_path
+    norm_path = (
+        raw_path[len(prefix):]
+        if (prefix and (raw_path == prefix or raw_path.startswith(prefix + "/")))
+        else raw_path
+    )
     norm_path = re.sub(r"/+", "/", norm_path).rstrip("/") or "/"
     ctype = (request.headers.get("content-type") or "").lower()
     mw_pair_res = None
@@ -4056,7 +4140,11 @@ class _StrictBodyLimitASGI:
         if not prefix or not _PREFIX_RE.fullmatch(prefix):
             prefix = ""
         raw_path = scope.get("path") or "/"
-        norm_path = raw_path[len(prefix):] if (prefix and raw_path.startswith(prefix)) else raw_path
+        norm_path = (
+            raw_path[len(prefix):]
+            if (prefix and (raw_path == prefix or raw_path.startswith(prefix + "/")))
+            else raw_path
+        )
         norm_path = re.sub(r"/+", "/", norm_path).rstrip("/") or "/"
         check_body = scope.get("method") in ("POST", "PUT", "PATCH") and norm_path.startswith("/api/")
 

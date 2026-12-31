@@ -638,6 +638,10 @@ def start_api_auth(
         }
         _GAMDL_API[username] = state
 
+    def _set_state(**updates) -> None:
+        with _GAMDL_API_LOCK:
+            state.update(updates)
+
     def worker() -> None:
         tmp_dir: Path | None = None
         try:
@@ -655,19 +659,15 @@ def start_api_auth(
 
             async def get_credentials() -> tuple[str, str]:
                 if cred_q.empty():
-                    state["step"] = "credentials"
-                    state["message"] = "Enter Apple Account email and password."
+                    _set_state(step="credentials", message="Enter Apple Account email and password.")
                 item = await asyncio.to_thread(_wait_for_queue, cred_q, cancelled, API_PROMPT_TIMEOUT_SEC)
-                state["step"] = "authenticating"
-                state["message"] = "Contacting Apple Store..."
+                _set_state(step="authenticating", message="Contacting Apple Store...")
                 return item  # type: ignore[return-value]
 
             async def get_2fa_code() -> str:
-                state["step"] = "two_factor"
-                state["message"] = "Apple requested a verification code (2FA)."
+                _set_state(step="two_factor", message="Apple requested a verification code (2FA).")
                 code = await asyncio.to_thread(_wait_for_queue, two_fa_q, cancelled, API_PROMPT_TIMEOUT_SEC)
-                state["step"] = "authenticating"
-                state["message"] = "Verifying code with Apple..."
+                _set_state(step="authenticating", message="Verifying code with Apple...")
                 return str(code)
 
             async def run_login() -> tuple[str, bool]:
@@ -681,16 +681,14 @@ def start_api_auth(
 
             storefront, active_sub = asyncio.run(run_login())
             if cancelled.is_set():
-                state["step"] = "cancelled"
-                state["message"] = "Authentication cancelled."
+                _set_state(step="cancelled", message="Authentication cancelled.")
                 return
             if not ap_tmp.is_file() or ap_tmp.stat().st_size <= 10:
                 raise RuntimeError("Snapshot file was not created.")
             new_bytes = ap_tmp.read_bytes()
             ok_snap, snap_msg, _ = validate_auth_snapshot(new_bytes)
             if not ok_snap:
-                state["error"] = snap_msg
-                state["step"] = "error"
+                _set_state(error=snap_msg, step="error")
                 return
             with _GAMDL_API_LOCK:
                 if _GAMDL_API.get(username) is not state or state.get("_gen") != gen or cancelled.is_set():
@@ -708,13 +706,15 @@ def start_api_auth(
             if storefront:
                 from discovery_modules.db import set_setting
                 set_setting(f"gamdl_storefront:{username}", storefront.strip().lower())
-            state["ok"] = True
-            state["step"] = "done"
-            state["storefront"] = storefront
-            state["active_subscription"] = active_sub
-            state["message"] = (
-                f"Signed in (storefront={storefront or '?'}, "
-                f"subscription={'active' if active_sub else 'not confirmed'})."
+            _set_state(
+                ok=True,
+                step="done",
+                storefront=storefront,
+                active_subscription=active_sub,
+                message=(
+                    f"Signed in (storefront={storefront or '?'}, "
+                    f"subscription={'active' if active_sub else 'not confirmed'})."
+                ),
             )
             log_msg(
                 f"[gamdl] API auth succeeded (storefront={storefront or '?'}, subscription={active_sub})",
@@ -722,25 +722,22 @@ def start_api_auth(
             )
         except RuntimeError as exc:
             if str(exc) == "__CANCELLED__" or cancelled.is_set():
-                state["step"] = "cancelled"
-                state["message"] = "Authentication cancelled."
+                _set_state(step="cancelled", message="Authentication cancelled.")
             else:
-                state["step"] = "error"
-                state["error"] = _safe_gamdl_error(exc)
-                log_msg(f"[gamdl] API auth error: {state['error']}", level="WARN", user=username)
+                safe_e = _safe_gamdl_error(exc)
+                _set_state(step="error", error=safe_e)
+                log_msg(f"[gamdl] API auth error: {safe_e}", level="WARN", user=username)
         except Exception as exc:
             if cancelled.is_set():
-                state["step"] = "cancelled"
-                state["message"] = "Authentication cancelled."
+                _set_state(step="cancelled", message="Authentication cancelled.")
             else:
-                state["step"] = "error"
-                state["error"] = _safe_gamdl_error(exc)
-                log_msg(f"[gamdl] API auth error: {state['error']}", level="WARN", user=username)
+                safe_e = _safe_gamdl_error(exc)
+                _set_state(step="error", error=safe_e)
+                log_msg(f"[gamdl] API auth error: {safe_e}", level="WARN", user=username)
         finally:
             _drain_queue(cred_q)
             _drain_queue(two_fa_q)
-            state["active"] = False
-            state["done"] = True
+            _set_state(active=False, done=True)
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1119,7 +1116,7 @@ class GamdlProvider(BaseProvider):
             req = urllib.request.Request(req_url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
             try:
                 with urllib.request.urlopen(req, timeout=12) as resp:
-                    return json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
+                    return json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")).get("results") or []
             except Exception as exc:
                 log_msg(f"[gamdl] iTunes Search error ({country}/{attr or 'any'} '{term_str}'): {exc}", level="DEBUG", user=username)
                 return []
@@ -1190,7 +1187,7 @@ class GamdlProvider(BaseProvider):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
                 with urllib.request.urlopen(req, timeout=10) as resp:
-                    items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
+                    items = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace")).get("results") or []
                 for it in items:
                     it_title = normalize(it.get("trackName") or "")
                     it_artist = normalize(it.get("artistName") or "")
@@ -1205,7 +1202,7 @@ class GamdlProvider(BaseProvider):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
                 with urllib.request.urlopen(req, timeout=10) as resp:
-                    items = json.loads(resp.read().decode("utf-8", errors="replace")).get("results") or []
+                    items = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace")).get("results") or []
                 for it in items:
                     it_title = normalize(it.get("trackName") or "")
                     it_artist = normalize(it.get("artistName") or "")
@@ -1586,6 +1583,7 @@ def start_pty_auth(username: str) -> dict:
         state = {
             "_gen": gen, "status": "starting", "proc": None, "fd": -1,
             "fd_lock": threading.Lock(), "fd_closed": True, "output": "", "done": False, "ok": False,
+            "_cancelled": threading.Event(),
         }
         _GAMDL_PTY[username] = state
 
@@ -1685,7 +1683,7 @@ def start_pty_auth(username: str) -> dict:
                 is_current = (_GAMDL_PTY.get(username) is state and state["_gen"] == gen)
                 if is_current:
                     state["status"] = "finishing"
-            if is_current and proc.returncode == 0 and ap_tmp.is_file() and ap_tmp.stat().st_size > 10:
+            if is_current and not state["_cancelled"].is_set() and proc.returncode == 0 and ap_tmp.is_file() and ap_tmp.stat().st_size > 10:
                 new_bytes = ap_tmp.read_bytes()
                 with _gamdl_auth_lock(username):
                     write_encrypted_bytes_v3(enc_p, new_bytes, user_id=username)
@@ -1715,6 +1713,23 @@ def send_pty_input(username: str, text: str) -> dict:
         with contextlib.suppress(OSError):
             os.write(st["fd"], (text + "\n").encode("utf-8"))
     time.sleep(1.0)
+    return get_pty_status(username)
+
+
+def cancel_pty_auth(username: str) -> dict:
+    username = resolve_user_id(username) or username
+    proc = None
+    with _GAMDL_LOCK:
+        st = _GAMDL_PTY.get(username)
+        if st and not st.get("done"):
+            ev = st.get("_cancelled")
+            if ev is not None:
+                ev.set()
+            proc = st.get("proc")
+            st["status"] = "cancelled"
+    if proc is not None and proc.poll() is None:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
     return get_pty_status(username)
 
 

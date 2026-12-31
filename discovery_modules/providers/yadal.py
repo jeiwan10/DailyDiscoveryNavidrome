@@ -422,6 +422,8 @@ class YadalProvider(BaseProvider):
         files = get_user_session_files(username)
         if not files:
             return None
+        if len(files) == 1:
+            return files[0]
         uid = resolve_user_id(username) or username
         key = f"yadal_session_idx:{uid}"
         idx = int(get_setting(key, "0") or "0")
@@ -627,6 +629,7 @@ def start_pty_auth(username: str) -> dict:
             "done": False,
             "ok": False,
             "url": "",
+            "_cancelled": threading.Event(),
         }
         _PTY_SESSIONS[username] = state
 
@@ -732,7 +735,7 @@ def start_pty_auth(username: str) -> dict:
                 out_snap = str(state["output"])
                 if is_current:
                     state["status"] = "finishing"
-            if is_current:
+            if is_current and not state["_cancelled"].is_set():
                 alt_sess = tmp_dir / "yadal" / "session.json"
                 src_sess = session_tmp if session_tmp.is_file() else (alt_sess if alt_sess.is_file() else None)
                 ok_val = False
@@ -775,6 +778,23 @@ def send_pty_input(username: str, text: str) -> dict:
         with contextlib.suppress(OSError):
             os.write(st["fd"], (text.strip() + "\n").encode("utf-8"))
     time.sleep(0.8)
+    return get_pty_status(username)
+
+
+def cancel_pty_auth(username: str) -> dict:
+    username = resolve_user_id(username) or username
+    proc = None
+    with _PTY_LOCK:
+        st = _PTY_SESSIONS.get(username)
+        if st and not st.get("done"):
+            ev = st.get("_cancelled")
+            if ev is not None:
+                ev.set()
+            proc = st.get("proc")
+            st["status"] = "cancelled"
+    if proc is not None and proc.poll() is None:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
     return get_pty_status(username)
 
 

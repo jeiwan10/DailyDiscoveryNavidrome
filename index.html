@@ -167,6 +167,10 @@
                     <div id="pl-ratio-readout" class="status-meta"></div>
                   </div>
                 </div>
+                <div class="form-row">
+                  <label for="pl-enhance-uniq"><span data-i18n="lbl_pl_enhance_uniq">Increase playlist uniqueness:</span> <button type="button" class="help-tip" data-tip="tip_pl_enhance_uniq" aria-label="?">?</button></label>
+                  <input type="checkbox" id="pl-enhance-uniq" name="enhance_uniqueness" value="1" class="switch-input">
+                </div>
                 <div id="pl-params-hint" class="status-meta" style="margin-bottom:4px;"></div>
                 <div class="btn-row">
                   <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_pl_params">Save parameters</button>
@@ -278,11 +282,11 @@
               <div class="form-row"><label>various_albums_dir:</label><input type="text" id="st-varalb" name="various_albums_dir" class="input-retro" required></div>
               <div class="form-row"><label>Nextcloud occ:</label><input type="checkbox" id="st-nc" name="nextcloud_enabled" value="1" class="switch-input"></div>
               <div id="st-nc-fields">
-                <div class="form-row"><label>NC occ preset:</label><select id="st-nc-profile" name="nc_occ_profile" class="select-retro"><option value="" data-i18n="opt_occ_global">Global default</option></select></div>
-                <div class="form-row"><label>NC music path:</label><input type="text" id="st-nc-m" name="nc_path_music" class="input-retro"></div>
-                <div class="form-row"><label>NC discovery path:</label><input type="text" id="st-nc-d" name="nc_path_discovery" class="input-retro"></div>
-                <div class="form-row"><label>NC various path:</label><input type="text" id="st-nc-v" name="nc_path_various" class="input-retro"></div>
-                <div class="form-row"><label>NC various albums:</label><input type="text" id="st-nc-va" name="nc_path_various_albums" class="input-retro"></div>
+                <div class="form-row"><label data-i18n="lbl_nc_occ_preset">NC occ preset:</label><select id="st-nc-profile" name="nc_occ_profile" class="select-retro"><option value="" data-i18n="opt_occ_global">Global default</option></select></div>
+                <div class="form-row"><label data-i18n="lbl_nc_path_music">NC music path:</label><input type="text" id="st-nc-m" name="nc_path_music" class="input-retro"></div>
+                <div class="form-row"><label data-i18n="lbl_nc_path_disc">NC discovery path:</label><input type="text" id="st-nc-d" name="nc_path_discovery" class="input-retro"></div>
+                <div class="form-row"><label data-i18n="lbl_nc_path_var">NC various path:</label><input type="text" id="st-nc-v" name="nc_path_various" class="input-retro"></div>
+                <div class="form-row"><label data-i18n="lbl_nc_path_varalb">NC various albums:</label><input type="text" id="st-nc-va" name="nc_path_various_albums" class="input-retro"></div>
               </div>
               <div class="btn-row"><button type="submit" id="btn-confirm-storage" class="btn-retro btn-primary" data-i18n="btn_confirm_storage">Confirm &amp; Setup Folders (1775)</button></div>
               <div id="storage-progress-box" class="storage-progress-box" style="display:none;">
@@ -452,8 +456,8 @@
             <div class="notice-box" data-i18n="local_single_admin_note">Downloaders-Only mode is designed for a single local administrator account. For multi-user support, upgrade to full Navidrome SSO mode (install.sh --update --activate-navidrome).</div>
             <div id="local-users-wrap" class="table-scroll"></div>
             <form id="localUserForm" method="post" style="margin-top:8px;">
-              <div class="form-row"><label>Username:</label><input type="text" id="lu-name" name="username" class="input-retro" required readonly></div>
-              <div class="form-row"><label>New password (min 8):</label><input type="password" id="lu-pass" name="password" class="input-retro" autocomplete="new-password" placeholder="Leave blank to keep existing"></div>
+              <div class="form-row"><label data-i18n="login_user">Username:</label><input type="text" id="lu-name" name="username" class="input-retro" required readonly></div>
+              <div class="form-row"><label data-i18n="lbl_new_pass">New password (min 8):</label><input type="password" id="lu-pass" name="password" class="input-retro" autocomplete="new-password" data-i18n-placeholder="ph_keep_password" placeholder="Leave blank to keep existing"></div>
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_local_user">Update Admin Password</button></div>
             </form>
           </fieldset>
@@ -609,30 +613,30 @@
             <div id="admin-disk-info" class="status-meta" style="margin-bottom:6px;"></div>
             <div id="admin-users-wrap" class="table-scroll"></div>
             <form id="adminUserForm" method="post" style="margin-top:8px; border-top:1px solid rgba(128,128,128,0.25); padding-top:8px;">
-              <div class="form-row"><label>Username:</label><input type="text" id="adm-u" name="username" class="input-retro" required></div>
+              <div class="form-row"><label data-i18n="login_user">Username:</label><input type="text" id="adm-u" name="username" class="input-retro" required></div>
               <div class="form-row full-only" id="adm-bind-nd-row" style="display:none;">
                 <label for="adm-nd-id" data-i18n="lbl_adm_nd_id">Navidrome ID:</label>
                 <input type="text" id="adm-nd-id" class="input-retro" data-i18n-placeholder="ph_adm_nd_id" placeholder="External Navidrome user ID">
                 <button type="button" id="btn-adm-bind-nd" class="btn-retro btn-tonal" data-action="adm-bind-nd" data-i18n="btn_adm_bind_nd">Bind ID</button>
               </div>
-              <div class="form-row full-only"><label>SSO Enabled:</label><input type="checkbox" id="adm-sso" name="sso_enabled" value="1" class="switch-input"></div>
-              <div class="form-row full-only"><label>Service Active:</label><input type="checkbox" id="adm-active" name="service_active" value="1" class="switch-input" checked></div>
-              <div class="form-row"><label>Quota (GB, 0=unlim):</label><input type="number" step="0.5" min="0" id="adm-quota" name="quota_gb" class="input-retro" value="5.0"></div>
-              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_total">Playlist tracks:</label><input type="number" min="1" step="1" id="adm-pl-total" name="pl_total_tracks" class="input-retro" placeholder="default"></div>
-              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_artist">Max per artist (0=unlim):</label><input type="number" min="0" step="1" id="adm-pl-artist" name="pl_max_per_artist" class="input-retro" placeholder="default"></div>
-              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_local">Own library (%):</label><input type="number" min="0" max="100" step="1" id="adm-pl-local" name="pl_local_pct" class="input-retro" placeholder="default"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_sso_enabled">SSO Enabled:</label><input type="checkbox" id="adm-sso" name="sso_enabled" value="1" class="switch-input"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_service_active">Service active:</label><input type="checkbox" id="adm-active" name="service_active" value="1" class="switch-input" checked></div>
+              <div class="form-row"><label data-i18n="lbl_quota_gb">Quota (GB, 0=unlim):</label><input type="number" step="0.5" min="0" id="adm-quota" name="quota_gb" class="input-retro" value="5.0"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_total">Playlist tracks:</label><input type="number" min="1" step="1" id="adm-pl-total" name="pl_total_tracks" class="input-retro" data-i18n-placeholder="ph_default" placeholder="default"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_artist">Max per artist (0=unlim):</label><input type="number" min="0" step="1" id="adm-pl-artist" name="pl_max_per_artist" class="input-retro" data-i18n-placeholder="ph_default" placeholder="default"></div>
+              <div class="form-row full-only"><label data-i18n="lbl_adm_pl_local">Own library (%):</label><input type="number" min="0" max="100" step="1" id="adm-pl-local" name="pl_local_pct" class="input-retro" data-i18n-placeholder="ph_default" placeholder="default"></div>
               <div class="form-row"><label>music_root:</label><input type="text" id="adm-mr" name="music_root" class="input-retro"></div>
               <div id="adm-nd-libs-hint" class="status-meta" style="margin-bottom:6px;"></div>
               <div class="form-row"><label>discovery_dir:</label><input type="text" id="adm-dd" name="discovery_dir" class="input-retro"></div>
               <div class="form-row"><label>various_dir:</label><input type="text" id="adm-vd" name="various_dir" class="input-retro"></div>
               <div class="form-row"><label>various_albums_dir:</label><input type="text" id="adm-vad" name="various_albums_dir" class="input-retro"></div>
               <div class="form-row"><label>Nextcloud OCC:</label><input type="checkbox" id="adm-nc" name="nextcloud_enabled" value="1" class="switch-input"></div>
-              <div class="form-row"><label>NC occ preset:</label><select id="adm-nc-profile" name="nc_occ_profile" class="select-retro"><option value="" data-i18n="opt_occ_global">Global default</option></select></div>
-              <div class="form-row"><label>NC music path:</label><input type="text" id="adm-nc-m" name="nc_path_music" class="input-retro"></div>
-              <div class="form-row"><label>NC discovery path:</label><input type="text" id="adm-nc-d" name="nc_path_discovery" class="input-retro"></div>
-              <div class="form-row"><label>NC various path:</label><input type="text" id="adm-nc-v" name="nc_path_various" class="input-retro"></div>
-              <div class="form-row"><label>NC various albums:</label><input type="text" id="adm-nc-va" name="nc_path_various_albums" class="input-retro"></div>
-              <div class="btn-row"><button type="submit" class="btn-retro btn-primary">Save User Settings</button></div>
+              <div class="form-row"><label data-i18n="lbl_nc_occ_preset">NC occ preset:</label><select id="adm-nc-profile" name="nc_occ_profile" class="select-retro"><option value="" data-i18n="opt_occ_global">Global default</option></select></div>
+              <div class="form-row"><label data-i18n="lbl_nc_path_music">NC music path:</label><input type="text" id="adm-nc-m" name="nc_path_music" class="input-retro"></div>
+              <div class="form-row"><label data-i18n="lbl_nc_path_disc">NC discovery path:</label><input type="text" id="adm-nc-d" name="nc_path_discovery" class="input-retro"></div>
+              <div class="form-row"><label data-i18n="lbl_nc_path_var">NC various path:</label><input type="text" id="adm-nc-v" name="nc_path_various" class="input-retro"></div>
+              <div class="form-row"><label data-i18n="lbl_nc_path_varalb">NC various albums:</label><input type="text" id="adm-nc-va" name="nc_path_various_albums" class="input-retro"></div>
+              <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_user_settings">Save User Settings</button></div>
             </form>
           </fieldset>
           <fieldset><legend data-i18n="sec_admin_jobs">Worker Queue</legend><div id="admin-jobs-wrap" class="table-scroll"></div></fieldset>
@@ -852,7 +856,7 @@
         </div>
         <pre class="log-box" id="logs">Loading...</pre>
       </div>
-      <div class="window-statusbar"><span id="log-status" data-i18n="log_select_hint">Selection and copying enabled</span><span id="log-interval-lbl" data-i18n="log_interval">Refresh: 2 sec</span></div>
+      <div class="window-statusbar"><span id="log-status" data-i18n="log_select_hint">Selection and copying enabled</span><span id="log-interval-lbl" data-i18n="log_interval">Refresh: manual</span></div>
     </div>
   </main>
 
@@ -935,6 +939,6 @@
 
   <div id="dd-toast-container" class="dd-toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=y15"></script>
+  <script src="./static/app.js?v=y17"></script>
 </body>
 </html>

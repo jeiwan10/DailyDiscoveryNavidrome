@@ -366,13 +366,12 @@ def get_currently_playing_songs(creds: dict, max_minutes: int = 15) -> tuple[set
                     continue
             except (TypeError, ValueError):
                 pass
-        if True:
-            ids.add(str(e["id"]))
-            if e.get("path"):
-                paths.add((e["path"] or "").replace("\\", "/"))
-            n = normalize_track(e.get("artist") or "", e.get("title") or "")
-            if n:
-                norms.add(n)
+        ids.add(str(e["id"]))
+        if e.get("path"):
+            paths.add((e["path"] or "").replace("\\", "/"))
+        n = normalize_track(e.get("artist") or "", e.get("title") or "")
+        if n:
+            norms.add(n)
     return ids, paths, norms
 
 
@@ -492,15 +491,113 @@ def sync_playlist(
     return playlist_id
 
 
+def _scan_songs_search3(
+    creds: dict,
+    music_root: Path | None = None,
+    discovery_dir: Path | None = None,
+    *,
+    filter_discovery_only: bool = False,
+) -> tuple[list[dict], list[dict], bool]:
+    """Single deterministic paginated search3(query='') scan across the entire library.
+    Returns (all_non_missing_songs, discovery_songs, incomplete_scan).
+    """
+    discovery_rel = ""
+    incomplete_scan = False
+    if discovery_dir is not None and music_root is not None and discovery_dir.exists():
+        try:
+            discovery_rel = discovery_dir.resolve().relative_to(music_root.resolve()).as_posix()
+        except ValueError:
+            if filter_discovery_only:
+                return [], [], True
+            incomplete_scan = True
+    elif filter_discovery_only:
+        return [], [], False
+
+    all_songs: list[dict] = []
+    disc_songs: list[dict] = []
+    seen_all: set[str] = set()
+    missing_skipped = 0
+    page_size = 500
+    max_safety_pages = 2000
+    offset = 0
+    prev_page_ids: set[str] = set()
+    pages_read = 0
+
+    while pages_read < max_safety_pages:
+        try:
+            res = subsonic_req(
+                "search3",
+                {"query": "", "songCount": page_size, "songOffset": offset, "artistCount": 0, "albumCount": 0},
+                **creds,
+            )
+        except Exception as exc:
+            log_msg(tr("dd_api_error", endpoint="search3", err=exc), level="WARN", user=creds["nd_user"])
+            incomplete_scan = True
+            break
+        batch = res.get("searchResult3", {}).get("song", [])
+        if isinstance(batch, dict):
+            batch = [batch]
+        if not batch:
+            break
+        page_ids = {str(s.get("id")) for s in batch if s.get("id")}
+        if offset > 0 and page_ids and page_ids == prev_page_ids:
+            if len(batch) >= page_size:
+                incomplete_scan = True
+                log_msg(
+                    f"search3 repeated a full page at offset={offset}; marking scan incomplete",
+                    level="WARN",
+                    user=creds["nd_user"],
+                )
+            break
+        prev_page_ids = page_ids
+        for s in batch:
+            sid = s.get("id")
+            if not sid:
+                continue
+            sid_s = str(sid)
+            if sid_s in seen_all:
+                continue
+            seen_all.add(sid_s)
+            is_missing = bool(s.get("missing"))
+            rec = _song_record(s)
+            rel_path = rec["path"].lstrip("/")
+            if discovery_rel and rel_path.startswith(discovery_rel + "/"):
+                disc_songs.append(rec)
+            if not filter_discovery_only:
+                if is_missing:
+                    missing_skipped += 1
+                    continue
+                all_songs.append(rec)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+        pages_read += 1
+    else:
+        incomplete_scan = True
+
+    if not filter_discovery_only:
+        log_debug(
+            f"Full library scan via search3(query=''): total={len(all_songs)}, discovery={len(disc_songs)}, "
+            f"missing_skipped={missing_skipped}, pages={pages_read}, incomplete={incomplete_scan}",
+            user=creds["nd_user"],
+        )
+    return all_songs, disc_songs, incomplete_scan
+
+
 def get_random_local_songs(creds: dict, count: int = 6500) -> list[dict]:
+    """Fallback random song loader (kept for backwards compatibility & non-Navidrome servers)."""
     songs, seen_ids, stale_rounds = [], set(), 0
     while len(songs) < count and stale_rounds < 5:
         res = subsonic_req("getRandomSongs", {"size": min(500, count - len(songs))}, **creds)
         items = res.get("randomSongs", {}).get("song", [])
+        if isinstance(items, dict):
+            items = [items]
         if not items:
             break
         added = 0
         for s in items:
+            if bool(s.get("missing")):
+                continue
             sid = s.get("id")
             if sid and str(sid) not in seen_ids:
                 seen_ids.add(str(sid))
@@ -510,62 +607,28 @@ def get_random_local_songs(creds: dict, count: int = 6500) -> list[dict]:
     return songs
 
 
+def get_all_local_songs(
+    creds: dict,
+    music_root: Path | None = None,
+    discovery_dir: Path | None = None,
+) -> list[dict]:
+    """Loads 100% of non-missing local songs using deterministic search3(query='') pagination."""
+    all_songs, _, incomplete = _scan_songs_search3(creds, music_root, discovery_dir, filter_discovery_only=False)
+    if all_songs:
+        return all_songs
+    if incomplete:
+        raise RuntimeError("search3 full library scan failed")
+    # Fallback strictly if a third-party Subsonic server returns empty for query=''
+    fallback = get_random_local_songs(creds, count=6500)
+    if fallback:
+        log_msg("search3(query='') returned empty; fell back to getRandomSongs", level="WARN", user=creds["nd_user"])
+    return fallback
+
+
 def get_all_discovery_songs(creds: dict, music_root: Path, discovery_dir: Path) -> tuple[list[dict], bool]:
-    """Scans all songs inside discovery_dir without artificial page caps. Returns (songs, incomplete_scan)."""
-    if not discovery_dir.exists():
-        return [], False
-    try:
-        discovery_rel = discovery_dir.resolve().relative_to(music_root.resolve()).as_posix()
-    except ValueError:
-        return [], True
-
-    found: list[dict] = []
-    seen: set[str] = set()
-    incomplete_scan = False
-    page_size = 500
-    max_safety_pages = 2000
-
-    for query in ("", "a", "e", "i", "o", "u", "the"):
-        offset = 0
-        prev_page_ids: set[str] = set()
-        pages_read = 0
-        while pages_read < max_safety_pages:
-            try:
-                res = subsonic_req(
-                    "search3",
-                    {"query": query, "songCount": page_size, "songOffset": offset, "artistCount": 0, "albumCount": 0},
-                    **creds,
-                )
-            except Exception as exc:
-                log_msg(tr("dd_api_error", endpoint="search3", err=exc), level="WARN", user=creds["nd_user"])
-                incomplete_scan = True
-                break
-            batch = res.get("searchResult3", {}).get("song", [])
-            if isinstance(batch, dict):
-                batch = [batch]
-            if not batch:
-                break
-            page_ids = {str(s.get("id")) for s in batch if s.get("id")}
-            if offset > 0 and page_ids and page_ids == prev_page_ids:
-                if len(batch) >= page_size:
-                    incomplete_scan = True
-                    log_msg(f"search3 repeated a full page at offset={offset} (query={query!r}); marking scan incomplete", level="WARN", user=creds["nd_user"])
-                break
-            prev_page_ids = page_ids
-            for s in batch:
-                rel_path = (s.get("path") or "").replace("\\", "/").lstrip("/")
-                sid = s.get("id")
-                if sid and str(sid) not in seen and rel_path.startswith(discovery_rel + "/"):
-                    seen.add(str(sid))
-                    found.append(_song_record(s))
-            if len(batch) < page_size:
-                break
-            offset += page_size
-            pages_read += 1
-        else:
-            incomplete_scan = True
-
-    return found, incomplete_scan
+    """Scans all songs inside discovery_dir in a single deterministic search3(query='') pass."""
+    _, disc_songs, incomplete_scan = _scan_songs_search3(creds, music_root, discovery_dir, filter_discovery_only=True)
+    return disc_songs, incomplete_scan
 
 
 def trigger_admin_scan_if_allowed(is_admin: bool, creds: dict) -> None:
@@ -986,9 +1049,6 @@ def sync_listenbrainz_weekly(
             trigger_admin_scan_if_allowed(bool(u_row.get("is_admin")), creds)
             disc_songs, _ = get_all_discovery_songs(creds, music_root, discovery_dir)
             refreshed_disc = {s["norm"]: s["id"] for s in disc_songs if s["norm"] and s["id"]}
-            for s in get_random_local_songs(creds, count=1000):
-                if s["norm"] and s["id"]:
-                    refreshed_disc.setdefault(s["norm"], s["id"])
         else:
             refreshed_disc = {}
 
@@ -1042,6 +1102,50 @@ def sleep_jitter(min_sec: float, max_sec: float) -> None:
         time.sleep(random.uniform(min_sec, max(min_sec, max_sec)))
 
 
+def _load_other_slots_tracks(
+    username: str,
+    target_slot: str,
+    owned_by_id: dict[str, dict],
+    creds: dict,
+    in_run_slot_songs: dict[str, tuple[set[str], set[str]]],
+) -> tuple[set[str], dict[str, int]]:
+    """Collects song IDs and per-slot occurrence counts across all PLAYLIST_SLOTS other than target_slot."""
+    other_ids: set[str] = set()
+    other_norm_counts: dict[str, int] = {}
+    for slot in PLAYLIST_SLOTS:
+        if slot == target_slot:
+            continue
+        if slot in in_run_slot_songs:
+            s_ids, s_norms = in_run_slot_songs[slot]
+            other_ids.update(s_ids)
+            for n in s_norms:
+                if n:
+                    other_norm_counts[n] = other_norm_counts.get(n, 0) + 1
+            continue
+        bound_id = resolve_managed_playlist_id(username, slot, owned_by_id, creds, create_if_missing=False)
+        if not bound_id:
+            continue
+        try:
+            pl_data = subsonic_req("getPlaylist", {"id": bound_id}, **creds)
+        except Exception as exc:
+            log_msg(f"[UNIQUENESS] Failed to read other playlist '{slot}' ({bound_id}): {exc}", level="WARN", user=username)
+            continue
+        entries = (pl_data.get("playlist") or {}).get("entry") or []
+        if isinstance(entries, dict):
+            entries = [entries]
+        slot_norms: set[str] = set()
+        for e in entries:
+            sid = e.get("id")
+            if sid:
+                other_ids.add(str(sid))
+            n = normalize_track(e.get("artist") or "", e.get("title") or "")
+            if n:
+                slot_norms.add(n)
+        for n in slot_norms:
+            other_norm_counts[n] = other_norm_counts.get(n, 0) + 1
+    return other_ids, other_norm_counts
+
+
 def build_playlist_tracks(
     username: str,
     user_obj: dict,
@@ -1057,12 +1161,29 @@ def build_playlist_tracks(
     *,
     dry_run: bool,
     no_download: bool = False,
+    enhance_uniqueness: bool = False,
+    other_song_ids: set[str] | None = None,
+    other_norm_counts: dict[str, int] | None = None,
+    built_norms_out: set[str] | None = None,
+    slot_label: str = "",
 ) -> tuple[list[str], bool]:
-    pl_eff = resolve_effective_playlist_params(user_obj)["effective"]
+    pl_resolved = resolve_effective_playlist_params(user_obj)
+    pl_eff = pl_resolved["effective"]
+    pl_limits = pl_resolved["limits"]
     total = pl_eff["total_tracks"]
     local_target = pl_eff["local_count"]
     rec_target = pl_eff["rec_count"]
     max_per_artist = pl_eff["max_per_artist"]
+    unique_rec_target = (rec_target + 1) // 2 if enhance_uniqueness else 0
+    o_ids = other_song_ids or set()
+    o_counts = other_norm_counts or {}
+
+    def _overlap_cnt(sid: str, norm_k: str) -> int:
+        c = o_counts.get(norm_k, 0) if norm_k else 0
+        if c > 0:
+            return c
+        return 1 if (sid and sid in o_ids) else 0
+
     discovery_dir = Path(storage.get("discovery_dir") or "")
     music_root = Path(storage.get("music_root") or "")
     nc_enabled = bool(storage.get("nextcloud_enabled"))
@@ -1072,9 +1193,10 @@ def build_playlist_tracks(
         downloads_halted = True
         log_msg("All download providers are disabled in profile; assembling from local library only", user=username)
 
-    # G05: Commit only finalized song_ids into shared_*; keep pending reservations separate.
-    confirmed_norms = set(shared_picked_norms)
-    confirmed_artists = dict(shared_artist_counts)
+    # When enhance_uniqueness is ON, cross-slot uniqueness is driven by o_ids/o_counts
+    # and max_per_artist is enforced cleanly per playlist.
+    confirmed_norms = set() if enhance_uniqueness else set(shared_picked_norms)
+    confirmed_artists = {} if enhance_uniqueness else dict(shared_artist_counts)
     pending_norms: set[str] = set()
     pending_artists: dict[str, int] = {}
 
@@ -1111,7 +1233,13 @@ def build_playlist_tracks(
     existing_ids: list[str] = []
     shuffled_local = list(local_pool)
     random.shuffle(shuffled_local)
-    for s in shuffled_local:
+    ordered_local = (
+        sorted(shuffled_local, key=lambda s: _overlap_cnt(s["id"], s["norm"]))
+        if enhance_uniqueness
+        else shuffled_local
+    )
+    local_unique_picked = 0
+    for s in ordered_local:
         if len(existing_ids) >= local_target:
             break
         if _seen_norm(s["norm"]) or not _can_take(s["artist_norm"]):
@@ -1119,6 +1247,15 @@ def build_playlist_tracks(
         _commit(s["norm"], s["artist_norm"])
         existing_ids.append(s["id"])
         id_meta[s["id"]] = (s["norm"], s["artist_norm"])
+        if enhance_uniqueness and _overlap_cnt(s["id"], s["norm"]) == 0:
+            local_unique_picked += 1
+    if enhance_uniqueness and local_target > 0 and local_unique_picked < min(local_target, len(existing_ids)):
+        log_msg(
+            f"[UNIQUENESS] {slot_label or 'playlist'}: unique local pool exhausted "
+            f"({local_unique_picked}/{len(existing_ids)}); filled remainder from least-used tracks",
+            level="WARN",
+            user=username,
+        )
 
     new_ids: list[str] = []
     downloaded_recs: list[dict] = []
@@ -1127,11 +1264,27 @@ def build_playlist_tracks(
     local_by_norm = {s["norm"]: s["id"] for s in local_pool if s["norm"]}
     shuffled_recs = list(recs)
     random.shuffle(shuffled_recs)
+    if enhance_uniqueness and rec_target > 0:
+        uniq_recs: list[dict] = []
+        ov_recs: list[dict] = []
+        for r_item in shuffled_recs:
+            rn = normalize_track(r_item["artist"], r_item["title"])
+            ra = normalize_artist(r_item["artist"])
+            r_dk = f"{ra} {normalize_dedup_text(r_item['title'])}".strip() or rn
+            r_sid = local_by_exact.get(r_dk) or local_by_norm.get(rn) or ""
+            if _overlap_cnt(r_sid, rn) == 0:
+                uniq_recs.append(r_item)
+            else:
+                ov_recs.append(r_item)
+        ov_recs.sort(key=lambda r_item: o_counts.get(normalize_track(r_item["artist"], r_item["title"]), 0))
+        rec_candidates = uniq_recs + ov_recs
+    else:
+        rec_candidates = shuffled_recs
     max_dl = env_int("MAX_DOWNLOADS_PER_RUN", 20)
     max_fails = env_int("YADAL_MAX_FAILURES", 3)
     halt_logged = False
 
-    for rec in (shuffled_recs if rec_target > 0 else []):
+    for rec in (rec_candidates if rec_target > 0 else []):
         if len(new_ids) + len(downloaded_recs) >= rec_target:
             break
         if time.monotonic() >= run_deadline:
@@ -1224,11 +1377,6 @@ def build_playlist_tracks(
         disc_songs, _ = get_all_discovery_songs(creds, music_root, discovery_dir)
         refreshed_exact = {s["dedup_norm"]: s["id"] for s in disc_songs if s.get("dedup_norm") and s["id"]}
         refreshed_norm = {s["norm"]: s["id"] for s in disc_songs if s["norm"] and s["id"]}
-        for s in get_random_local_songs(creds, count=1000):
-            if s.get("dedup_norm") and s["id"]:
-                refreshed_exact.setdefault(s["dedup_norm"], s["id"])
-            if s["norm"] and s["id"]:
-                refreshed_norm.setdefault(s["norm"], s["id"])
         for drec in downloaded_recs:
             if len(new_ids) >= rec_target:
                 break
@@ -1243,7 +1391,7 @@ def build_playlist_tracks(
     if len(existing_ids) + len(new_ids) < total:
         needed = total - (len(existing_ids) + len(new_ids))
         added_extra = 0
-        for s in shuffled_local:
+        for s in ordered_local:
             if added_extra >= needed:
                 break
             if s["norm"] in confirmed_norms or not (not s["artist_norm"] or max_per_artist <= 0 or confirmed_artists.get(s["artist_norm"], 0) < max_per_artist):
@@ -1256,23 +1404,36 @@ def build_playlist_tracks(
             log_msg(tr("extra_local", added=added_extra, cur=len(existing_ids) + len(new_ids), total=total), user=username)
 
     # G03 / #11: Enforce recommendation share ceiling EVEN when existing_ids is empty (0 local -> 0 recs if max_rec_pct < 100)
-    max_rec_pct = int((pl_eff.get("limits") or {}).get("max_rec_pct", 100)) if "limits" in pl_eff else int(resolve_effective_playlist_params(user_obj)["limits"]["max_rec_pct"])
+    max_rec_pct = int(pl_limits.get("max_rec_pct", 100))
     if max_rec_pct < 100 and new_ids:
         max_recs_final = (len(existing_ids) * max_rec_pct) // (100 - max_rec_pct)
         if len(new_ids) > max_recs_final:
             log_msg(f"Trimming recommendations {len(new_ids)} -> {max_recs_final} to respect max_rec_pct={max_rec_pct}%", level="WARN", user=username)
             new_ids = new_ids[:max_recs_final]
 
-    # Commit ONLY final surviving song_ids into shared_* so trimmed entries never pollute cross-slot limits.
+    if enhance_uniqueness:
+        loc_u = sum(1 for sid in existing_ids if _overlap_cnt(sid, (id_meta.get(sid) or ("", ""))[0]) == 0)
+        rec_u = sum(1 for sid in new_ids if _overlap_cnt(sid, (id_meta.get(sid) or ("", ""))[0]) == 0)
+        rec_ov = len(new_ids) - rec_u
+        log_msg(
+            f"[UNIQUENESS] {slot_label or 'playlist'}: local_unique={loc_u}/{len(existing_ids)}, "
+            f"rec_unique={rec_u}/{len(new_ids)} (target>={unique_rec_target}), rec_overlap={rec_ov}",
+            user=username,
+        )
+
+    # Commit ONLY final surviving song_ids into shared_* / built_norms_out.
     for final_sid in existing_ids + new_ids:
         meta_pair = id_meta.get(final_sid)
         if not meta_pair:
             continue
         f_norm, f_artist = meta_pair
-        if f_norm:
-            shared_picked_norms.add(f_norm)
-        if f_artist:
-            shared_artist_counts[f_artist] = shared_artist_counts.get(f_artist, 0) + 1
+        if built_norms_out is not None and f_norm:
+            built_norms_out.add(f_norm)
+        if not enhance_uniqueness:
+            if f_norm:
+                shared_picked_norms.add(f_norm)
+            if f_artist:
+                shared_artist_counts[f_artist] = shared_artist_counts.get(f_artist, 0) + 1
     combined_ids = existing_ids + new_ids
     random.shuffle(combined_ids)
     return combined_ids, downloaded_any
@@ -1398,6 +1559,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 )
                 if quota_changed and not dry_run:
                     run_nextcloud_scan_for_user(storage, [storage.get("nc_path_discovery", "")], username=username)
+                    trigger_admin_scan_if_allowed(bool(user_obj.get("is_admin")), creds)
 
         pl_eff_pre = resolve_effective_playlist_params(user_obj)["effective"]
         need_lb_check = bool(weekly_only or user_obj.get("weekly_playlists_enabled") or pl_eff_pre["rec_count"] > 0)
@@ -1427,7 +1589,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 targets = []
             else:
                 targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init, owned_by_id=owned_by_id)
-            local_pool = get_random_local_songs(creds, count=max(6500, pl_eff["total_tracks"] * max(1, len(targets)) * 4))
+            local_pool = get_all_local_songs(creds, music_root if dirs_ok else None, Path(storage["discovery_dir"]) if dirs_ok else None)
         except Exception as exc:
             log_msg(tr("dd_api_error", endpoint="Subsonic", err=exc), level="ERROR", user=username, exc=exc)
             if not dry_run:
@@ -1443,7 +1605,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         if dirs_ok and not dry_run:
             index_library_songs(local_pool, music_root, username=uid)
 
-        blacklist = get_blacklist(username)
+        blacklist = get_blacklist(uid)
         before_bl = set(blacklist)
         run_deadline = time.monotonic() + max(60, env_int("MAX_RUN_MINUTES", 45) * 60)
         dl_counter = {"count": 0, "consecutive_failures": 0}
@@ -1494,6 +1656,10 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         else:
             recs = []
         shared_norms, shared_artists = set(), {}
+        enhance_uniq = bool(pl_eff.get("enhance_uniqueness"))
+        in_run_slot_songs: dict[str, tuple[set[str], set[str]]] = {}
+        if enhance_uniq:
+            log_msg("Playlist uniqueness enhancement is ENABLED (100% local unique target, >=50% recs unique across slots)", user=username)
 
         updated_count = 0
         sync_errors = 0
@@ -1505,10 +1671,22 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         for t_idx, pl_name in enumerate(targets):
             base_p = 50.0 + (t_idx / total_targets) * 40.0
             _report_progress(job_id, base_p, "building", f"{pl_name} ({t_idx + 1}/{total_targets})")
+            o_ids, o_counts = (
+                _load_other_slots_tracks(username, pl_name, owned_by_id, creds, in_run_slot_songs)
+                if enhance_uniq
+                else (set(), {})
+            )
+            built_norms: set[str] = set()
             track_ids, _ = build_playlist_tracks(
                 username, user_obj, storage, creds, local_pool, recs,
                 shared_norms, shared_artists, run_deadline, blacklist, dl_counter,
-                dry_run=dry_run, no_download=no_download,
+                dry_run=dry_run,
+                no_download=no_download,
+                enhance_uniqueness=enhance_uniq,
+                other_song_ids=o_ids,
+                other_norm_counts=o_counts,
+                built_norms_out=built_norms,
+                slot_label=pl_name,
             )
             if not track_ids:
                 empty_tracks += 1
@@ -1524,6 +1702,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 log_msg(tr("pl_busy", name=pl_name), user=username)
                 continue
             if dry_run:
+                in_run_slot_songs[pl_name] = (set(track_ids), built_norms)
                 updated_count += 1
                 continue
             try:
@@ -1537,6 +1716,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 if pid:
                     existing_map[pl_name] = pid
                     upsert_playlist_state(uid, pl_name, pid, len(track_ids))
+                    in_run_slot_songs[pl_name] = (set(track_ids), built_norms)
                     updated_count += 1
             except Exception as exc:
                 sync_errors += 1
@@ -1650,8 +1830,12 @@ def main() -> None:
                 if get_active_schedule_batch() is not None:
                     log_msg("[CRON] Worker schedule batch is already in progress; skipping")
                     sys.exit(0)
-                if sched["last_run_at"] > 0 and (time.time() - sched["last_run_at"]) < (sched["interval_days"] * 86400.0 * 0.85):
+                now_ts = time.time()
+                if sched["last_run_at"] > 0 and (now_ts - sched["last_run_at"]) < (sched["interval_days"] * 86400.0 * 0.85):
                     log_msg(f"[CRON] Configured interval ({sched['interval_days']}d) has not elapsed since last run; skipping")
+                    sys.exit(0)
+                if sched["last_run_at"] == 0 and sched["next_run_at"] > now_ts:
+                    log_msg("[CRON] First scheduled next_run_at has not been reached yet; skipping")
                     sys.exit(0)
             any_error = False
             for u in list_users():

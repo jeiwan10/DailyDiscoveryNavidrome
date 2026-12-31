@@ -156,6 +156,7 @@ def create_v3_schema(conn: sqlite3.Connection) -> None:
             pl_total_tracks INTEGER,
             pl_max_per_artist INTEGER,
             pl_local_pct INTEGER,
+            pl_enhance_uniqueness INTEGER NOT NULL DEFAULT 0,
             last_run_at REAL NOT NULL DEFAULT 0.0,
             last_run_status TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL DEFAULT 0.0
@@ -252,15 +253,17 @@ def create_v3_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS global_library_index (
             norm TEXT NOT NULL,
             artist_norm TEXT NOT NULL DEFAULT '',
-            file_path TEXT NOT NULL PRIMARY KEY,
+            file_path TEXT NOT NULL,
             dev_id INTEGER NOT NULL DEFAULT 0,
             size_bytes INTEGER NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL DEFAULT 0.0,
             user_id TEXT NOT NULL DEFAULT '',
-            music_root TEXT NOT NULL DEFAULT ''
+            music_root TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (user_id, file_path)
         );
         CREATE INDEX IF NOT EXISTS idx_global_norm ON global_library_index(norm);
         CREATE INDEX IF NOT EXISTS idx_global_user_norm ON global_library_index(user_id, norm);
+        CREATE INDEX IF NOT EXISTS idx_global_file_path ON global_library_index(file_path);
 
         CREATE TABLE IF NOT EXISTS jobs_queue (
             job_id TEXT PRIMARY KEY,
@@ -393,6 +396,74 @@ def create_v3_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_global_library_index_pk(conn: sqlite3.Connection) -> None:
+    """Idempotently upgrades global_library_index PK from (file_path) to (user_id, file_path)."""
+    info = conn.execute("PRAGMA table_info(global_library_index)").fetchall()
+    if not info:
+        return
+    pk_cols = [str(r[1]) for r in sorted(info, key=lambda x: int(x[5] or 0)) if int(r[5] or 0) > 0]
+    if pk_cols == ["user_id", "file_path"]:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_global_file_path ON global_library_index(file_path)")
+        return
+    conn.execute("BEGIN IMMEDIATE;")
+    try:
+        info_tx = conn.execute("PRAGMA table_info(global_library_index)").fetchall()
+        pk_tx = [str(r[1]) for r in sorted(info_tx, key=lambda x: int(x[5] or 0)) if int(r[5] or 0) > 0]
+        if pk_tx == ["user_id", "file_path"]:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_global_file_path ON global_library_index(file_path)")
+            conn.execute("COMMIT;")
+            return
+        old_cnt = int(conn.execute("SELECT COUNT(*) FROM global_library_index").fetchone()[0] or 0)
+        conn.execute("DROP TABLE IF EXISTS global_library_index_v3new")
+        conn.execute(
+            """
+            CREATE TABLE global_library_index_v3new (
+                norm TEXT NOT NULL,
+                artist_norm TEXT NOT NULL DEFAULT '',
+                file_path TEXT NOT NULL,
+                dev_id INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0.0,
+                user_id TEXT NOT NULL DEFAULT '',
+                music_root TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (user_id, file_path)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO global_library_index_v3new(
+                norm, artist_norm, file_path, dev_id, size_bytes, updated_at, user_id, music_root
+            )
+            SELECT
+                norm, artist_norm, file_path, dev_id, size_bytes, updated_at,
+                COALESCE(user_id, ''), COALESCE(music_root, '')
+            FROM global_library_index
+            """
+        )
+        new_cnt = int(conn.execute("SELECT COUNT(*) FROM global_library_index_v3new").fetchone()[0] or 0)
+        if new_cnt != old_cnt:
+            raise RuntimeError(f"global_library_index rebuild row count mismatch ({old_cnt} -> {new_cnt})")
+        conn.execute("DROP TABLE global_library_index")
+        conn.execute("ALTER TABLE global_library_index_v3new RENAME TO global_library_index")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_global_norm ON global_library_index(norm)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_global_user_norm ON global_library_index(user_id, norm)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_global_file_path ON global_library_index(file_path)")
+        conn.execute("COMMIT;")
+        log_msg(f"Migrated global_library_index PK to (user_id, file_path) safely ({new_cnt} rows preserved)")
+    except BaseException:
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("ROLLBACK;")
+        raise
+
+
+def _ensure_users_extra_columns(conn: sqlite3.Connection) -> None:
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "pl_enhance_uniqueness" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN pl_enhance_uniqueness INTEGER NOT NULL DEFAULT 0")
+        log_msg("Added users.pl_enhance_uniqueness column (default 0)")
+
+
 def init_db() -> None:
     if is_legacy_v2_db():
         raise LegacySchemaError(
@@ -402,6 +473,8 @@ def init_db() -> None:
     conn = get_conn()
     try:
         create_v3_schema(conn)
+        _ensure_users_extra_columns(conn)
+        _ensure_global_library_index_pk(conn)
         ensure_master_key_sentinel(conn)
     finally:
         conn.close()
@@ -938,6 +1011,7 @@ def update_user_profile(
     pl_total_tracks: object = _UNSET,
     pl_max_per_artist: object = _UNSET,
     pl_local_pct: object = _UNSET,
+    pl_enhance_uniqueness: bool | None = None,
     conn: sqlite3.Connection | None = None,
 ) -> None:
     def _run(c: sqlite3.Connection) -> None:
@@ -1006,6 +1080,9 @@ def update_user_profile(
         if pl_local_pct is not _UNSET:
             updates.append("pl_local_pct=?")
             params.append(None if pl_local_pct is None else int(pl_local_pct))
+        if pl_enhance_uniqueness is not None:
+            updates.append("pl_enhance_uniqueness=?")
+            params.append(1 if pl_enhance_uniqueness else 0)
         if bump_av:
             updates.append("auth_version=COALESCE(auth_version, 1) + 1")
         if not updates:
@@ -1936,6 +2013,7 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
     saved_total = max(1, int(raw_tot)) if raw_tot is not None else limits["default_total_tracks"]
     saved_artist = max(0, int(raw_art)) if raw_art is not None else limits["default_max_per_artist"]
     saved_local = max(0, min(100, int(raw_loc))) if raw_loc is not None else limits["default_local_pct"]
+    enhance_uniq = bool(int(ur.get("pl_enhance_uniqueness") or 0))
 
     eff_total = min(saved_total, limits["max_total"])
     eff_local = max(saved_local, limits["min_local_pct"])
@@ -1948,6 +2026,8 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
     min_local_count = eff_total - max_rec_count
     local_count = max(min_local_count, min(eff_total, (eff_total * eff_local + 99) // 100))
     rec_count = eff_total - local_count
+    unique_rec_target = (rec_count + 1) // 2 if enhance_uniq else 0
+    overlap_rec_target = rec_count - unique_rec_target if enhance_uniq else rec_count
 
     c_tot = eff_total != saved_total
     c_art = eff_artist != saved_artist
@@ -1959,6 +2039,7 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
             "max_per_artist": saved_artist,
             "local_pct": saved_local,
             "rec_pct": 100 - saved_local,
+            "enhance_uniqueness": enhance_uniq,
         },
         "effective": {
             "total_tracks": eff_total,
@@ -1969,6 +2050,9 @@ def resolve_effective_playlist_params(user_row: dict | None) -> dict:
             "rec_count": rec_count,
             "min_local_count": min_local_count,
             "max_rec_count": max_rec_count,
+            "enhance_uniqueness": enhance_uniq,
+            "unique_rec_target": unique_rec_target,
+            "overlap_rec_target": overlap_rec_target,
         },
         "limits": limits,
         "clamped": {

@@ -102,6 +102,7 @@ The interactive installer guides you through:
   - `Tracks per playlist`: Target number of songs per playlist (default: 150).
   - `Max per artist`: Maximum tracks from the same artist (0 = unlimited).
   - `Own / Recs ratio`: Centered slider controlling the balance between familiar library tracks and new discoveries.
+  - `Increase playlist uniqueness`: Checks the other two `Daily Discovery` playlists before building a slot (scans 100% of your library via paginated `search3(query="")`), keeps local tracks strictly unique where library size allows, and targets at least 50% (rounded up, e.g. 75 own / 38 unique recs / 37 flexible for 150 at 50/50) unique recommendations.
   - `Save parameters`: Saves your custom settings (clamped non-destructively to server admin limits).
 - **Playlist Action Buttons:**
   - `Rebuild playlist`: Rotates the oldest idle playlist slot (1, 2, or 3) in the background.
@@ -339,6 +340,7 @@ sudo bash install.sh --downloaders-only
   - `Треков в плейлисте`: Размер каждого ротируемого плейлиста (по умолчанию: 150).
   - `Макс. на артиста`: Ограничение числа песен одного исполнителя в плейлисте (0 = без ограничений).
   - `Своя / Рекомендации`: Центрированный слайдер соотношения знакомых треков из медиатеки и новых открытий.
+  - `Повысить уникальность плейлистов`: Перед сборкой слота проверяет два других плейлиста `Daily Discovery` (полный проход библиотеки через `search3(query="")`), выбирает уникальные локальные треки и резервирует не менее 50% (с округлением вверх, например для 150 при 50/50: 75 своих / 38 уник. рек. / 37 гибких) уникальных рекомендаций.
   - `Сохранить параметры`: Сохраняет персональные настройки (мягко ограничиваются лимитами администратора).
 - **Кнопки управления плейлистами:**
   - `Пересобрать плейлист`: Запускает фоновое обновление самого старого свободного слота (1, 2 или 3).

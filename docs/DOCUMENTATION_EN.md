@@ -20,13 +20,13 @@ Daily Discovery is a self-hosted Discover Weekly / Release Radar alternative for
 | Repository | Deployment Path | Version | Role |
 |---|---|---|---|
 | `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | `v3.0.0` (`schema_version = 3`) | Web portal, SQLite, workers, rotator, prefetcher, providers, `install.sh` |
-| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `v1.3.2` (`PLUGIN_API_VERSION = 1`) | Optional native in-memory Yandex Music plugin without `--token` in `/proc/<pid>/cmdline` |
+| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `releases/latest` (`v1.3.2` at `v3.0.0`, `PLUGIN_API_VERSION = 1`) | Optional native in-memory Yandex Music plugin without `--token` in `/proc/<pid>/cmdline` |
 
 ### 1.2 Libraries & External Binaries
 - **Python `>= 3.10`** (`requirements.txt`):
   - `fastapi>=0.115.8` & `starlette>=0.45.3` — REST API, `StreamingResponse`, pre-body ASGI middleware.
   - `uvicorn>=0.34.0` — ASGI server (strictly **`--workers 1`** to avoid duplicating background workers).
-  - `python-multipart>=0.0.21` — multipart form parsing (playlists <= 5 MB, `apple-auth.json` <= 16 MB).
+  - `python-multipart>=0.0.21` — multipart form parsing (playlists <= 5 MB, `apple-auth.json` <= 512 KB default via `GAMDL_MAX_AUTH_STATE_KB`, max 4 MB; route body limit 1 MB default).
   - `cryptography>=44.0.0` — `Fernet` + `HKDF-SHA256` per-user encryption of tokens, proxies, and sessions.
   - `yandex-music[crypto]>=3.2.0` — Yandex Music API, Device Flow OAuth, search, likes, and in-memory `encraw` stream decryption.
   - Python stdlib: `sqlite3` (WAL + Backup API), `hashlib.scrypt`, `fcntl.flock`, `pty`/`select`, `zipfile` (`ZIP_STORED`), `urllib.request`, `subprocess`.
@@ -196,6 +196,7 @@ CREATE TABLE users (
     pl_total_tracks INTEGER,
     pl_max_per_artist INTEGER,
     pl_local_pct INTEGER,
+    pl_enhance_uniqueness INTEGER NOT NULL DEFAULT 0,
     last_run_at REAL NOT NULL DEFAULT 0.0,
     last_run_status TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0.0
@@ -292,15 +293,17 @@ CREATE INDEX idx_managed_user ON managed_files(user_id, created_at);
 CREATE TABLE global_library_index (
     norm TEXT NOT NULL,
     artist_norm TEXT NOT NULL DEFAULT '',
-    file_path TEXT NOT NULL PRIMARY KEY,
+    file_path TEXT NOT NULL,
     dev_id INTEGER NOT NULL DEFAULT 0,
     size_bytes INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0.0,
     user_id TEXT NOT NULL DEFAULT '',
-    music_root TEXT NOT NULL DEFAULT ''
+    music_root TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_id, file_path)
 );
 CREATE INDEX idx_global_norm ON global_library_index(norm);
 CREATE INDEX idx_global_user_norm ON global_library_index(user_id, norm);
+CREATE INDEX idx_global_file_path ON global_library_index(file_path);
 
 CREATE TABLE jobs_queue (
     job_id TEXT PRIMARY KEY,
@@ -431,7 +434,7 @@ CREATE TABLE playlist_schedule_batches (
 ## 5. Core Algorithms & Workflows
 
 ### 5.1 Playlist Rotation (`daily_discovery.py`)
-1. **Feedback Loop:** pages `discovery_dir` via `search3` (aborting deletions if the scan is incomplete).
+1. **Full Library Scan & Feedback Loop:** loads 100% of the non-missing library in a single deterministic `search3(query="", songCount=500, songOffset=...)` pass (skipping `missing=true` entries; falls back to `getRandomSongs` only if a third-party server returns empty for `query=""`). Aborts deletions if the scan is incomplete. Note: Missing Files purging is left to Navidrome's PID matching / `ND_SCANNER_PURGEMISSING` config; Daily Discovery triggers an incremental `startScan` after feedback moves/deletions, quota evictions, and Web UI file deletions.
    - Starred non-playing tracks move to `Various` and unregister from `managed_files`.
    - Unstarred tracks older than `RETENTION_DAYS` are unlinked only after fingerprint verification.
 2. **Logical Quota Enforcement (`enforce_user_quota`):** sums unique `(st_dev, st_ino)` strictly within the managed `discovery_dir` scope and evicts oldest unstarred non-playing files FIFO. External hardlinks do not inflate eviction.
@@ -451,6 +454,7 @@ CREATE TABLE playlist_schedule_batches (
    - Removes old indices `0..old_len-1` only after all adds succeed.
    - On failure mid-add, verifies `cur_ids[:old_len] == old_ids` and rolls back only the appended tail.
 7. **Typed Quality Rejections:** `DownloadResult.reason` distinguishes `not_in_catalog`, `policy_rejected`, `temp_error`, `provider_unavailable`, `auth_error`. `lossless_unavailable` under `policy="no"` returns `policy_rejected` — never triggers the circuit breaker and never enters `blacklist`. Genuine `not_in_catalog` entries expire after `BLACKLIST_TTL_DAYS=30`.
+8. **Increase Playlist Uniqueness (`users.pl_enhance_uniqueness`):** when enabled in Control -> Playlists -> Playlist parameters, `_load_other_slots_tracks()` reads the other two `Daily Discovery` slots (plus in-run slots during `--init`). Local tracks prioritize zero-overlap entries (soft fallback to least-used `1 -> 2` only if the library is too small). Recommendations target at least `ceil(rec_target / 2)` strictly unique tracks across all 3 playlists (e.g., 150 at 50/50 -> 75 own / 38 unique recs / 37 flexible; 200 at 25/75 -> 50 own / 75 unique recs / 75 flexible) and enforce `max_per_artist` per playlist, logging `[UNIQUENESS]` stats. `daily_discovery.py --cron` also respects `next_run_at` when `last_run_at == 0`.
 
 ### 5.2 MusicBrainz Prefetcher (`mb_prefetch.py`)
 Runs under `state/mb_prefetch.lock`, decrypting `lb_token_enc` via `decrypt_user_secret(..., user_id, legacy_username=username)`.
@@ -491,12 +495,12 @@ stateDiagram-v2
 Every downloaded file across all providers passes `verify_audio_file()` (`ffprobe` + 0.25 s `ffmpeg -xerror` under `build_sanitized_media_env()`).
 - **TIDAL (`yadal`):** PKCE OAuth via PTY, `yadal_session.enc` (`u3enc:`), decrypted into `/dev/shm` under `RLock` + `flock`. ISRC + title lookup.
 - **Yandex Music (`yamdl` / `yamdl_native v1.3.2`):** OAuth Device Flow. `YAMDL_BACKEND="auto"` prefers `yamdl_native.py` (in-memory `encraw` decryption, zero `--token` in `/proc/<pid>/cmdline`, mandatory `ffprobe`, lossless remux/tags/cover via `ffmpeg -c copy`). Temporary media staging uses `.yn_stage_*` under `outdir`. `auto` policy runs scheduled jobs silently and prompts once on manual UI downloads (`awaiting_lossy_confirm` + `resume_from_idx`); `yes` always falls back to max lossy; `no` strictly skips non-lossless. Encrypted HTTP/SOCKS5 proxy stored in `yamdl_proxy.enc`.
-- **Apple Music (`gamdl`):** prefers **Option A** (local PC auth + `apple-auth.json` upload <= 16 MB via single-use pairing token). Option B uses direct Python API in RAM (2FA prompted in UI, password never stored). Always passes `--no-config --no-database --concurrent-downloads 1` into private `.gamdl_stage_*`. For `isrc:...` (automated runs and manual UI downloads), instead of passing `isrc:` to `gamdl` CLI (which fails with `Media selection requires an interactive terminal` when both songs and music-videos match), `_resolve_isrc_to_song_url()` checks the global `apple_isrc_cache` by `(isrc, storefront)`, on miss calls `AppleMusicApi.get_songs_by_isrc()` (songs only, never `music-videos`), deterministically scores candidates (`playParams`, `hi-res-lossless` > `lossless`, exact `artist`/`title` match, studio albums over compilations/Greatest Hits, earliest `releaseDate`), caches the hit globally (`APPLE_ISRC_CACHE_TTL_DAYS=90`), and passes the direct song URL to `gamdl rip` (invalidating stale `404` cache entries automatically).
+- **Apple Music (`gamdl`):** prefers **Option A** (local PC auth + `apple-auth.json` upload <= 512 KB default via `GAMDL_MAX_AUTH_STATE_KB` (max 4 MB, route body limit 1 MB default) via single-use pairing token). Option B uses direct Python API in RAM (2FA prompted in UI, password never stored). Always passes `--no-config --no-database --concurrent-downloads 1` into private `.gamdl_stage_*`. For `isrc:...` (automated runs and manual UI downloads), instead of passing `isrc:` to `gamdl` CLI (which fails with `Media selection requires an interactive terminal` when both songs and music-videos match), `_resolve_isrc_to_song_url()` checks the global `apple_isrc_cache` by `(isrc, storefront)`, on miss calls `AppleMusicApi.get_songs_by_isrc()` (songs only, never `music-videos`), deterministically scores candidates (`playParams`, `hi-res-lossless` > `lossless`, exact `artist`/`title` match, studio albums over compilations/Greatest Hits, earliest `releaseDate`), caches the hit globally (`APPLE_ISRC_CACHE_TTL_DAYS=90`), and passes the direct song URL to `gamdl rip` (invalidating stale `404` cache entries automatically).
 - **Cancellation & Job File Deletion:** `SIGTERM` to process group (`killpg`), 2.5 s grace period, then `SIGKILL`. Cancel checks full `count_job_files(job_id) > 0` (covering resumed attempts). Deletion uses parent `dir_fd` (`O_DIRECTORY|O_NOFOLLOW`) + `os.unlink(..., dir_fd=p_fd)` verifying `(dev_id, inode, size_bytes, mtime_ns, sha256_prefix)`. Conflicted/error rows stay in `job_files` and API/UI report `{deleted, missing, conflict, io_error, skipped}`.
 
 ### 5.5 Multipart ZIP Archives
 - Packed with `ZIP_STORED` into parts <= `ZIP_PART_MAX_MB` (1800 MB).
-- Enforces `zip_max_job_mb`, `zip_max_files_per_job`, `zip_total_budget_mb`, and `zip_min_free_mb` (disk reserve also enforced on direct downloads) pre-start, via 1 s watchdog thread, and per file.
+- Enforces `zip_max_job_mb`, `zip_max_files_per_job`, `zip_total_budget_mb`, and `zip_min_free_mb` (disk reserve also enforced on direct downloads) pre-start, via 3 s watchdog thread, and per file.
 - `POST /api/tidal/zip/{job_id}/prepare-cookie?part=N` mints a **fresh** single-download ticket inside an `HttpOnly; SameSite=Strict` cookie scoped to `{prefix}/api/tidal/zip/{job_id}` (`Secure` on HTTPS). Raw `download_ticket` is omitted from JSON (UI uses `has_zip`).
 - Parallel downloads of the same part are rejected (`in_flight`, `HTTP 409`). On completion (`sent == file_size`), `ticket` is cleared and part TTL drops to 120 s.
 - `_verify_zip_job_grant` fails closed if `grant_user_id` is empty or `grant_auth_version` is missing.
@@ -554,6 +558,7 @@ The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 respon
 - All interactions use delegated DOM listeners (`data-action`, `data-tab`, `data-change`, `data-win-focus`).
 - **Adaptive Polling & Manual Logs:** Execution logs refresh once at login and manually via button by default (`#autoRefresh` is unchecked by default and auto-disables after 30 minutes). `/api/jobs` uses `count_job_files_bulk()`, omits ZIP cleanup on read, and polls adaptively (`2s` when tasks are active, `10s` when idle), pausing automatically when `document.hidden` is true. `/api/logs` uses a 1.5 s in-memory tail cache (`_LOG_TAIL_CACHE`) and converts UTC timestamps to the browser's local timezone.
 - Downloader priority uses 3 ranked dropdowns (1st/2nd/3rd) with deduplication and `Disabled` (all disabled sends `provider_priority="none"` → `[]`, **W07**).
+- Playlist parameters include **Increase playlist uniqueness** (`#pl-enhance-uniq`) with live breakdown readout; `#btn-activate-svc` unlocks automatically when `rec_count === 0` (`100%` own library); clearing admin `pl_*` overrides sends `"default"`. Static UI never modifies `localStorage["token"]` (owned by Navidrome on the shared origin).
 - The integrated documentation viewer (`#docs-modal`) renders Markdown safely via DOM APIs (`createElement`/`textContent`) with a Back history stack across `README.md`, `SECURITY.md`, `docs/DOCUMENTATION_*.md`, and licenses.
 - **In-UI Toast Notifications & Persistent Card Dismissal:** all browser `alert()` popups are replaced by `#dd-toast-container` / `showToast()` (`ok`, `info`, `warn`, `err`, max 4 toasts, hover-to-pause auto-dismiss, themed across all 5 themes and mobile). Clicking `✕` on a task card (including LB Warm-Up) persists dismissal in `localStorage` (`dd_dismissed_jobs`, capped at 200 IDs) without deleting DB records.
 - **Admin «Jobs» Tab (`tab-admin-jobs`) & Auto-Cleanup Controls:** displays all-user tasks (`User — Horizontally Scrollable Task — Status — Stop — Delete`), filters by User, Job Type (`discovery_run`, `weekly_sync`, `provider_download`, `nextcloud_scan`, `lb_warmup`), and Status, Sort selector, `(?)` safety tooltip, and an Enter/Escape-aware in-UI confirmation modal (`#dd-confirm-modal`). The Admin tab adds Task History Auto-Cleanup (`ok_days` / `err_days`, min 10 days) with `(?)` tooltip.
@@ -605,13 +610,13 @@ The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 respon
 | `CRON_SLEEP_MAX_SEC` | `129600` | Max random cron jitter (36 h) |
 | `LISTENBRAINZ_LIMIT` | `150` | CF recommendations fetched per query |
 | `MB_PREFETCH_INTERVAL_HOURS` | `12` | Full prefetch cycle interval (`1..168`) |
-| `MB_PREFETCH_BATCH_SIZE` / `SLEEP_SEC` | `30` / `1.6` | MusicBrainz batch size & delay |
+| `MB_PREFETCH_BATCH_SIZE` / `SLEEP_SEC` | `25` / `1.6` | MusicBrainz batch size & delay |
 | `MB_RETRY_DELAY_MINUTES` | `15` | Base backoff after MusicBrainz `503` |
 | `WEB_PORT` | `8765` | Local FastAPI port |
 | `MAX_QUEUE_TOTAL` / `PER_USER` | `50` / `10` | Queue caps |
 | `MAX_AWAITING_CONFIRM_PER_USER` | `5` | Cap on `awaiting_lossy_confirm` jobs |
 | `AWAITING_CONFIRM_TTL_HOURS` | `24` | Expiry TTL for lossy confirmation prompts |
-| `JOBS_RETENTION_HOURS` / `MAX_HISTORY` | `168` / `500` | Override/safety cap; by default DB retention settings apply (`30`d OK / `60`d ERR, min `10`d) |
+| `JOBS_RETENTION_HOURS` / `MAX_HISTORY` | `168` / `500` | `MAX_HISTORY` caps rows; `JOBS_RETENTION_HOURS` applies only if passed explicitly (worker uses DB `30`d OK / `60`d ERR, min `10`d) |
 | `ZIP_PART_MAX_MB` / `ZIP_MAX_JOB_MB` | `1800` / `5000` | Per-part and per-job ZIP limits |
 | `ZIP_MAX_FILES_PER_JOB` | `500` | Max files per ZIP job |
 | `ZIP_TOTAL_BUDGET_MB` / `MIN_FREE_MB` | `10240` / `1024` | Global ZIP budget & disk reserve |
@@ -654,7 +659,7 @@ Browser authentication uses opaque server-side `HttpOnly; SameSite=Strict` cooki
 | `/api/docs/readme` / `/api/docs/file` | `GET` | Authed | Serves allowlisted local docs for `#docs-modal` |
 | `/api/user/listenbrainz/verify` | `POST` | User (`full`) | Validates saved ListenBrainz token via `/1/validate-token` and checks `user_name` match |
 | `/api/user/profile` | `POST` | Authed | `Form(None)`/`"none"`; validates activation *before* DB commit |
-| `/api/user/playlist-settings` | `POST` | User (`full`) | Saves playlist params (exact integer math) |
+| `/api/user/playlist-settings` | `POST` | User (`full`) | Saves playlist params (`total_tracks`, `max_per_artist`, `local_pct`, `enhance_uniqueness`) with exact integer math |
 | `/api/user/activate` / `deactivate` | `POST` | User (`full`) | Sets up folders (1775) / pauses rotations (cancels queued `discovery_run` & `weekly_sync`) |
 | `/api/user/storage/{progress,confirm}` | `GET/POST` | Admin | Configures 1775 folders with progress & `ReadWritePaths=` hints |
 | `/api/rebuild` | `POST` | User (`full`) | Enqueues `discovery_run` (`init`, `dry_run`, `no_download`) |
@@ -683,7 +688,7 @@ Browser authentication uses opaque server-side `HttpOnly; SameSite=Strict` cooki
 | `/api/logs` | `GET` | Authed | isolates foreign metadata + filters JSON logs |
 | `/api/nextcloud/scan` | `POST` | Authed | Async `occ files:scan` |
 | `/api/admin/{overview,user,local-users,prefetch,prefetch/run,playlist-limits,playlist-schedule,zip-limits,jobs-retention,nextcloud/global}` | `GET/POST/DELETE` | Admin | Server management, limits, task retention (`>= 10`d), trusted OCC presets (with runtime OCC warnings) |
-| `/api/admin/jobs` | `GET` | Admin | All-user tasks (`jobs_queue` + `lb_warmup_jobs`) with server-computed `can_stop`/`can_delete` & `conflict_files_count` |
+| `/api/admin/jobs` | `GET` | Admin | Read-only all-user tasks (`jobs_queue` + `lb_warmup_jobs`) with server-computed `can_stop`/`can_delete` & `conflict_files_count` |
 | `/api/admin/jobs/{job_id}` | `DELETE` | Admin | Safely deletes a terminal task record from DB (`409` on active/live ZIP; preserves conflicted `job_files` and never deletes music) |
 | `/api/debug/{toggle,diagnostics}` | `POST/GET` | Admin | Debug toggle & diagnostics (`NoNewPrivs`, `sudo` OCC, `music_root` writable, `Apple ISRC cache entries`) |
 

@@ -427,6 +427,18 @@ def start_device_auth(username: str) -> dict:
         return _public_ym_flow_state(state)
 
 
+def cancel_device_auth(username: str) -> dict:
+    username = resolve_user_id(username) or username
+    with _YM_LOCK:
+        st = _YM_AUTH_FLOWS.get(username)
+        if st and not st.get("done"):
+            st["_cancelled"] = True
+            st["active"] = False
+            st["done"] = True
+            st["error"] = "Cancelled"
+        return _public_ym_flow_state(st)
+
+
 def get_device_auth_status(username: str) -> dict:
     username = resolve_user_id(username) or username
     with _YM_LOCK:
@@ -658,13 +670,17 @@ class YamdlProvider(BaseProvider):
         if not res or not res.tracks or not res.tracks.results:
             return None
         ta, tt = normalize(artist), normalize(title)
-        chosen = None
+        exact_match = None
+        partial_match = None
         for trk in res.tracks.results[:10]:
             it = normalize(trk.title or "")
             ia = " ".join(normalize(a.name or "") for a in (trk.artists or []))
-            if tt and tt in it and ta and ta in ia:
-                chosen = trk
+            if tt and it == tt and ta and ta in ia:
+                exact_match = trk
                 break
+            if partial_match is None and tt and tt in it and ta and ta in ia:
+                partial_match = trk
+        chosen = exact_match or partial_match
         if not chosen:
             return None
         if chosen.albums:

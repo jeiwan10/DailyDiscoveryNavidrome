@@ -114,6 +114,29 @@ def _confirmed_music_roots() -> list[Path]:
     return roots
 
 
+def _confirmed_discovery_dirs() -> list[Path]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT discovery_dir FROM user_storage WHERE dirs_confirmed=1 AND discovery_dir != ''"
+        ).fetchall()
+    finally:
+        conn.close()
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for r in rows:
+        raw = str(r["discovery_dir"] or "").strip()
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.exists():
+            rp = str(p.resolve())
+            if rp not in seen:
+                seen.add(rp)
+                dirs.append(Path(rp))
+    return dirs
+
+
 def probe_music_reflink_support(*, force: bool = False, extra_root: Path | None = None) -> dict:
     """Checks FICLONE support cached by (resolved_path, st_dev) across confirmed music roots."""
     from discovery_modules.db import get_setting, set_setting
@@ -1197,8 +1220,9 @@ def index_library_songs(songs: list[dict], music_root: Path, username: str = "")
         conn.executemany(
             "INSERT INTO global_library_index(norm, artist_norm, file_path, dev_id, size_bytes, updated_at, user_id, music_root) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(file_path) DO UPDATE SET norm=excluded.norm, dev_id=excluded.dev_id, size_bytes=excluded.size_bytes, "
-            "updated_at=excluded.updated_at, user_id=excluded.user_id, music_root=excluded.music_root",
+            "ON CONFLICT(user_id, file_path) DO UPDATE SET norm=excluded.norm, artist_norm=excluded.artist_norm, "
+            "dev_id=excluded.dev_id, size_bytes=excluded.size_bytes, updated_at=excluded.updated_at, "
+            "music_root=excluded.music_root",
             rows,
         )
         conn.execute("COMMIT;")
@@ -1232,8 +1256,8 @@ def find_and_link_from_global_index(
         uid = resolve_user_id(username, conn=conn)
         if allow_cross:
             rows = conn.execute(
-                "SELECT file_path, dev_id, user_id, music_root FROM global_library_index WHERE norm=?",
-                (norm,),
+                "SELECT file_path, dev_id, user_id, music_root FROM global_library_index WHERE norm=? ORDER BY (user_id = ?) DESC",
+                (norm, uid),
             ).fetchall()
         elif mr_str:
             rows = conn.execute(
@@ -1252,8 +1276,10 @@ def find_and_link_from_global_index(
         return None
 
     allowed_cross_roots = _confirmed_music_roots() if allow_cross else []
+    all_discovery_dirs = _confirmed_discovery_dirs() if allow_cross else []
     target_dev = discovery_dir.stat().st_dev
     disc_res = discovery_dir.resolve()
+    seen_srcs: set[str] = set()
     for r in rows:
         src = Path(r["file_path"])
         try:
@@ -1265,12 +1291,17 @@ def find_and_link_from_global_index(
         if _is_forbidden_storage_dir(src.parent):
             continue
         src_res = src.resolve()
+        src_key = str(src_res)
+        if src_key in seen_srcs:
+            continue
+        seen_srcs.add(src_key)
         if mr_str and not allow_cross and not is_path_inside(src_res, Path(mr_str)):
             continue
         if allow_cross and not any(is_path_inside(src_res, rt) for rt in allowed_cross_roots):
             continue
-        with contextlib.suppress(ValueError):
-            src_res.relative_to(disc_res)
+        if is_path_inside(src_res, disc_res):
+            continue
+        if allow_cross and any(is_path_inside(src_res, dd_p) for dd_p in all_discovery_dirs):
             continue
 
         is_foreign = bool(not uid or not str(r["user_id"] or "") or str(r["user_id"]) != uid)

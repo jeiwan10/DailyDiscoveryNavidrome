@@ -163,6 +163,45 @@ const I18N = {
     lbl_pl_total: "Tracks per playlist:",
     lbl_pl_artist: "Max per artist (0=unlim):",
     lbl_pl_ratio: "Own / Recs ratio:",
+    lbl_pl_enhance_uniq: "Increase playlist uniqueness:",
+    tip_pl_enhance_uniq: "Checks the other two Daily Discovery playlists before building a slot:\n• Local library tracks (e.g. 75): picks strictly unique tracks first (falls back to least-used only if your library is too small).\n• Recommendations (e.g. 75): reserves at least 50% (ceil, e.g. 38) strictly unique across all 3 playlists; the rest (37) may overlap if needed.",
+    lbl_sso_enabled: "SSO Enabled:",
+    lbl_quota_gb: "Quota (GB, 0=unlim):",
+    btn_save_user_settings: "Save User Settings",
+    ph_default: "default",
+    ph_keep_password: "Leave blank to keep existing",
+    lbl_nc_occ_preset: "NC occ preset:",
+    lbl_nc_path_music: "NC music path:",
+    lbl_nc_path_disc: "NC discovery path:",
+    lbl_nc_path_var: "NC various path:",
+    lbl_nc_path_varalb: "NC various albums:",
+    quota_unlimited: "Quota: Unlimited",
+    quota_lbl: "Quota",
+    last_run_lbl: "Last run",
+    mode_dl_only_lbl: "Mode: Downloaders Only",
+    free_in_music_lbl: "Free in music",
+    tok_expired_alert: "{name} token expired! Re-authenticate in Downloaders Auth tab.",
+    msg_profile_saved: "Profile saved.",
+    msg_user_updated: "User updated.",
+    msg_global_nc_saved: "Global Nextcloud OCC saved.",
+    msg_cancel_failed: "Cancel failed",
+    msg_delete_failed: "Delete failed",
+    msg_downloaded_short: "downloaded",
+    msg_downloaded_prefix: "Downloaded",
+    msg_conflict_preserved: "file conflict(s) in job_files will remain preserved.",
+    msg_pair_cmd_hint: "One-time token valid for 10 minutes. Run on your PC, then click Verify session.",
+    adm_tbl_user: "User",
+    adm_tbl_sso: "SSO",
+    adm_tbl_active: "Active",
+    adm_tbl_dirs: "Dirs",
+    adm_tbl_occ: "OCC",
+    adm_tbl_quota: "Quota",
+    adm_tbl_pl: "PL",
+    adm_tbl_status: "Status",
+    adm_tbl_root: "Root",
+    adm_jobs_id: "ID",
+    adm_jobs_progress: "Progress",
+    adm_disk_free: "Disk: {free} GB free / {total} GB total | MB Cache: {cache}",
     btn_save_pl_params: "Save parameters",
     pl_params_saved: "Playlist parameters saved.",
     pl_unlim: "unlimited",
@@ -542,6 +581,45 @@ const I18N = {
     lbl_pl_total: "Треков в плейлисте:",
     lbl_pl_artist: "Макс. на артиста (0=без лим.):",
     lbl_pl_ratio: "Своя / Рекомендации:",
+    lbl_pl_enhance_uniq: "Повысить уникальность плейлистов:",
+    tip_pl_enhance_uniq: "Перед сборкой проверяет два других плейлиста Daily Discovery:\n• Локальная библиотека (например 75): выбирает только треки, которых нет в других слотах (повторы допустимы лишь если библиотека слишком мала).\n• Рекомендации (например 75): не менее 50% (с округлением вверх, т.е. 38) уникальны между всеми 3 плейлистами; остальные (37) могут повторяться.",
+    lbl_sso_enabled: "SSO включён:",
+    lbl_quota_gb: "Квота (ГБ, 0=без лим.):",
+    btn_save_user_settings: "Сохранить настройки пользователя",
+    ph_default: "по умолч.",
+    ph_keep_password: "Оставьте пустым, чтобы не менять",
+    lbl_nc_occ_preset: "Пресет NC occ:",
+    lbl_nc_path_music: "Путь NC music:",
+    lbl_nc_path_disc: "Путь NC discovery:",
+    lbl_nc_path_var: "Путь NC various:",
+    lbl_nc_path_varalb: "Путь NC various albums:",
+    quota_unlimited: "Квота: без лимита",
+    quota_lbl: "Квота",
+    last_run_lbl: "Последний запуск",
+    mode_dl_only_lbl: "Режим: только загрузчики",
+    free_in_music_lbl: "Свободно в music",
+    tok_expired_alert: "Токен {name} истёк! Войдите заново во вкладке «Загрузчики».",
+    msg_profile_saved: "Профиль сохранён.",
+    msg_user_updated: "Пользователь обновлён.",
+    msg_global_nc_saved: "Глобальный Nextcloud OCC сохранён.",
+    msg_cancel_failed: "Ошибка отмены",
+    msg_delete_failed: "Ошибка удаления",
+    msg_downloaded_short: "скачано",
+    msg_downloaded_prefix: "Скачано",
+    msg_conflict_preserved: "конфликтующих записей в job_files останутся сохранёнными.",
+    msg_pair_cmd_hint: "Одноразовый токен действует 10 минут. Выполните команду на ПК, затем нажмите «Проверить сессию».",
+    adm_tbl_user: "Пользователь",
+    adm_tbl_sso: "SSO",
+    adm_tbl_active: "Активен",
+    adm_tbl_dirs: "Папки",
+    adm_tbl_occ: "OCC",
+    adm_tbl_quota: "Квота",
+    adm_tbl_pl: "PL",
+    adm_tbl_status: "Статус",
+    adm_tbl_root: "Корень",
+    adm_jobs_id: "ID",
+    adm_jobs_progress: "Прогресс",
+    adm_disk_free: "Диск: {free} ГБ свободно / {total} ГБ всего | Кэш MB: {cache}",
     btn_save_pl_params: "Сохранить параметры",
     pl_params_saved: "Параметры сборки плейлистов сохранены.",
     pl_unlim: "без лимита",
@@ -818,8 +896,7 @@ const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
 
 let cachedCsrfToken = "";
 
-// Purge legacy plaintext token from localStorage (migrated to HttpOnly cookie sessions).
-try { localStorage.removeItem("token"); } catch (e) {}
+// Do NOT touch localStorage["token"] — Navidrome shares this origin and stores its JWT there.
 
 function getCookie(name) {
   const parts = String(document.cookie || "").split(";");
@@ -1250,9 +1327,7 @@ async function logoutUser() {
     errDetail = String(e && e.message ? e.message : e);
   }
   cachedCsrfToken = "";
-  try {
-    localStorage.removeItem("token");
-  } catch (e) {}
+  // Do NOT remove localStorage["token"] — it belongs to Navidrome on the shared origin.
   if (!serverOk) {
     showToast(t("logout_incomplete_warn") + (errDetail ? ` (${errDetail})` : ""), "warn", 9000);
   }
@@ -1487,23 +1562,23 @@ async function loadConfig(opts = {}) {
     const prof = cfg.user_profile || {};
     const usedMb = ((prof.used_bytes || 0) / (1024 * 1024)).toFixed(1);
     const qGb = Number(prof.quota_gb ?? 5);
-    const diskInfo = cfg.disk ? ` | Free in music: ${cfg.disk.free_gb} GB / ${cfg.disk.total_gb} GB` : "";
+    const diskInfo = cfg.disk ? ` | ${t("free_in_music_lbl")}: ${cfg.disk.free_gb} GB / ${cfg.disk.total_gb} GB` : "";
     if (qGb <= 0) {
       const diskPct = cfg.disk && cfg.disk.total_gb > 0
         ? Math.round(((cfg.disk.total_gb - cfg.disk.free_gb) / cfg.disk.total_gb) * 100)
         : 0;
       document.getElementById("quota-bar").style.width = diskPct + "%";
-      document.getElementById("quota-label").textContent = `Quota: Unlimited (${usedMb} MB)${diskInfo}`;
+      document.getElementById("quota-label").textContent = `${t("quota_unlimited")} (${usedMb} MB)${diskInfo}`;
     } else {
       const quotaMb = (qGb * 1024).toFixed(0);
       const pct = Math.min(100, Math.round(((prof.used_bytes || 0) / (qGb * 1024 ** 3)) * 100));
       document.getElementById("quota-bar").style.width = pct + "%";
-      document.getElementById("quota-label").textContent = `Quota: ${usedMb} MB / ${quotaMb} MB (${pct}%)${diskInfo}`;
+      document.getElementById("quota-label").textContent = `${t("quota_lbl")}: ${usedMb} MB / ${quotaMb} MB (${pct}%)${diskInfo}`;
     }
-    const lastTs = prof.last_run_at ? new Date(prof.last_run_at * 1000).toLocaleString() : "never";
+    const lastTs = prof.last_run_at ? new Date(prof.last_run_at * 1000).toLocaleString() : t("sched_never");
     document.getElementById("status-summary").textContent = standalone
-      ? `Mode: Downloaders Only${diskInfo}`
-      : `Last run: ${lastTs} (${prof.last_run_status || "n/a"})`;
+      ? `${t("mode_dl_only_lbl")}${diskInfo}`
+      : `${t("last_run_lbl")}: ${lastTs} (${prof.last_run_status || "n/a"})`;
 
     if (!standalone && cfg.playlist_params) renderUserPlaylistParams(cfg.playlist_params, preserveForms);
     if (!standalone && cfg.playlist_schedule) renderPlaylistSchedule(cfg.playlist_schedule, preserveForms);
@@ -1605,7 +1680,7 @@ async function loadConfig(opts = {}) {
       if (p.expired) {
         const box = document.createElement("div");
         box.className = "notice-box";
-        box.textContent = `⚠ ${p.display_name} token expired! Re-authenticate in Downloaders Auth tab.`;
+        box.textContent = "⚠ " + t("tok_expired_alert").replace("{name}", p.display_name);
         alertsEl.appendChild(box);
       }
     });
@@ -1614,7 +1689,8 @@ async function loadConfig(opts = {}) {
     if (uAct && !standalone) {
       uAct.style.display = "";
       const isRunningForUser = Boolean(prof.service_active) && Boolean(st && st.dirs_confirmed);
-      const canAct = anyProvAuth && Boolean(prof.lb_user) && Boolean(prof.has_lb_token);
+      const needsRecs = Number(cfg.playlist_params?.effective?.rec_count ?? 1) > 0;
+      const canAct = !needsRecs || (anyProvAuth && Boolean(prof.lb_user) && Boolean(prof.has_lb_token));
       document.getElementById("btn-activate-svc").style.display = isRunningForUser ? "none" : "";
       document.getElementById("btn-activate-svc").disabled = !canAct;
       document.getElementById("btn-deactivate-svc").style.display = isRunningForUser ? "" : "none";
@@ -1746,7 +1822,7 @@ async function cancelJob(jobId, deleteFiles = false) {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok) {
-    showToast(d.detail || "Cancel failed", "err");
+    showToast(d.detail || t("msg_cancel_failed"), "err");
   }
   await pollUnifiedJobs();
 }
@@ -1757,7 +1833,7 @@ async function deleteJobFiles(jobId) {
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok) {
-    showToast(d.detail || "Delete failed", "err");
+    showToast(d.detail || t("msg_delete_failed"), "err");
   } else {
     const info = [`deleted: ${d.deleted ?? 0}`];
     if (d.missing) info.push(`missing: ${d.missing}`);
@@ -1790,7 +1866,7 @@ async function deleteZipArchive(jobId, partNum = 0) {
   if (handleUnauthorized(res)) return;
   if (!res.ok) {
     const d = await res.json().catch(() => ({}));
-    showToast(d.detail || "Delete failed", "err");
+    showToast(d.detail || t("msg_delete_failed"), "err");
   }
   await pollUnifiedJobs();
 }
@@ -1849,7 +1925,7 @@ function buildJobCard(job) {
   if (job.partial_summary) {
     const pMeta = document.createElement("div");
     pMeta.className = "job-card-meta";
-    pMeta.textContent = `Downloaded: ${job.partial_summary}`;
+    pMeta.textContent = `${t("msg_downloaded_prefix")}: ${job.partial_summary}`;
     card.appendChild(pMeta);
   }
 
@@ -1877,7 +1953,7 @@ function buildJobCard(job) {
       if (pt.downloaded || pt.expired) {
         const meta = document.createElement("span");
         meta.className = "zip-part-meta";
-        meta.textContent = pt.expired ? t("zip_expired") : "✔ downloaded";
+        meta.textContent = pt.expired ? t("zip_expired") : "✔ " + t("msg_downloaded_short");
         row.appendChild(meta);
       }
       partsWrap.appendChild(row);
@@ -2541,7 +2617,7 @@ async function startGamdlPairing() {
     cmdEl.textContent = d.command || "";
   }
   if (copyBtn) copyBtn.style.display = "";
-  if (statusEl) statusEl.textContent = "One-time token valid for 10 minutes. Run on your PC, then click Verify session.";
+  if (statusEl) statusEl.textContent = t("msg_pair_cmd_hint");
 }
 
 async function copyGamdlPairCmd() {
@@ -2655,6 +2731,7 @@ function updatePlaylistRatioReadout() {
   const slider = document.getElementById("pl-local-pct");
   const hidden = document.getElementById("pl-local-pct-val");
   const totEl = document.getElementById("pl-total-tracks");
+  const uniqEl = document.getElementById("pl-enhance-uniq");
   const out = document.getElementById("pl-ratio-readout");
   if (!slider || !out) return;
   const ownPct = sliderPosToOwnPct(slider.value, activeMinLocalPct);
@@ -2665,9 +2742,17 @@ function updatePlaylistRatioReadout() {
   const minLocalCnt = tot - maxRecCnt;
   const ownCnt = Math.max(minLocalCnt, Math.min(tot, Math.floor((tot * ownPct + 99) / 100)));
   const recCnt = tot - ownCnt;
-  out.textContent = currentLang === "ru"
+  let txt = currentLang === "ru"
     ? `${ownPct}% своих / ${recPct}% рек. (${ownCnt} / ${recCnt})`
     : `${ownPct}% own / ${recPct}% recs (${ownCnt} / ${recCnt})`;
+  if (uniqEl && uniqEl.checked) {
+    const recUniq = Math.floor((recCnt + 1) / 2);
+    const recOv = recCnt - recUniq;
+    txt += currentLang === "ru"
+      ? ` • Уник.: ${ownCnt} своих, ${recUniq} рек. / ${recOv} гибк.`
+      : ` • Unique: ${ownCnt} own, ${recUniq} recs / ${recOv} flex.`;
+  }
+  out.textContent = txt;
 }
 
 function renderUserPlaylistParams(pp, preserveInputs = false) {
@@ -2711,6 +2796,10 @@ function renderUserPlaylistParams(pp, preserveInputs = false) {
     if (!preserveInputs && document.activeElement !== slEl) {
       slEl.value = String(ownPctToSliderPos(targetOwn, activeMinLocalPct));
     }
+  }
+  const uniqEl = document.getElementById("pl-enhance-uniq");
+  if (uniqEl && !preserveInputs) {
+    uniqEl.checked = Boolean(sav.enhance_uniqueness ?? eff.enhance_uniqueness ?? false);
   }
   if (tMin) tMin.textContent = `${activeMinLocalPct}%`;
   if (tMid) tMid.textContent = activeMinLocalPct < 50 ? "50 / 50" : `${Math.round((activeMinLocalPct + 100) / 2)}%`;
@@ -2758,6 +2847,7 @@ function renderAdminPrefetchStatus(pf) {
 
 let cachedAdminJobs = [];
 let adminUsersByName = {};
+let prevAdminPlSet = { total: false, artist: false, local: false };
 
 function syncAdminJobFilterOptions(jobs) {
   const uSel = document.getElementById("aj-filter-user");
@@ -2900,7 +2990,7 @@ async function adminStopJob(jobId) {
 }
 
 async function adminDeleteJob(jobId, conflictCnt = 0) {
-  const extra = conflictCnt > 0 ? `\n⚠ ${conflictCnt} file conflict(s) in job_files will remain preserved.` : "";
+  const extra = conflictCnt > 0 ? `\n⚠ ${conflictCnt} ${t("msg_conflict_preserved")}` : "";
   const ok = await openUiConfirm(t("aj_confirm_del") + extra, { confirmLabel: t("btn_aj_del"), danger: true });
   if (!ok) return;
   const res = await apiFetch(`./api/admin/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
@@ -2968,12 +3058,17 @@ async function loadAdminOverview() {
   }
   populateOccProfileSelect("adm-nc-profile", occProfileNames, document.getElementById("adm-nc-profile")?.value || "");
 
-  document.getElementById("admin-disk-info").textContent =
-    `Disk: ${d.disk.free_gb || "?"} GB free / ${d.disk.total_gb || "?"} GB total | MB Cache: ${d.mb_cache_count}`;
+  document.getElementById("admin-disk-info").textContent = t("adm_disk_free")
+    .replace("{free}", String(d.disk.free_gb || "?"))
+    .replace("{total}", String(d.disk.total_gb || "?"))
+    .replace("{cache}", String(d.mb_cache_count ?? 0));
 
   adminUsersByName = {};
   const usersWrap = document.getElementById("admin-users-wrap");
-  const uTbl = buildAdminTable(["User", "SSO", "Active", "Dirs", "OCC", "Quota", "PL", "Status", "Root"]);
+  const uTbl = buildAdminTable([
+    t("adm_tbl_user"), t("adm_tbl_sso"), t("adm_tbl_active"), t("adm_tbl_dirs"),
+    t("adm_tbl_occ"), t("adm_tbl_quota"), t("adm_tbl_pl"), t("adm_tbl_status"), t("adm_tbl_root"),
+  ]);
   (d.users || []).forEach((u) => {
     adminUsersByName[String(u.username || "").toLowerCase()] = u;
     const st = u.storage || {};
@@ -3000,7 +3095,7 @@ async function loadAdminOverview() {
   usersWrap.replaceChildren(uTbl);
 
   const jobsWrap = document.getElementById("admin-jobs-wrap");
-  const jTbl = buildAdminTable(["ID", "User", "Type", "Status", "Progress"]);
+  const jTbl = buildAdminTable([t("adm_jobs_id"), t("adm_tbl_user"), t("lbl_aj_type"), t("adm_tbl_status"), t("adm_jobs_progress")]);
   (d.jobs || []).slice(0, 15).forEach((j) => {
     const tr = document.createElement("tr");
     [j.job_id, j.username, j.job_type, j.status, `${Math.round(Number(j.progress_pct || 0))}%`].forEach((val) => {
@@ -3094,6 +3189,11 @@ function fillAdminUser(u, st, occProfileNames = []) {
   document.getElementById("adm-sso").checked = Boolean(u.sso_enabled);
   document.getElementById("adm-active").checked = Boolean(u.service_active);
   document.getElementById("adm-quota").value = u.quota_gb;
+  prevAdminPlSet = {
+    total: u.raw_pl_total_tracks != null,
+    artist: u.raw_pl_max_per_artist != null,
+    local: u.raw_pl_local_pct != null,
+  };
   const _pt = document.getElementById("adm-pl-total"); if (_pt) _pt.value = u.raw_pl_total_tracks ?? "";
   const _pa = document.getElementById("adm-pl-artist"); if (_pa) _pa.value = u.raw_pl_max_per_artist ?? "";
   const _pl = document.getElementById("adm-pl-local"); if (_pl) _pl.value = u.raw_pl_local_pct ?? "";
@@ -3165,7 +3265,6 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
     return;
   }
   cachedCsrfToken = data.csrf_token || "";
-  try { localStorage.removeItem("token"); } catch (_) {}
   await checkAuthAndBoot();
 });
 
@@ -3303,7 +3402,7 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
     const _lbS = document.getElementById("lb-token-status");
     if (_lbS) { _lbS.removeAttribute("data-verified"); _lbS.textContent = ""; }
   }
-  showToast(data.ok ? "Profile saved" : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
+  showToast(data.ok ? t("msg_profile_saved") : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
   loadConfig();
 });
 
@@ -3357,10 +3456,13 @@ document.getElementById("storageForm").addEventListener("submit", async (e) => {
 
 document.getElementById("pl-local-pct")?.addEventListener("input", updatePlaylistRatioReadout);
 document.getElementById("pl-total-tracks")?.addEventListener("input", updatePlaylistRatioReadout);
+document.getElementById("pl-enhance-uniq")?.addEventListener("change", updatePlaylistRatioReadout);
 
 document.getElementById("plParamsForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const res = await apiFetch("./api/user/playlist-settings", { method: "POST", body: new FormData(e.target) });
+  const fd = new FormData(e.target);
+  fd.set("enhance_uniqueness", document.getElementById("pl-enhance-uniq")?.checked ? "1" : "0");
+  const res = await apiFetch("./api/user/playlist-settings", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
@@ -3550,7 +3652,7 @@ document.getElementById("globalNcForm").addEventListener("submit", async (e) => 
   const data = await res.json().catch(() => ({}));
   if (data.ok) {
     const warns = Array.isArray(data.warnings) && data.warnings.length ? "\n\n⚠ " + data.warnings.join("\n⚠ ") : "";
-    showToast("Global Nextcloud OCC saved" + warns, warns ? "warn" : "ok");
+    showToast(t("msg_global_nc_saved") + warns, warns ? "warn" : "ok");
   } else {
     showToast(data.detail || "Error", "err");
   }
@@ -3575,8 +3677,18 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
   if (!ssoChecked) fd.set("sso_enabled", "0");
   if (!document.getElementById("adm-active").checked) fd.set("service_active", "0");
   if (!document.getElementById("adm-nc").checked) fd.set("nextcloud_enabled", "0");
-  ["music_root", "discovery_dir", "various_dir", "various_albums_dir", "pl_total_tracks", "pl_max_per_artist", "pl_local_pct"].forEach((k) => {
+  ["music_root", "discovery_dir", "various_dir", "various_albums_dir"].forEach((k) => {
     if (!String(fd.get(k) || "").trim()) fd.delete(k);
+  });
+  [
+    ["pl_total_tracks", prevAdminPlSet.total],
+    ["pl_max_per_artist", prevAdminPlSet.artist],
+    ["pl_local_pct", prevAdminPlSet.local],
+  ].forEach(([k, wasSet]) => {
+    if (!String(fd.get(k) || "").trim()) {
+      if (wasSet) fd.set(k, "default");
+      else fd.delete(k);
+    }
   });
   const res = await apiFetch("./api/admin/user", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
@@ -3589,7 +3701,7 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
       .replace("{pair}", String(sr.revoked_pairing_tokens ?? 0));
     showToast(msg, "warn", 7500);
   } else {
-    showToast(data.ok ? "User updated" : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
+    showToast(data.ok ? t("msg_user_updated") : (data.detail || "Error"), res.ok && data.ok ? "ok" : "err");
   }
   loadAdminOverview();
   loadConfig({ preserveForms: true });
