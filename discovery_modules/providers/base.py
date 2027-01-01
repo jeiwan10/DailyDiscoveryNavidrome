@@ -34,6 +34,7 @@ PROVIDER_ALLOWED_HOSTS: dict[str, set[str]] = {
     "deezer": {"deezer.com", "www.deezer.com"},
     "qobuz": {"qobuz.com", "www.qobuz.com", "play.qobuz.com", "open.qobuz.com"},
 }
+KNOWN_PROVIDERS: tuple[str, ...] = tuple(PROVIDER_ALLOWED_HOSTS.keys())
 
 _SAFE_SUBPROCESS_ENV_KEYS = (
     "PATH",
@@ -587,6 +588,109 @@ def verify_audio_file(
         return True, codec
     except Exception as exc:
         return False, f"probe_exc:{type(exc).__name__}"
+
+
+def verify_and_probe_audio(
+    path: Path,
+    *,
+    require_probe: bool = True,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str, dict[str, str]]:
+    """Verifies real audio stream AND extracts merged tags in a single ffprobe pass."""
+    if not is_valid_audio_file(path):
+        return False, "invalid_file_or_ext", {}
+    if shutil.which("ffprobe") is None:
+        if require_probe:
+            return False, "ffprobe_missing", {}
+        return True, "unprobed_ffprobe_missing", {}
+    try:
+        rc, stdout_txt, cancelled = run_cancellable_media_cmd(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-print_format", "json",
+                "-show_format",
+                "-show_streams",
+                str(path),
+            ],
+            timeout=20,
+            cancel_event=cancel_event,
+            max_output_bytes=131072,
+        )
+        if cancelled:
+            return False, "cancelled", {}
+        if rc != 0 or not stdout_txt.strip():
+            return False, "ffprobe_failed", {}
+        doc = json.loads(stdout_txt)
+        streams = doc.get("streams") or []
+        audio_streams = [
+            s for s in streams
+            if isinstance(s, dict) and str(s.get("codec_type") or "").strip().lower() == "audio"
+        ]
+        if not audio_streams:
+            return False, "no_audio_stream", {}
+        st0 = audio_streams[0]
+        codec = str(st0.get("codec_name") or "").strip().lower()
+        if not codec:
+            return False, "empty_codec", {}
+        sr = int(st0.get("sample_rate") or 0)
+        ch = int(st0.get("channels") or 0)
+        if sr <= 0 or ch <= 0:
+            return False, "invalid_audio_params", {}
+
+        if shutil.which("ffmpeg") is not None:
+            rc_dec, _, dec_cancelled = run_cancellable_media_cmd(
+                [
+                    "ffmpeg",
+                    "-v", "error",
+                    "-xerror",
+                    "-i", str(path),
+                    "-t", "0.25",
+                    "-map", "0:a:0",
+                    "-f", "null",
+                    "-",
+                ],
+                timeout=20,
+                cancel_event=cancel_event,
+            )
+            if dec_cancelled:
+                return False, "cancelled", {}
+            if rc_dec != 0:
+                return False, "decode_error", {}
+        else:
+            rc_pkt, pkt_out, pkt_cancelled = run_cancellable_media_cmd(
+                [
+                    "ffprobe",
+                    "-v", "error",
+                    "-select_streams", "a:0",
+                    "-read_intervals", "%+1",
+                    "-show_entries", "packet=size",
+                    "-of", "json",
+                    str(path),
+                ],
+                timeout=20,
+                cancel_event=cancel_event,
+            )
+            if pkt_cancelled:
+                return False, "cancelled", {}
+            if rc_pkt != 0 or not pkt_out.strip():
+                return False, "packet_probe_failed", {}
+            pkts = json.loads(pkt_out).get("packets") or []
+            if not pkts or sum(int(p.get("size") or 0) for p in pkts if isinstance(p, dict)) <= 0:
+                return False, "no_audio_packets", {}
+
+        merged: dict[str, str] = {}
+        for s in streams:
+            if isinstance(s, dict):
+                for k, v in ((s.get("tags") or {}).items()):
+                    if v and str(v).strip():
+                        merged.setdefault(str(k).lower(), str(v).strip())
+        for k, v in (((doc.get("format") or {}).get("tags") or {}).items()):
+            if v and str(v).strip():
+                merged[str(k).lower()] = str(v).strip()
+        return True, codec, merged
+    except Exception as exc:
+        return False, f"probe_exc:{type(exc).__name__}", {}
 
 
 _JOB_CANCEL_LOCK = threading.Lock()

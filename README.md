@@ -6,7 +6,7 @@
 
 # Daily Discovery for Navidrome 🎵
 
-**A self-hosted Spotify / Apple Music / Yandex Music / Tidal Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
+**A self-hosted Spotify / Apple Music / Yandex Music / Tidal Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp - YouTube, SoundCloud, Bandcamp**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
 
 <p>
   <a href="docs/DOCUMENTATION_EN.md"><img src="https://img.shields.io/badge/Docs-English-a8c7fa?style=flat-square&labelColor=f3f6fc" alt="English Docs"></a>
@@ -38,7 +38,7 @@
 Daily Discovery brings automated discovery playlists to your self-hosted Navidrome server:
 1. **Understands your taste:** Connects to **ListenBrainz** and uses Collaborative Filtering to discover tracks matching your listening habits.
 2. **Reuses what you already have:** If recommended songs exist in your library, they are instantly reused via Copy-on-Write clones (`reflink`), hardlinks, symlinks, or independent copies without re-downloading.
-3. **Pulls missing recommendations:** Missing tracks are downloaded via authenticated lossless adapters (**TIDAL**, **Yandex Music**, **Apple Music**) directly into your `DailyDiscovery` directory.
+3. **Pulls missing recommendations:** Missing tracks are downloaded via authenticated lossless adapters (**TIDAL**, **Yandex Music**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp - YouTube, SoundCloud, Bandcamp**) directly into your `DailyDiscovery` directory.
 4. **Builds rotating playlists:** Automatically updates three rotating discovery slots (`Daily Discovery 1..3`) plus weekly playlists (`LB Weekly Exploration`, `LB Weekly Jams`).
 5. **Smart feedback loop:**
    - Star a track in Navidrome (heart icon) — Daily Discovery automatically moves it to your permanent `Various` collection.
@@ -158,7 +158,7 @@ All credentials are encrypted per user with HKDF-SHA256 (bound to immutable UUID
 
 ### Window 2: Media Downloader & Search
 - **Advanced: Search in service:**
-  - Select service (**TIDAL**, **Yandex Music**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp**), choose **Track** or **Album**, type query, and search.
+  - Select service (**TIDAL**, **Yandex Music**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp - YouTube, SoundCloud, Bandcamp**), choose **Track** or **Album**, type query, and search.
   - Click **Download** on any result to pre-fill the form and start downloading immediately.
 - **Direct Download Form:**
   - `Provider`: Auto-detected from URL, or manually selected (TIDAL, Yandex, Apple Music, Deezer, Qobuz, yt-dlp).
@@ -245,7 +245,7 @@ The **Admin** tab is available exclusively to administrators:
 | **Apple Music (`gamdl`)** | Direct API (RAM) or local `apple-auth.json` | ✅ iTunes Search API | ➖ Upload playlist file | ✅ ALAC / AAC | Paced download (`--concurrent-downloads 1`); prefer local `apple-auth.json` pairing |
 | **Deezer (`streamrip`)** | ARL cookie | ✅ Deezer API / ISRC | ➖ Upload playlist file | ✅ FLAC / MP3 | Installed in isolated mini-venv `plugins/streamrip/venv/`; ephemeral `/dev/shm` `config.toml` |
 | **Qobuz (`streamrip`)** | `user_id` + `user_auth_token` | ✅ `QobuzClient` API | ➖ Upload playlist file | ✅ Hi-Res / CD FLAC / MP3 320 | Same isolated mini-venv `plugins/streamrip/venv/`; ephemeral `/dev/shm` `config.toml`; auto fallback down to CD 16/44.1 |
-| **yt-dlp** | None (public) / `cookies.txt` | ✅ YT Music, SC, Bandcamp | ➖ Upload playlist file | ➖ Lossy (Opus/AAC/MP3) / FLAC on Bandcamp | Standalone binary in `plugins/ytdlp/`; weekly root updater + GPG check; separate video streams (0% CPU) |
+| **yt-dlp** | None (public) / `cookies.txt` | ✅ YouTube Music, SoundCloud, Bandcamp | ➖ Upload playlist file | ➖ Lossy (Opus/AAC/MP3) / FLAC on Bandcamp | Standalone binary in `plugins/ytdlp/`; weekly root updater + GPG check; separate video streams (0% CPU) |
 
 ---
 
@@ -275,7 +275,7 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/ya
 
 # Daily Discovery для Navidrome 🎵
 
-**Self-hosted аналог Discover Weekly и Release Radar из Spotify / Apple Music / Яндекс Музыки / Tidal для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и подключаемых загрузчиков (**TIDAL**, **Яндекс.Музыка**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
+**Self-hosted аналог Discover Weekly и Release Radar из Spotify / Apple Music / Яндекс Музыки / Tidal для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и подключаемых загрузчиков (**TIDAL**, **Яндекс.Музыка**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp - YouTube, SoundCloud, Bandcamp**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
 
 </div>
 
@@ -292,7 +292,7 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/ya
 Daily Discovery переносит привычный опыт персональных рекомендаций Spotify в ваш личный музыкальный сервер Navidrome:
 1. **Анализирует ваш вкус:** Подключается к **ListenBrainz** и на основе истории ваших прослушиваний строит персональные рекомендации через Collaborative Filtering.
 2. **Использует то, что уже есть:** Если рекомендованные треки уже есть в вашей медиатеке, они мгновенно связываются через CoW-клоны (`reflink`), хардлинки, симлинки или копируются без повторного скачивания из сети.
-3. **Скачивает недостающее:** Новые треки автоматически загружаются через авторизованные адаптеры (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) прямо в вашу папку `DailyDiscovery`.
+3. **Скачивает недостающее:** Новые треки автоматически загружаются через авторизованные адаптеры (**TIDAL**, **Яндекс.Музыка**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp - YouTube, SoundCloud, Bandcamp**) прямо в вашу папку `DailyDiscovery`.
 4. **Формирует ротируемые плейлисты:** Создаёт в Navidrome три сменяющих друг друга плейлиста (`Daily Discovery 1..3`) и еженедельные плейлисты (`LB Weekly Exploration`, `LB Weekly Jams`).
 5. **Поддерживает порядок в библиотеке (обратная связь):**
    - Песня понравилась? **Поставьте ей лайк в Navidrome** (сердечко) — Daily Discovery автоматически перенесёт файл в постоянную папку `Various`.
@@ -412,7 +412,7 @@ sudo bash install.sh --downloaders-only
 
 ### Окно 2: Загрузчик и поиск
 - **Дополнительно: поиск по сервису:**
-  - Выберите сервис (**TIDAL**, **Яндекс.Музыка**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp**), тип (**Трек** или **Альбом**), введите запрос и нажмите `Найти`.
+  - Выберите сервис (**TIDAL**, **Яндекс.Музыка**, **Apple Music**, **Deezer**, **Qobuz**, **yt-dlp - YouTube, SoundCloud, Bandcamp**), тип (**Трек** или **Альбом**), введите запрос и нажмите `Найти`.
   - Нажмите `Скачать` в таблице результатов, чтобы автоматически заполнить форму и начать загрузку.
 - **Форма загрузки медиа:**
   - `Провайдер`: Определяется автоматически по ссылке или выбирается вручную (TIDAL, Яндекс.Музыка, Apple Music, Deezer, Qobuz, yt-dlp).
@@ -499,7 +499,7 @@ sudo bash install.sh --downloaders-only
 | **Apple Music (`gamdl`)** | Прямой API (RAM) или локальный `apple-auth.json` | ✅ API поиска iTunes | ➖ Загрузка плейлиста | ✅ ALAC / AAC | Загрузка по одному треку (`--concurrent-downloads 1`); рекомендуется локальный импорт |
 | **Deezer (`streamrip`)** | Cookie ARL | ✅ Deezer API / ISRC | ➖ Загрузка плейлиста | ✅ FLAC / MP3 | Изолированный мини-venv `plugins/streamrip/venv/`; временный `/dev/shm` `config.toml` |
 | **Qobuz (`streamrip`)** | `user_id` + `user_auth_token` | ✅ API `QobuzClient` | ➖ Загрузка плейлиста | ✅ Hi-Res / CD FLAC / MP3 320 | Общий мини-venv `plugins/streamrip/venv/`; временный `/dev/shm` `config.toml`; автооткат до CD 16/44.1 |
-| **yt-dlp** | Без входа (публично) / `cookies.txt` | ✅ YT Music, SC, Bandcamp | ➖ Загрузка плейлиста | ➖ Lossy (Opus/AAC/MP3) / FLAC на Bandcamp | Автономный бинарник в `plugins/ytdlp/`; недельный root-апдейтер с GPG; раздельные потоки видео (0% CPU) |
+| **yt-dlp** | Без входа (публично) / `cookies.txt` | ✅ YouTube Music, SoundCloud, Bandcamp | ➖ Загрузка плейлиста | ➖ Lossy (Opus/AAC/MP3) / FLAC на Bandcamp | Автономный бинарник в `plugins/ytdlp/`; недельный root-апдейтер с GPG; раздельные потоки видео (0% CPU) |
 
 ---
 

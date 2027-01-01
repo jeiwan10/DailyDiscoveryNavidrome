@@ -598,7 +598,7 @@ create_snapshot_backup() {
   mkdir -p "$stage_dir/app" "$stage_dir/systemd"
 
   local -a ps=()
-  tar -C "$APP_DIR"     --exclude='./venv'     --exclude='./logs/*.gz'     --exclude='./state/daily_discovery.db*'     --exclude='./state/dailydiscoveryjobs'     --exclude='./state/dailydiscoveryjobs/*'     --exclude='./state/yadal_jobs'     --exclude='./state/yadal_jobs/*'     -cf - . | tar -C "$stage_dir/app" -xf -
+  tar -C "$APP_DIR"     --exclude='./venv'     --exclude='./plugins/streamrip/venv'     --exclude='**/__pycache__'     --exclude='./state/users/*/*.lock'     --exclude='./logs/*.gz'     --exclude='./state/daily_discovery.db*'     --exclude='./state/dailydiscoveryjobs'     --exclude='./state/dailydiscoveryjobs/*'     --exclude='./state/yadal_jobs'     --exclude='./state/yadal_jobs/*'     -cf - . | tar -C "$stage_dir/app" -xf -
   ps=("${PIPESTATUS[@]}")
   if [[ "${ps[0]:-1}" -ne 0 || "${ps[1]:-1}" -ne 0 ]]; then
     err "$(t 'Failed to copy application files into backup staging!' 'Ошибка копирования файлов приложения в staging бэкапа!')"
@@ -3101,6 +3101,9 @@ location = /run/updatedailydiscovery/api/auth/login {
 }
 
 location ^~ /run/updatedailydiscovery/ {
+    gzip on;
+    gzip_vary on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
     client_max_body_size 20m;
     limit_req zone=discovery_auth burst=120 nodelay;
     limit_conn discovery_conn 15;
@@ -3501,6 +3504,7 @@ install_logrotate() {
   cat > /etc/logrotate.d/daily-discovery <<EOF
 ${LOGS_DIR}/*.log {
     monthly
+    maxsize 50M
     rotate 12
     compress
     delaycompress

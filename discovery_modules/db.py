@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -62,15 +63,97 @@ def get_nd_instance_key(navidrome_url: str = "") -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
 
 
-def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
-    target = Path(db_path) if db_path is not None else DB_FILE
+_DB_POOL_LOCAL = threading.local()
+
+
+class _PooledConn:
+    def __init__(self, real: sqlite3.Connection, release_cb) -> None:
+        self._real = real
+        self._release_cb = release_cb
+        self._closed = False
+
+    def __getattr__(self, name: str):
+        return getattr(self._real, name)
+
+    @property
+    def row_factory(self):
+        return self._real.row_factory
+
+    @row_factory.setter
+    def row_factory(self, val) -> None:
+        self._real.row_factory = val
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._real.in_transaction:
+                with contextlib.suppress(sqlite3.Error):
+                    self._real.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
+        finally:
+            self._release_cb()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+
+def _open_configured_conn(target: Path) -> sqlite3.Connection:
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=15000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
     return conn
+
+
+def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
+    if db_path is not None:
+        return _open_configured_conn(Path(db_path))
+    target = DB_FILE
+    if getattr(_DB_POOL_LOCAL, "busy", False):
+        return _open_configured_conn(target)
+
+    cur_sig = None
+    with contextlib.suppress(OSError):
+        st = target.stat()
+        cur_sig = (str(target), int(st.st_dev), int(st.st_ino))
+
+    real = getattr(_DB_POOL_LOCAL, "conn", None)
+    prev_sig = getattr(_DB_POOL_LOCAL, "sig", None)
+    if real is not None:
+        need_reopen = (cur_sig is not None and prev_sig != cur_sig)
+        if not need_reopen:
+            try:
+                _ = real.in_transaction
+            except sqlite3.Error:
+                need_reopen = True
+        if need_reopen:
+            with contextlib.suppress(Exception):
+                real.close()
+            real = None
+
+    if real is None:
+        real = _open_configured_conn(target)
+        with contextlib.suppress(OSError):
+            st = target.stat()
+            cur_sig = (str(target), int(st.st_dev), int(st.st_ino))
+        _DB_POOL_LOCAL.conn = real
+        _DB_POOL_LOCAL.sig = cur_sig
+
+    _DB_POOL_LOCAL.busy = True
+
+    def _release() -> None:
+        _DB_POOL_LOCAL.busy = False
+
+    return _PooledConn(real, _release)  # type: ignore[return-value]
 
 
 @contextlib.contextmanager
@@ -80,6 +163,8 @@ def db_tx(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
         conn.execute("BEGIN IMMEDIATE;")
         yield conn
         conn.execute("COMMIT;")
+        if db_path is None:
+            _invalidate_settings_cache()
     except Exception:
         with contextlib.suppress(sqlite3.Error):
             conn.execute("ROLLBACK;")
@@ -480,7 +565,38 @@ def init_db() -> None:
         conn.close()
 
 
+_SETTINGS_CACHE_LOCK = threading.Lock()
+_SETTINGS_CACHE: dict[str, str] = {}
+_SETTINGS_CACHE_TS = 0.0
+_SETTINGS_CACHE_TTL = 2.0
+_SETTINGS_DYNAMIC_PREFIXES = ("storage_progress:", "mb_prefetch_", "playlist_sync_")
+
+
+def _invalidate_settings_cache() -> None:
+    global _SETTINGS_CACHE_TS
+    with _SETTINGS_CACHE_LOCK:
+        _SETTINGS_CACHE_TS = 0.0
+        _SETTINGS_CACHE.clear()
+
+
 def get_setting(key: str, default: str = "") -> str:
+    if not key.startswith(_SETTINGS_DYNAMIC_PREFIXES):
+        now_m = time.monotonic()
+        with _SETTINGS_CACHE_LOCK:
+            if _SETTINGS_CACHE_TS > 0.0 and (now_m - _SETTINGS_CACHE_TS) < _SETTINGS_CACHE_TTL:
+                return _SETTINGS_CACHE.get(key, default)
+        conn = get_conn()
+        try:
+            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+            snap = {str(r["key"]): str(r["value"]) for r in rows}
+        finally:
+            conn.close()
+        with _SETTINGS_CACHE_LOCK:
+            _SETTINGS_CACHE.clear()
+            _SETTINGS_CACHE.update(snap)
+            _SETTINGS_CACHE_TS = time.monotonic()
+            return _SETTINGS_CACHE.get(key, default)
+
     conn = get_conn()
     try:
         row = conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
@@ -494,11 +610,13 @@ def set_setting(key: str, value: str, *, conn: sqlite3.Connection | None = None)
         "INSERT INTO app_settings(key, value) VALUES(?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
     )
+    _invalidate_settings_cache()
     if conn is not None:
         conn.execute(sql, (key, value))
         return
     with db_tx() as tx_conn:
         tx_conn.execute(sql, (key, value))
+    _invalidate_settings_cache()
 
 
 def get_system_nd_creds() -> tuple[str, str, str]:
@@ -1643,7 +1761,9 @@ def cleanup_expired_zip_jobs(zip_root: Path | None = None) -> None:
     try:
         rows = conn.execute(
             "SELECT job_id FROM jobs_queue "
-            "WHERE status IN ('ready', 'downloading', 'interrupted', 'error', 'cancelled', 'expired', 'downloaded')"
+            "WHERE status IN ('ready', 'downloading') "
+            "OR (status IN ('interrupted', 'error', 'cancelled', 'expired', 'downloaded') "
+            "AND (result_json LIKE '%\"job_dir\"%' OR result_json LIKE '%\"zip_path\"%' OR result_json LIKE '%\"ticket\"%'))"
         ).fetchall()
     finally:
         conn.close()

@@ -36,6 +36,7 @@ from discovery_modules.providers.base import (
     run_streaming_command,
     sanitize_path_component,
     sleep_interruptible,
+    verify_and_probe_audio,
     verify_audio_file,
 )
 from discovery_modules.security import get_user_state_dir_by_id, read_encrypted_bytes_v3, write_encrypted_bytes_v3
@@ -128,6 +129,11 @@ def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
+_PROXY_DNS_LOCK = threading.Lock()
+_PROXY_DNS_CACHE: dict[tuple[str, bool], tuple[float, bool, str]] = {}
+_PROXY_DNS_TTL_SEC = 60.0
+
+
 def _check_proxy_host_ssrf(host: str, *, allow_private: bool) -> tuple[bool, str]:
     h = (host or "").strip().lower().strip("[]")
     if not h:
@@ -143,10 +149,17 @@ def _check_proxy_host_ssrf(host: str, *, allow_private: bool) -> tuple[bool, str
         return True, ""
     except ValueError:
         pass
+    ckey = (h, False)
+    now_m = time.monotonic()
+    with _PROXY_DNS_LOCK:
+        hit = _PROXY_DNS_CACHE.get(ckey)
+        if hit is not None and now_m < hit[0]:
+            return hit[1], hit[2]
     try:
         infos = socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
     except OSError:
         return False, "Could not resolve proxy hostname (DNS check failed)."
+    res_ok, res_msg = True, ""
     for info in infos:
         addr_s = info[4][0]
         try:
@@ -154,8 +167,14 @@ def _check_proxy_host_ssrf(host: str, *, allow_private: bool) -> tuple[bool, str
         except ValueError:
             continue
         if _is_non_public_ip(ip_obj):
-            return False, "Proxy hostname resolves to a private/loopback/link-local IP (forbidden by administrator policy)."
-    return True, ""
+            res_ok = False
+            res_msg = "Proxy hostname resolves to a private/loopback/link-local IP (forbidden by administrator policy)."
+            break
+    with _PROXY_DNS_LOCK:
+        if len(_PROXY_DNS_CACHE) > 256:
+            _PROXY_DNS_CACHE.clear()
+        _PROXY_DNS_CACHE[ckey] = (time.monotonic() + _PROXY_DNS_TTL_SEC, res_ok, res_msg)
+    return res_ok, res_msg
 
 
 def validate_proxy_url(raw_proxy: str, *, allow_private: bool | None = None) -> tuple[bool, str]:
@@ -487,34 +506,6 @@ def _probe_tags(fp: Path, cancel_event: threading.Event | None = None) -> dict:
     return {}
 
 
-def _reserve_unique_destination(dst_dir: Path, base_stem: str, suffix: str) -> Path:
-    """
-    Atomically reserves a non-existing target file path using O_CREAT | O_EXCL
-    so concurrent or same-second files with identical tags never overwrite each other.
-    """
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    candidates = [dst_dir / f"{base_stem}{suffix}"]
-    for idx in range(1, 10000):
-        candidates.append(dst_dir / f"{base_stem}_{idx}{suffix}")
-
-    for cand in candidates:
-        try:
-            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
-            os.close(fd)
-            return cand
-        except FileExistsError:
-            continue
-
-    while True:
-        cand = dst_dir / f"{base_stem}_{int(time.time())}_{os.urandom(3).hex()}{suffix}"
-        try:
-            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
-            os.close(fd)
-            return cand
-        except FileExistsError:
-            continue
-
-
 def _organize_yamdl_stage(
     stage_dir: Path,
     outdir: Path,
@@ -538,7 +529,7 @@ def _organize_yamdl_stage(
     for src in files:
         if cancel_event is not None and cancel_event.is_set():
             break
-        ok_v, v_info = verify_audio_file(src, cancel_event=cancel_event)
+        ok_v, v_info, tags = verify_and_probe_audio(src, cancel_event=cancel_event)
         if v_info == "cancelled":
             break
         if not ok_v:
@@ -546,7 +537,7 @@ def _organize_yamdl_stage(
                 rejected_out.append(f"{v_info}:{src.name}")
             log_msg(f"[yamdl] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
             continue
-        entries.append((src, _probe_tags(src, cancel_event=cancel_event)))
+        entries.append((src, tags))
     album_track_artists: dict[str, list[str]] = {}
     for _, tags in entries:
         alb_key = _clean_part(tags.get("album") or "", "Unknown Album").casefold()

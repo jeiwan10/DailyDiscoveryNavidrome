@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -78,26 +79,38 @@ def _resolve_ytdlp_bin() -> str:
 
 
 _NODE_CHECK_CACHE: dict = {"checked": False, "ok": False}
+_JS_RT_LOCK = threading.Lock()
+_JS_RT_CACHE: dict = {"ts": 0.0, "val": ("", [])}
 
 
 def detect_js_runtime() -> tuple[str, list[str]]:
+    now_m = time.monotonic()
+    with _JS_RT_LOCK:
+        if (now_m - float(_JS_RT_CACHE["ts"])) < 60.0:
+            name, args = _JS_RT_CACHE["val"]
+            return str(name), list(args)
+    res: tuple[str, list[str]] = ("", [])
     if shutil.which("deno"):
-        return "deno", []
-    node_bin = shutil.which("node")
-    if node_bin:
-        if not _NODE_CHECK_CACHE["checked"]:
-            ok_maj = False
-            with contextlib.suppress(Exception):
-                rc, out_v, _ = run_cancellable_media_cmd([node_bin, "--version"], timeout=5)
-                if rc == 0:
-                    m = re.match(r"^v?(\d+)", out_v.strip())
-                    if m and int(m.group(1)) >= 20:
-                        ok_maj = True
-            _NODE_CHECK_CACHE["checked"] = True
-            _NODE_CHECK_CACHE["ok"] = ok_maj
-        if _NODE_CHECK_CACHE["ok"]:
-            return "node", ["--js-runtimes", "node"]
-    return "", []
+        res = ("deno", [])
+    else:
+        node_bin = shutil.which("node")
+        if node_bin:
+            if not _NODE_CHECK_CACHE["checked"]:
+                ok_maj = False
+                with contextlib.suppress(Exception):
+                    rc, out_v, _ = run_cancellable_media_cmd([node_bin, "--version"], timeout=5)
+                    if rc == 0:
+                        m = re.match(r"^v?(\d+)", out_v.strip())
+                        if m and int(m.group(1)) >= 20:
+                            ok_maj = True
+                _NODE_CHECK_CACHE["checked"] = True
+                _NODE_CHECK_CACHE["ok"] = ok_maj
+            if _NODE_CHECK_CACHE["ok"]:
+                res = ("node", ["--js-runtimes", "node"])
+    with _JS_RT_LOCK:
+        _JS_RT_CACHE["ts"] = time.monotonic()
+        _JS_RT_CACHE["val"] = (res[0], list(res[1]))
+    return res[0], list(res[1])
 
 
 def get_user_proxy(identifier: str) -> str:
@@ -312,6 +325,10 @@ def _migrate_legacy_cookies_if_present(uid: str) -> None:
         _migrate_legacy_cookies_locked(uid)
 
 
+_COOKIES_SUM_LOCK = threading.Lock()
+_COOKIES_SUM_CACHE: dict[tuple[str, str], tuple[int, int, dict]] = {}
+
+
 def get_cookies_summary(identifier: str) -> dict[str, dict]:
     uid = resolve_user_id(identifier)
     out = {svc: {"present": False, "count": 0} for svc in COOKIE_SERVICES}
@@ -321,15 +338,34 @@ def get_cookies_summary(identifier: str) -> dict[str, dict]:
         _migrate_legacy_cookies_locked(uid)
         for svc in COOKIE_SERVICES:
             cf = _cookie_file_for(uid, svc)
-            if not cf.is_file() or cf.stat().st_size <= 10:
+            if not cf.is_file():
+                with _COOKIES_SUM_LOCK:
+                    _COOKIES_SUM_CACHE.pop((uid, svc), None)
                 continue
+            try:
+                st = cf.stat()
+            except OSError:
+                continue
+            if st.st_size <= 10:
+                continue
+            sig_m, sig_s = int(st.st_mtime_ns), int(st.st_size)
+            with _COOKIES_SUM_LOCK:
+                hit = _COOKIES_SUM_CACHE.get((uid, svc))
+                if hit is not None and hit[0] == sig_m and hit[1] == sig_s:
+                    out[svc] = dict(hit[2])
+                    continue
             raw = read_encrypted_bytes_v3(cf, user_id=uid)
             if not raw:
                 continue
             with contextlib.suppress(Exception):
                 rows, _ = _parse_netscape_cookie_lines(raw.decode("utf-8", errors="replace"))
                 cnt = len(rows)
-                out[svc] = {"present": cnt > 0, "count": cnt}
+                info = {"present": cnt > 0, "count": cnt}
+                out[svc] = info
+                with _COOKIES_SUM_LOCK:
+                    if len(_COOKIES_SUM_CACHE) > 256:
+                        _COOKIES_SUM_CACHE.clear()
+                    _COOKIES_SUM_CACHE[(uid, svc)] = (sig_m, sig_s, dict(info))
     return out
 
 

@@ -11,28 +11,20 @@ from pathlib import Path
 from discovery_modules.config import env_int
 from discovery_modules.db import get_setting, resolve_user_id, set_setting
 from discovery_modules.logger import log_msg
+from discovery_modules.providers._streamrip_common import (
+    build_ephemeral_streamrip_config,
+    organize_streamrip_stage,
+    resolve_rip_bin as _resolve_rip_bin,
+    resolve_streamrip_python as _resolve_streamrip_python,
+    run_streamrip_url,
+)
 from discovery_modules.providers.base import (
     BaseProvider,
     DownloadResult,
     TrackQuery,
     build_sanitized_subprocess_env,
-    ensure_media_permissions,
-    format_artists,
-    is_valid_audio_file,
-    move_file_unique_atomic,
     normalize_text as normalize,
     redact_secrets,
-    resolve_album_artist,
-    run_streaming_command,
-    sanitize_path_component,
-    verify_audio_file,
-)
-from discovery_modules.providers.deezer import (
-    _LOSSLESS_CODECS,
-    _load_base_streamrip_toml,
-    _patch_toml_section_keys,
-    _probe_tags,
-    _resolve_rip_bin,
 )
 from discovery_modules.security import (
     create_ephemeral_dir,
@@ -129,15 +121,7 @@ def _require_uid(identifier: str) -> str:
     return uid
 
 
-def _resolve_streamrip_python() -> str:
-    rip_bin = _resolve_rip_bin()
-    py_p = Path(rip_bin).parent / "python"
-    if py_p.is_file():
-        return str(py_p)
-    py3_p = Path(rip_bin).parent / "python3"
-    if py3_p.is_file():
-        return str(py3_p)
-    return ""
+# _resolve_streamrip_python imported from _streamrip_common
 
 
 def get_user_qobuz_creds(identifier: str) -> dict:
@@ -222,6 +206,18 @@ def _parse_secrets_input(raw_secrets: str) -> tuple[bool, list[str] | str]:
     return True, items
 
 
+def _qobuz_service_updates(creds: dict, quality: int) -> dict[str, str]:
+    return {
+        "quality": str(int(quality)),
+        "download_booklets": "false",
+        "use_auth_token": "true",
+        "email_or_userid": json.dumps(str(creds["user_id"])),
+        "password_or_token": json.dumps(str(creds["user_auth_token"])),
+        "app_id": json.dumps(str(creds.get("app_id") or "")),
+        "secrets": json.dumps(list(creds.get("secrets") or [])),
+    }
+
+
 def _build_ephemeral_qobuz_config(
     ram_dir: Path,
     rip_bin: str,
@@ -230,49 +226,9 @@ def _build_ephemeral_qobuz_config(
     *,
     quality: int,
 ) -> Path:
-    cfg_path = ram_dir / "config.toml"
-    raw_toml = _load_base_streamrip_toml(rip_bin)
-    updates = {
-        "downloads": {
-            "folder": json.dumps(str(stage_dir)),
-            "source_subdirectories": "false",
-            "verify_ssl": "true",
-            "concurrency": "false",
-        },
-        "qobuz": {
-            "quality": str(int(quality)),
-            "download_booklets": "false",
-            "use_auth_token": "true",
-            "email_or_userid": json.dumps(str(creds["user_id"])),
-            "password_or_token": json.dumps(str(creds["user_auth_token"])),
-            "app_id": json.dumps(str(creds.get("app_id") or "")),
-            "secrets": json.dumps(list(creds.get("secrets") or [])),
-        },
-        "database": {
-            "downloads_enabled": "false",
-            "failed_downloads_enabled": "false",
-        },
-        "conversion": {
-            "enabled": "false",
-        },
-        "metadata": {
-            "set_playlist_to_album": "false",
-        },
-        "cli": {
-            "progress_bars": "false",
-        },
-        "qobuz_filters": {
-            "extras": "false",
-        },
-        "misc": {
-            "check_for_updates": "false",
-        },
-    }
-    patched = _patch_toml_section_keys(raw_toml, updates)
-    cfg_path.write_text(patched, encoding="utf-8")
-    with contextlib.suppress(OSError):
-        cfg_path.chmod(0o600)
-    return cfg_path
+    return build_ephemeral_streamrip_config(
+        ram_dir, rip_bin, stage_dir, "qobuz", _qobuz_service_updates(creds, quality),
+    )
 
 
 def _run_streamrip_qobuz_helper(
@@ -385,75 +341,20 @@ def _organize_qobuz_stage(
     rejected_out: list[str] | None = None,
     moved_out: list[Path] | None = None,
 ) -> list[Path]:
-    files = [p for p in sorted(stage_dir.rglob("*")) if is_valid_audio_file(p)]
-    moved: list[Path] = []
-    custom_dir = sanitize_path_component(folder_name, fallback="") if folder_name.strip() else ""
-
-    entries: list[tuple[Path, dict]] = []
-    for src in files:
-        if cancel_event is not None and cancel_event.is_set():
-            break
-        ok_v, v_info = verify_audio_file(src, cancel_event=cancel_event)
-        if v_info == "cancelled":
-            break
-        if not ok_v:
-            if rejected_out is not None:
-                rejected_out.append(f"{v_info}:{src.name}")
-            log_msg(f"[qobuz] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
-            continue
-        if require_lossless and str(v_info).strip().lower() not in _LOSSLESS_CODECS:
-            if rejected_out is not None:
-                rejected_out.append(f"lossy_rejected:{src.name}")
-            log_msg(f"[qobuz] Skipped lossy track '{src.name}' (codec={v_info}, strict lossless policy)", level="WARN", user=username)
-            continue
-        entries.append((src, _probe_tags(src, cancel_event=cancel_event)))
-
-    album_track_artists: dict[str, list[str]] = {}
-    for _, tags in entries:
-        alb_key = sanitize_path_component(tags.get("album") or "", fallback="Unknown Album").casefold()
-        t_art = tags.get("artists") or tags.get("artist") or ""
-        if t_art:
-            album_track_artists.setdefault(alb_key, []).append(t_art)
-
-    for src, tags in entries:
-        album = sanitize_path_component(tags.get("album") or "", fallback="Unknown Album")
-        raw_aa = tags.get("album_artists") or tags.get("album_artist") or tags.get("albumartist") or ""
-        raw_ta = tags.get("artists") or tags.get("artist") or ""
-        folder_artist = resolve_album_artist(raw_aa, album_track_artists.get(album.casefold(), []), default="Unknown Artist")
-        track_artist = format_artists(raw_ta or raw_aa, fallback="Unknown Artist")
-        title = sanitize_path_component(tags.get("title") or src.stem, fallback=src.stem)
-        trk_raw = (tags.get("track") or "").split("/")[0].strip()
-        trk_prefix = f"{int(trk_raw):02d} " if trk_raw.isdigit() else ""
-
-        if custom_dir:
-            dst_dir = outdir / custom_dir
-            base_stem = sanitize_path_component(f"{trk_prefix}{track_artist} - {title}", fallback=src.stem)
-        elif target_mode in ("various", "single"):
-            dst_dir = outdir
-            base_stem = sanitize_path_component(f"{track_artist} - {title}", fallback=src.stem)
-        elif target_mode in ("various_albums", "zip", "album"):
-            dst_dir = outdir / sanitize_path_component(f"{folder_artist} - {album}", fallback=album)
-            base_stem = sanitize_path_component(f"{trk_prefix}{title}", fallback=src.stem)
-        else:
-            dst_dir = outdir / folder_artist / sanitize_path_component(f"{folder_artist} - {album}", fallback=album)
-            base_stem = sanitize_path_component(f"{trk_prefix}{title}", fallback=src.stem)
-
-        if skip_existing_matching:
-            existing_cand = dst_dir / f"{base_stem}{src.suffix}"
-            if existing_cand.is_file() and not existing_cand.is_symlink():
-                with contextlib.suppress(OSError):
-                    if existing_cand.stat().st_size == src.stat().st_size:
-                        if existing_kept_out is not None:
-                            existing_kept_out.append(existing_cand.resolve())
-                        continue
-        dst = move_file_unique_atomic(src, dst_dir, base_stem, src.suffix)
-        ensure_media_permissions(dst)
-        if is_valid_audio_file(dst):
-            r_dst = dst.resolve()
-            moved.append(r_dst)
-            if moved_out is not None:
-                moved_out.append(r_dst)
-    return moved
+    return organize_streamrip_stage(
+        stage_dir,
+        outdir,
+        target_mode,
+        folder_name=folder_name,
+        provider_tag="qobuz",
+        cancel_event=cancel_event,
+        username=username,
+        require_lossless=require_lossless,
+        skip_existing_matching=skip_existing_matching,
+        existing_kept_out=existing_kept_out,
+        rejected_out=rejected_out,
+        moved_out=moved_out,
+    )
 
 
 class QobuzProvider(BaseProvider):
@@ -524,31 +425,18 @@ class QobuzProvider(BaseProvider):
         job_id: str = "",
         cancel_event: threading.Event | None = None,
     ) -> tuple[int, str, bool]:
-        if not (url or "").startswith("https://"):
-            return -1, "Invalid Qobuz URL", False
-        rip_bin = _resolve_rip_bin()
-        ram_dir = create_ephemeral_dir("dd_srip_")
         secrets_to_mask = [creds.get("user_auth_token", ""), *(creds.get("secrets") or [])]
-        try:
-            cfg_path = _build_ephemeral_qobuz_config(ram_dir, rip_bin, stage_dir, creds, quality=quality)
-            env = build_sanitized_subprocess_env({
-                "HOME": str(ram_dir),
-                "XDG_CONFIG_HOME": str(ram_dir),
-                "XDG_DATA_HOME": str(ram_dir),
-            })
-            cmd = [rip_bin, "--no-db", "--config-path", str(cfg_path), "url", url]
-            return run_streaming_command(
-                cmd,
-                cwd=stage_dir,
-                env=env,
-                timeout=timeout_sec,
-                username=username,
-                redact_secrets_list=secrets_to_mask,
-                job_id=job_id,
-                cancel_event=cancel_event,
-            )
-        finally:
-            shutil.rmtree(ram_dir, ignore_errors=True)
+        return run_streamrip_url(
+            url,
+            stage_dir,
+            username,
+            service_section="qobuz",
+            service_updates=_qobuz_service_updates(creds, quality),
+            redact_secrets_list=secrets_to_mask,
+            timeout_sec=timeout_sec,
+            job_id=job_id,
+            cancel_event=cancel_event,
+        )
 
     def download_track(self, query: TrackQuery, outdir: Path, username: str, *, dry_run: bool = False) -> DownloadResult:
         if not self.is_available():

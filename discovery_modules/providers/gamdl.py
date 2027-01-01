@@ -136,29 +136,6 @@ def _clean_part(val: str, fallback: str = "Unknown") -> str:
     return sanitize_path_component(val, fallback=fallback)
 
 
-def _reserve_unique_destination(dst_dir: Path, base_stem: str, suffix: str) -> Path:
-    """Atomically reserve a non-existing path via O_CREAT|O_EXCL to prevent overwrites."""
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    candidates = [dst_dir / f"{base_stem}{suffix}"] + [
-        dst_dir / f"{base_stem}_{idx}{suffix}" for idx in range(1, 10000)
-    ]
-    for cand in candidates:
-        try:
-            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
-            os.close(fd)
-            return cand
-        except FileExistsError:
-            continue
-    while True:
-        cand = dst_dir / f"{base_stem}_{int(time.time())}_{os.urandom(3).hex()}{suffix}"
-        try:
-            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664)
-            os.close(fd)
-            return cand
-        except FileExistsError:
-            continue
-
-
 def _move_staged_audio_flat(
     stage_dir: Path,
     outdir: Path,

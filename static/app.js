@@ -1639,7 +1639,7 @@ async function checkAuthAndBoot() {
     document.querySelectorAll(".tab-btn").forEach((b) => { if ((b.id !== "btn-tab-admin" && b.id !== "btn-tab-admin-jobs") || isAdmin) b.style.display = ""; });
     await loadConfig({ preserveForms: false });
     await pollUnifiedJobs();
-    await refreshLogs(true);
+    await refreshLogs(true, true);
   } catch (e) {}
 }
 
@@ -2044,7 +2044,7 @@ async function triggerRebuild(isInit, isDryRun, isNoDownload = false) {
   const data = await res.json().catch(() => ({}));
   showToast((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""), res.ok && data.ok ? "info" : "err");
   await pollUnifiedJobs();
-  refreshLogs(true);
+  refreshLogs(true, true);
 }
 
 async function triggerWeeklySync() {
@@ -2053,7 +2053,7 @@ async function triggerWeeklySync() {
   const data = await res.json().catch(() => ({}));
   showToast((data.message || data.detail || t("err_start")) + (data.job_id ? ` (${data.job_id})` : ""), res.ok && data.ok ? "info" : "err");
   await pollUnifiedJobs();
-  refreshLogs(true);
+  refreshLogs(true, true);
 }
 
 function renderPlaylistSchedule(sched, preserveInputs = false) {
@@ -2086,7 +2086,7 @@ async function triggerScan(scope) {
   const data = await res.json().catch(() => ({}));
   showToast(data.message || data.detail || t("err_start"), res.ok && data.ok ? "info" : "err");
   await pollUnifiedJobs();
-  refreshLogs(true);
+  refreshLogs(true, true);
 }
 
 async function cancelJob(jobId, deleteFiles = false) {
@@ -2627,7 +2627,7 @@ function shouldPollJobsNow(nowMs) {
   return (nowMs - lastJobsPollTs) >= minGapMs;
 }
 
-async function refreshLogs(force = false) {
+async function refreshLogs(force = false, skipJobsPoll = false) {
   if (!isAuthed) return;
   if (!force && document.hidden) return;
   const nowMs = Date.now();
@@ -2681,7 +2681,7 @@ async function refreshLogs(force = false) {
         pre.scrollTop = atBottom ? pre.scrollHeight : prevTop;
       }
     }
-    if (force || shouldPollJobsNow(Date.now())) {
+    if (!skipJobsPoll && (force || shouldPollJobsNow(Date.now()))) {
       await pollUnifiedJobs();
     }
   } catch (e) {
@@ -3725,7 +3725,7 @@ document.getElementById("dlForm").addEventListener("submit", async (e) => {
   }
   dismissedJobIds.delete(data.job_id);
   await pollUnifiedJobs();
-  refreshLogs(true);
+  refreshLogs(true, true);
 });
 
 document.getElementById("profileForm").addEventListener("submit", async (e) => {
@@ -4290,7 +4290,7 @@ async function confirmLossyJob(jobId) {
   }
   dismissedJobIds.delete(jobId);
   await pollUnifiedJobs();
-  refreshLogs(true);
+  refreshLogs(true, true);
 }
 
 async function cancelAndRemoveJob(jobId) {

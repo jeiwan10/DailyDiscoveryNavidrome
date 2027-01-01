@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from discovery_modules.config import SCRIPT_DIR, STATE_DIR, env_int, env_str
+from discovery_modules.config import DB_FILE, SCRIPT_DIR, STATE_DIR, env_int, env_str
 from discovery_modules.db import (
     claim_next_job,
     cleanup_expired_zip_jobs,
@@ -53,6 +53,7 @@ from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_msg
 from discovery_modules.providers import get_provider
 from discovery_modules.providers.base import (
+    KNOWN_PROVIDERS,
     VIDEO_EXTS,
     clear_job_cancel,
     detect_provider_from_url_shared,
@@ -64,7 +65,7 @@ from discovery_modules.storage import AUDIO_EXTS, is_path_inside, run_nextcloud_
 
 ZIP_ROOT = Path(env_str("YADAL_TMP_DIR", str(STATE_DIR / "dailydiscoveryjobs")))
 ZIP_ROOT.mkdir(parents=True, exist_ok=True)
-_KNOWN_JOB_PROVIDERS = {"yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz"}
+_KNOWN_JOB_PROVIDERS = set(KNOWN_PROVIDERS)
 
 
 def _provider_job_dir(provider_name: str, job_id: str) -> Path:
@@ -136,17 +137,38 @@ def _safe_job_error(provider_name: str, detail: str) -> str:
     return f"Provider '{provider_name}' failed"
 
 
-def _dir_usage_stats(root: Path) -> tuple[int, int]:
-    """Returns (total_bytes, regular_file_count) inside root without following symlinks."""
+def _dir_usage_stats(root: Path, *, exclude_dir: Path | None = None) -> tuple[int, int]:
+    """Returns (total_bytes, regular_file_count) inside root using os.scandir without following symlinks."""
     if not root.exists():
         return 0, 0
+    excl_res = None
+    if exclude_dir is not None:
+        with contextlib.suppress(OSError):
+            excl_res = exclude_dir.resolve()
     total_bytes = 0
     file_count = 0
-    for p in root.rglob("*"):
-        with contextlib.suppress(OSError):
-            if not p.is_symlink() and p.is_file():
-                total_bytes += int(p.stat().st_size)
-                file_count += 1
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        if excl_res is not None:
+            with contextlib.suppress(OSError):
+                if cur.resolve() == excl_res:
+                    continue
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                            file_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return total_bytes, file_count
 
 
@@ -366,6 +388,66 @@ def _cleanup_orphan_zip_dirs() -> None:
                 _maybe_prune(sub)
         else:
             _maybe_prune(p)
+
+
+_ORPHAN_STAGE_PREFIXES = (
+    ".yn_stage_",
+    ".yn_track_",
+    ".yadal_stage_",
+    ".yadal_track_",
+    ".gamdl_stage_",
+    ".deezer_stage_",
+    ".qobuz_stage_",
+    ".ytdlp_stage_",
+    ".ytdlp_track_",
+)
+
+
+def _cleanup_orphan_stage_dirs() -> None:
+    """Prunes abandoned hidden downloader staging dirs (>24h old) only when no download/discovery job is active."""
+    conn = get_conn()
+    try:
+        active = conn.execute(
+            "SELECT 1 FROM jobs_queue WHERE status='running' AND job_type IN ('provider_download', 'discovery_run', 'weekly_sync') LIMIT 1"
+        ).fetchone()
+        if active is not None:
+            return
+        rows = conn.execute(
+            "SELECT music_root, discovery_dir, various_dir, various_albums_dir FROM user_storage WHERE dirs_confirmed=1"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    roots: list[Path] = []
+    seen_roots: set[str] = set()
+    for r in rows:
+        for col in ("discovery_dir", "various_dir", "various_albums_dir", "music_root"):
+            raw = str(r[col] or "").strip()
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_dir() and not p.is_symlink():
+                rp = str(p.resolve())
+                if rp not in seen_roots:
+                    seen_roots.add(rp)
+                    roots.append(Path(rp))
+
+    cutoff = time.time() - 86400.0
+    for base in roots:
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        if entry.name.startswith(_ORPHAN_STAGE_PREFIXES):
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_mtime < cutoff:
+                                shutil.rmtree(entry.path, ignore_errors=True)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
 
 
 def _run_bounded_py_subprocess(cmd: list[str], *, cwd: Path, timeout: int = 3600, username: str = "") -> tuple[int, list[str], bool]:
@@ -689,6 +771,8 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
             update_job_progress(job_id, pct, stage, detail_txt)
 
         def _watchdog() -> None:
+            other_zip_bytes = 0
+            last_other_scan = 0.0
             while not watch_stop.wait(3.0):
                 if cancel_ev.is_set():
                     return
@@ -696,7 +780,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                     cancel_ev.set()
                     return
                 with contextlib.suppress(OSError):
-                    chk_root = ZIP_ROOT if target == "zip" else outdir
+                    chk_root = ZIP_ROOT if is_browser_dl else outdir
                     if shutil.disk_usage(chk_root).free < min_free_bytes:
                         quota_abort_reason["msg"] = f"Free disk space dropped below reserve ({limits['zip_min_free_mb']} MB)"
                         cancel_ev.set()
@@ -712,8 +796,11 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                         cancel_ev.set()
                         return
                     if total_budget_bytes > 0:
-                        z_bytes, _ = _dir_usage_stats(ZIP_ROOT)
-                        if z_bytes > total_budget_bytes:
+                        now_m = time.monotonic()
+                        if (now_m - last_other_scan) >= 21.0:
+                            other_zip_bytes, _ = _dir_usage_stats(ZIP_ROOT, exclude_dir=job_dir)
+                            last_other_scan = now_m
+                        if (other_zip_bytes + j_bytes) > total_budget_bytes:
                             quota_abort_reason["msg"] = f"Server ZIP storage budget exceeded ({limits['zip_total_budget_mb']} MB)"
                             cancel_ev.set()
                             return
@@ -1023,13 +1110,16 @@ def _worker_loop(lane: str = "batch") -> None:
     lane_types = _BATCH_JOB_TYPES if is_batch else _INTERACTIVE_JOB_TYPES
     lane_event = _WORKER_EVENT if is_batch else _INTERACTIVE_EVENT
     last_cleanup = 0.0
+    last_stage_clean = 0.0
+    last_optimize = 0.0
     while True:
         try:
             if _is_maintenance_active():
                 time.sleep(2.0)
                 continue
             if is_batch and time.time() - last_cleanup > 60.0:
-                init_db()
+                if not DB_FILE.is_file():
+                    init_db()
                 cleanup_expired_zip_jobs(ZIP_ROOT)
                 cleanup_old_jobs()
                 with contextlib.suppress(Exception):
@@ -1042,7 +1132,19 @@ def _worker_loop(lane: str = "batch") -> None:
                     finally:
                         c_b.close()
                 _cleanup_orphan_zip_dirs()
+                if time.time() - last_stage_clean > 3600.0:
+                    with contextlib.suppress(Exception):
+                        _cleanup_orphan_stage_dirs()
+                    last_stage_clean = time.time()
                 _check_scheduled_playlist_runs()
+                if time.time() - last_optimize > 86400.0:
+                    with contextlib.suppress(Exception):
+                        c_opt = get_conn()
+                        try:
+                            c_opt.execute("PRAGMA optimize;")
+                        finally:
+                            c_opt.close()
+                    last_optimize = time.time()
                 last_cleanup = time.time()
 
             job = claim_next_job(job_types=lane_types)

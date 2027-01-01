@@ -1080,6 +1080,47 @@ def get_dir_size_bytes(
     return total
 
 
+def get_discovery_usage_summary(username: str, discovery_dir: Path) -> tuple[int, int]:
+    """Single-pass os.scandir returning (managed_bytes, total_dir_bytes) deduplicated by inode."""
+    if not discovery_dir or not discovery_dir.exists():
+        return 0, 0
+    managed_set = {str(r["file_path"]) for r in list_managed_files_fifo(username)}
+    seen_all: set[tuple[int, int]] = set()
+    seen_managed: set[tuple[int, int]] = set()
+    total_bytes = 0
+    managed_bytes = 0
+    stack: list[Path] = [discovery_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            cur_res = str(cur.resolve())
+        except OSError:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            ino_key = (int(st.st_dev), int(st.st_ino))
+                            fsize = int(st.st_size)
+                            if ino_key not in seen_all:
+                                seen_all.add(ino_key)
+                                total_bytes += fsize
+                            if managed_set and f"{cur_res}/{entry.name}" in managed_set and ino_key not in seen_managed:
+                                seen_managed.add(ino_key)
+                                managed_bytes += fsize
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return managed_bytes, total_bytes
+
+
 def get_managed_discovery_usage_bytes(username: str, discovery_dir: Path) -> int:
     """Returns logical byte usage of managed_files inside discovery_dir (matches enforce_user_quota)."""
     if not discovery_dir or not discovery_dir.exists():
@@ -1276,6 +1317,11 @@ def index_library_songs(songs: list[dict], music_root: Path, username: str = "")
             "music_root=excluded.music_root",
             rows,
         )
+        if uid and mr_resolved:
+            conn.execute(
+                "DELETE FROM global_library_index WHERE user_id=? AND music_root=? AND updated_at < ?",
+                (uid, mr_resolved, now),
+            )
         conn.execute("COMMIT;")
     except Exception as exc:
         with contextlib.suppress(Exception):

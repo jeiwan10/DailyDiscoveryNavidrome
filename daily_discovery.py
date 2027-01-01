@@ -661,6 +661,8 @@ def process_discovery_feedback(
     dry_run: bool,
     *,
     user_id: str = "",
+    all_songs_out: list[dict] | None = None,
+    changed_out: list[bool] | None = None,
 ) -> tuple[set[str], dict[str, str], bool]:
     """
     Processes starred/expired tracks and returns:
@@ -678,7 +680,12 @@ def process_discovery_feedback(
     if not discovery_dir.exists():
         return confirmed_unstarred, song_id_to_path, False
 
-    songs, incomplete_scan = get_all_discovery_songs(creds, music_root, discovery_dir)
+    if all_songs_out is not None:
+        all_scanned, songs, incomplete_scan = _scan_songs_search3(creds, music_root, discovery_dir, filter_discovery_only=False)
+        if not incomplete_scan and all_scanned:
+            all_songs_out.extend(all_scanned)
+    else:
+        songs, incomplete_scan = get_all_discovery_songs(creds, music_root, discovery_dir)
     if incomplete_scan:
         log_msg(tr("incomplete_scan_warn"), level="WARN", user=username)
 
@@ -715,6 +722,8 @@ def process_discovery_feedback(
                     rp.rmdir()
 
     if changed and not dry_run:
+        if changed_out is not None:
+            changed_out.append(True)
         run_nextcloud_scan_for_user(
             storage,
             [storage.get("nc_path_discovery", ""), storage.get("nc_path_various", "")],
@@ -1531,12 +1540,18 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
 
         music_root = Path(storage["music_root"]) if dirs_ok else Path()
         want_weekly_quota = bool(weekly_only and dirs_ok and user_obj.get("weekly_download_missing", 1) and not no_download)
+        cached_all_songs: list[dict] = []
+        fb_changed: list[bool] = []
+        quota_changed = False
         if dirs_ok and (not weekly_only or want_weekly_quota):
             discovery_dir = Path(storage["discovery_dir"])
             active_abs_paths = {normalize_managed_path(music_root / p) for p in active_rel_paths}
             _report_progress(job_id, 15.0, "feedback", "Processing starred & expired tracks")
             confirmed_unstarred, song_id_to_path, incomplete_scan = process_discovery_feedback(
-                username, bool(user_obj.get("is_admin")), creds, storage, active_ids, dry_run, user_id=uid
+                username, bool(user_obj.get("is_admin")), creds, storage, active_ids, dry_run,
+                user_id=uid,
+                all_songs_out=cached_all_songs if not weekly_only else None,
+                changed_out=fb_changed,
             )
             extra_paths, extra_norms = _resolve_active_ids_via_getsong(active_ids, song_id_to_path, music_root, creds)
             active_abs_paths.update(extra_paths)
@@ -1594,7 +1609,10 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 targets = []
             else:
                 targets = choose_targets_for_update(username, existing_map, active_ids, creds, force_init=force_init, owned_by_id=owned_by_id)
-            local_pool = get_all_local_songs(creds, music_root if dirs_ok else None, Path(storage["discovery_dir"]) if dirs_ok else None)
+            if cached_all_songs and not fb_changed and not quota_changed:
+                local_pool = cached_all_songs
+            else:
+                local_pool = get_all_local_songs(creds, music_root if dirs_ok else None, Path(storage["discovery_dir"]) if dirs_ok else None)
         except Exception as exc:
             log_msg(tr("dd_api_error", endpoint="Subsonic", err=exc), level="ERROR", user=username, exc=exc)
             if not dry_run:

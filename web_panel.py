@@ -116,7 +116,7 @@ from discovery_modules.local_auth import (
 )
 from discovery_modules.logger import is_debug_enabled, log_debug, log_msg
 from discovery_modules.providers import get_all_providers, get_provider
-from discovery_modules.providers.base import PROVIDER_ALLOWED_HOSTS, detect_provider_from_url_shared, is_host_allowed_for_provider, redact_secrets, request_job_cancel
+from discovery_modules.providers.base import KNOWN_PROVIDERS, PROVIDER_ALLOWED_HOSTS, detect_provider_from_url_shared, is_host_allowed_for_provider, redact_secrets, request_job_cancel
 from discovery_modules.providers import gamdl as gamdl_mod
 from discovery_modules.providers import yadal as yadal_mod
 from discovery_modules.providers import yamdl as yamdl_mod
@@ -132,6 +132,7 @@ from discovery_modules.storage import (
     get_dir_size_bytes,
     probe_music_reflink_support,
     set_dedup_settings,
+    get_discovery_usage_summary,
     get_managed_discovery_usage_bytes,
     get_trusted_occ_profiles,
     invalidate_nc_url_cache,
@@ -454,8 +455,29 @@ def _ping_subsonic_detailed(user: str, token: str, salt: str) -> str:
         return "unreachable"
 
 
+_PING_SUB_LOCK = threading.Lock()
+_PING_SUB_CACHE: dict[tuple[str, str], float] = {}
+
+
 def _ping_subsonic(user: str, token: str, salt: str) -> bool:
-    return _ping_subsonic_detailed(user, token, salt) == "ok" 
+    if not (user and token and salt):
+        return False
+    cred_h = hashlib.sha256(f"{token}:{salt}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+    ckey = (user.casefold(), cred_h)
+    now_m = time.monotonic()
+    with _PING_SUB_LOCK:
+        exp = _PING_SUB_CACHE.get(ckey)
+        if exp is not None and now_m < exp:
+            return True
+    ok = (_ping_subsonic_detailed(user, token, salt) == "ok")
+    with _PING_SUB_LOCK:
+        if len(_PING_SUB_CACHE) > 256:
+            _PING_SUB_CACHE.clear()
+        if ok:
+            _PING_SUB_CACHE[ckey] = time.monotonic() + 10.0
+        else:
+            _PING_SUB_CACHE.pop(ckey, None)
+    return ok 
 
 
 def _generate_subsonic_creds(password: str) -> tuple[str, str]:
@@ -881,8 +903,7 @@ def _get_cached_discovery_usage(uid: str, disc_dir: Path) -> tuple[int, int]:
         hit = _DISK_USAGE_CACHE.get(key)
         if hit is not None and (now_m - hit[0]) < 10.0:
             return hit[1], hit[2]
-    used_b = get_managed_discovery_usage_bytes(uid, disc_dir)
-    total_b = get_dir_size_bytes(disc_dir)
+    used_b, total_b = get_discovery_usage_summary(uid, disc_dir)
     with _DISK_USAGE_CACHE_LOCK:
         if len(_DISK_USAGE_CACHE) > 256:
             _DISK_USAGE_CACHE.clear()
@@ -1275,7 +1296,7 @@ def index() -> str:
 
 
 @router.get("/static/{file_path:path}")
-def serve_static(file_path: str):
+def serve_static(file_path: str, request: Request):
     if not STATIC_DIR.is_dir():
         raise HTTPException(status_code=404, detail="Static directory missing")
     raw_rel = Path(file_path)
@@ -1288,7 +1309,8 @@ def serve_static(file_path: str):
         raise HTTPException(status_code=403, detail="Forbidden")
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Not found")
-    return FileResponse(str(target))
+    cc = "public, max-age=86400" if request.query_params.get("v") else "public, max-age=3600"
+    return FileResponse(str(target), headers={"Cache-Control": cc})
 
 
 def _check_login_csrf_origin(request: Request) -> None:
@@ -1852,7 +1874,7 @@ def navidrome_reauth(request: Request, username: str = Form(...), password: str 
     ip = _client_ip(request)
     _check_login_rate_limit(ip, str(target_row["username"]))
     token, salt = _generate_subsonic_creds(password)
-    if not _ping_subsonic(str(target_row["username"]), token, salt):
+    if _ping_subsonic_detailed(str(target_row["username"]), token, salt) != "ok":
         _record_login_failure(ip, str(target_row["username"]))
         raise HTTPException(status_code=400, detail="Invalid Navidrome credentials")
     _clear_login_failures(ip, str(target_row["username"]))
@@ -1890,7 +1912,7 @@ def save_user_profile(
             dedup_p: list[str] = []
             for raw_p in clean_raw.split(","):
                 cand_p = raw_p.strip().lower()
-                if cand_p in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz") and cand_p not in seen_p:
+                if cand_p in KNOWN_PROVIDERS and cand_p not in seen_p:
                     seen_p.add(cand_p)
                     dedup_p.append(cand_p)
             kwargs["provider_priority"] = dedup_p
@@ -2301,7 +2323,7 @@ def provider_search(
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     pname = (provider or "").strip().lower()
-    if pname not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz"):
+    if pname not in KNOWN_PROVIDERS:
         raise HTTPException(status_code=400, detail="Unknown provider")
     a_clean = (artist or "").strip()[:120]
     al_clean = (album or "").strip()[:120]
@@ -2975,7 +2997,7 @@ def media_download(
         raise HTTPException(status_code=400, detail="Unknown destination.")
     detected_prov = detect_provider_from_url_shared(normalized_url)
     chosen_prov = provider.strip().lower()
-    if chosen_prov not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz"):
+    if chosen_prov not in KNOWN_PROVIDERS:
         chosen_prov = detected_prov or detect_provider_from_url(normalized_url)
     elif detected_prov and chosen_prov != detected_prov:
         raise HTTPException(
@@ -3680,9 +3702,22 @@ def tidal_zip(job_id: str, part: int = 1, ticket: str = "", request: Request = N
 
 # --- Admin & Debug ---
 
+_ND_SYNC_LOCK = threading.Lock()
+_ND_SYNC_LAST: dict[str, float] = {}
+
+
 def _sync_navidrome_users_into_db(nd_token: str) -> None:
     if not nd_token:
         return
+    tok_h = hashlib.sha256(nd_token.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    now_m = time.monotonic()
+    with _ND_SYNC_LOCK:
+        last_ts = _ND_SYNC_LAST.get(tok_h, 0.0)
+        if (now_m - last_ts) < 30.0:
+            return
+        if len(_ND_SYNC_LAST) > 128:
+            _ND_SYNC_LAST.clear()
+        _ND_SYNC_LAST[tok_h] = now_m
     inst_key = get_nd_instance_key()
     code, items = _nd_api_json("/api/user", nd_token, timeout=5)
     if code == 200 and isinstance(items, list):
@@ -4412,22 +4447,7 @@ _CSP_HEADER = (
 
 @router.get("/api/docs/readme")
 def get_readme_docs(lang: str = "", user: dict = Depends(check_auth)) -> JSONResponse:
-    if _README_PATH.is_symlink() or not _README_PATH.is_file() or not is_path_inside(_README_PATH, SCRIPT_DIR):
-        raise HTTPException(status_code=404, detail="README.md not found")
-    u = get_user(user["username"]) or {}
-    req_lang = (lang or "").strip().lower()
-    if req_lang not in SUPPORTED_LANGS:
-        req_lang = (u.get("ui_lang") or get_setting("ui_lang", "") or UI_LANG or "en").strip().lower()
-        if req_lang not in SUPPORTED_LANGS:
-            req_lang = "en"
-    raw = _README_PATH.read_text(encoding="utf-8", errors="replace")
-    marker = '<a name="-русская-версия"></a>'
-    if marker in raw:
-        en_part, ru_part = raw.split(marker, 1)
-        content = ru_part.strip() if req_lang == "ru" else en_part.strip()
-    else:
-        content = raw.strip()
-    return JSONResponse({"ok": True, "lang": req_lang, "markdown": content})
+    return get_doc_file(path="README.md", lang=lang, user=user)
 
 
 _ALLOWED_DOC_FILES: dict[str, dict] = {
@@ -4557,7 +4577,10 @@ async def prefix_middleware(request: Request, call_next):
     finally:
         if mw_pair_res is not None:
             gamdl_mod.finalize_pairing_token(mw_pair_res["digest"], consume=True)
-    response.headers["Cache-Control"] = "no-store"
+    if not norm_path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store"
+    elif "cache-control" not in response.headers:
+        response.headers["Cache-Control"] = "public, max-age=3600"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
