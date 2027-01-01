@@ -117,6 +117,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "local_auth_invalid": "Invalid username or password.",
         "zip_limit_exceeded": "Server ZIP quota/limit exceeded: {reason}",
         "yamdl_lossy_updated": "Yandex Music lossy fallback policy set to: {policy}",
+        "bandcamp_search_blocked": "Bandcamp blocked text search from this server IP (Fastly Client Challenge). Configure a proxy in yt-dlp settings or paste a direct Bandcamp URL (e.g. artist.bandcamp.com).",
     },
     "ru": {
         "pf_no_lb_user": "Не задан пользователь ListenBrainz; пропуск загрузки CF",
@@ -222,6 +223,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "local_auth_invalid": "Неверное имя пользователя или пароль.",
         "zip_limit_exceeded": "Превышен серверный лимит/бюджет ZIP: {reason}",
         "yamdl_lossy_updated": "Политика lossy для Яндекс.Музыки установлена: {policy}",
+        "bandcamp_search_blocked": "Bandcamp заблокировал текстовый поиск с IP этого сервера (проверка Fastly Client Challenge). Укажите прокси в настройках yt-dlp или вставьте прямую ссылку Bandcamp (например artist.bandcamp.com).",
     },
 }
 

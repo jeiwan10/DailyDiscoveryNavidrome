@@ -109,7 +109,7 @@
           <svg class="banner-icon" viewBox="0 0 24 24"><path d="M4 4h16v12H4zM2 18h20v2H2zM8 8h8v2H8zM6 14h2v2H6z"/></svg>
           <div class="banner-text">
             <h1 data-i18n="banner_title">Daily Discovery &amp; Lossless Manager</h1>
-            <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal / yamdl / gamdl</p>
+            <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal / yamdl / gamdl / deezer / yt-dlp</p>
           </div>
           <span id="app-mode-badge" class="mode-badge" style="display:none;"></span>
         </div>
@@ -218,33 +218,11 @@
                 <span data-i18n="lbl_prio">Downloader priority:</span>
                 <button type="button" class="help-tip" data-tip="tip_prio" aria-label="?">?</button>
               </div>
-              <div class="form-row">
-                <label for="prio-slot-1" data-i18n="lbl_prio_1">1st priority:</label>
-                <select id="prio-slot-1" class="select-retro" data-change="prio-slot" data-slot="1">
-                  <option value="yadal">TIDAL (yadal)</option>
-                  <option value="yamdl">Yandex Music (yamdl)</option>
-                  <option value="gamdl">Apple Music (gamdl)</option>
-                  <option value="none" data-i18n="opt_prio_none">— Disabled —</option>
-                </select>
-              </div>
-              <div class="form-row">
-                <label for="prio-slot-2" data-i18n="lbl_prio_2">2nd priority:</label>
-                <select id="prio-slot-2" class="select-retro" data-change="prio-slot" data-slot="2">
-                  <option value="yadal">TIDAL (yadal)</option>
-                  <option value="yamdl">Yandex Music (yamdl)</option>
-                  <option value="gamdl">Apple Music (gamdl)</option>
-                  <option value="none" data-i18n="opt_prio_none">— Disabled —</option>
-                </select>
-              </div>
-              <div class="form-row">
-                <label for="prio-slot-3" data-i18n="lbl_prio_3">3rd priority:</label>
-                <select id="prio-slot-3" class="select-retro" data-change="prio-slot" data-slot="3">
-                  <option value="yadal">TIDAL (yadal)</option>
-                  <option value="yamdl">Yandex Music (yamdl)</option>
-                  <option value="gamdl">Apple Music (gamdl)</option>
-                  <option value="none" data-i18n="opt_prio_none">— Disabled —</option>
-                </select>
-              </div>
+              <div class="form-row" id="prio-row-1"><label for="prio-slot-1" data-i18n="lbl_prio_1">1st priority:</label><select id="prio-slot-1" class="select-retro" data-change="prio-slot" data-slot="1"></select></div>
+              <div class="form-row" id="prio-row-2"><label for="prio-slot-2" data-i18n="lbl_prio_2">2nd priority:</label><select id="prio-slot-2" class="select-retro" data-change="prio-slot" data-slot="2"></select></div>
+              <div class="form-row" id="prio-row-3"><label for="prio-slot-3" data-i18n="lbl_prio_3">3rd priority:</label><select id="prio-slot-3" class="select-retro" data-change="prio-slot" data-slot="3"></select></div>
+              <div class="form-row" id="prio-row-4" style="display:none;"><label for="prio-slot-4" data-i18n="lbl_prio_4">4th priority:</label><select id="prio-slot-4" class="select-retro" data-change="prio-slot" data-slot="4"></select></div>
+              <div class="form-row" id="prio-row-5" style="display:none;"><label for="prio-slot-5" data-i18n="lbl_prio_5">5th priority:</label><select id="prio-slot-5" class="select-retro" data-change="prio-slot" data-slot="5"></select></div>
               <div class="form-row"><label data-i18n="lbl_weekly">Sync Weekly Exploration/Jams:</label><input type="checkbox" id="prof-weekly" name="weekly_playlists_enabled" value="1" class="switch-input" checked></div>
               <div class="form-row"><label data-i18n="lbl_weekly_dl">Download missing Weekly tracks:</label><input type="checkbox" id="prof-weekly-dl" name="weekly_download_missing" value="1" class="switch-input" checked></div>
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_profile">Save profile</button></div>
@@ -321,9 +299,9 @@
             <legend><span data-i18n="sec_warmup_fav">Import Favorites (Liked Tracks)</span> <button type="button" class="help-tip" data-tip="tip_warmup" aria-label="?">?</button></legend>
             <div class="btn-row">
               <button type="button" class="btn-retro btn-primary" data-action="warmup-fav" data-arg="navidrome" data-i18n="btn_fav_nd">From Navidrome</button>
-              <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="yadal" data-i18n="btn_fav_tidal">From TIDAL</button>
-              <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="yamdl" data-i18n="btn_fav_yandex">From Yandex Music</button>
-              <button type="button" class="btn-retro btn-tonal" data-action="warmup-fav" data-arg="gamdl" data-i18n="btn_fav_apple">From Apple Music</button>
+              <button type="button" class="btn-retro btn-tonal" data-provider="yadal" data-action="warmup-fav" data-arg="yadal" data-i18n="btn_fav_tidal">From TIDAL</button>
+              <button type="button" class="btn-retro btn-tonal" data-provider="yamdl" data-action="warmup-fav" data-arg="yamdl" data-i18n="btn_fav_yandex">From Yandex Music</button>
+              <button type="button" class="btn-retro btn-tonal" data-provider="gamdl" data-action="warmup-fav" data-arg="gamdl" data-i18n="btn_fav_apple">From Apple Music</button>
             </div>
             <div id="warmup-status-msg" class="status-meta" style="margin-top:6px;"></div>
           </fieldset>
@@ -337,7 +315,8 @@
         <div class="tab-pane" id="tab-providers">
           <div class="notice-box" data-i18n="privacy_notice">Security &amp; Privacy: All tokens/sessions are encrypted per user in state/users/&lt;user&gt;/ and decrypted only in RAM (/dev/shm). Passwords are NEVER saved. See SECURITY.md.</div>
           <div class="notice-box" data-i18n="tos_disclaimer_ui">Notice: This software is NOT a DRM circumvention tool, protection bypass utility, or ToS violator. Using optional third-party provider adapters may violate those services' Terms of Service and may lead to token revocation or account restrictions. Where possible, consider using separate accounts.</div>
-          <fieldset>
+          <div id="providers-none-notice" class="notice-box" style="display:none;" data-i18n="providers_none_installed">No optional downloader modules are currently installed. Run install.sh --update as root to install desired providers.</div>
+          <fieldset data-provider="yadal">
             <legend>TIDAL (yadal) — <a href="https://codeberg.org/tomkoid/yadal" target="_blank" rel="noopener noreferrer">tomkoid/yadal</a></legend>
             <p id="yadal-status-line" style="margin-bottom:6px;"></p>
             <p class="status-meta" style="margin-bottom:6px;"><span data-i18n="yadal_auth_desc">Processed locally by yadal via official TIDAL PKCE OAuth.</span> <button type="button" class="help-tip" data-tip="tip_yadal_auth" aria-label="?">?</button></p>
@@ -348,7 +327,7 @@
               <pre id="yadal-pty-out" class="log-box" style="height:80px;"></pre>
             </div>
           </fieldset>
-          <fieldset>
+          <fieldset data-provider="yamdl">
             <legend>Yandex Music (yamdl) — <span id="yamdl-native-legend" style="display:none;"><a href="https://github.com/jeiwan10/DailyDiscoveryNavidrome-yamdl-native" target="_blank" rel="noopener noreferrer">Native</a> &amp; </span><a href="https://github.com/Stmol/yandex-music-downloader" target="_blank" rel="noopener noreferrer">Stmol/yamdl</a> &amp; <a href="https://github.com/MarshalX/yandex-music-api" target="_blank" rel="noopener noreferrer">MarshalX/yandex-music-api</a></legend>
             <p id="yamdl-status-line" style="margin-bottom:6px;"></p>
             <p class="status-meta" style="margin-bottom:6px;"><span data-i18n="yamdl_auth_desc">Uses official Yandex OAuth Device Flow via MarshalX/yandex-music-api.</span> <button type="button" class="help-tip" data-tip="tip_yamdl_auth" aria-label="?">?</button></p>
@@ -381,7 +360,7 @@
               </form>
             </details>
           </fieldset>
-          <fieldset>
+          <fieldset data-provider="gamdl">
             <legend>Apple Music (gamdl) — <a href="https://github.com/glomatico/gamdl" target="_blank" rel="noopener noreferrer">glomatico/gamdl</a></legend>
             <p id="gamdl-status-line" style="margin-bottom:6px;"></p>
             <p class="status-meta" style="margin-bottom:6px;"><span data-i18n="gamdl_auth_desc">Processed via gamdl Python API. Apple password and 2FA code are NEVER stored or logged.</span> <button type="button" class="help-tip" data-tip="tip_gamdl_auth" aria-label="?">?</button></p>
@@ -440,6 +419,79 @@
                   <pre id="gamdl-pty-out" class="log-box" style="height:90px;"></pre>
                 </div>
               </div>
+            </details>
+          </fieldset>
+
+          <fieldset data-provider="deezer">
+            <legend>Deezer (streamrip) — <a href="https://github.com/nathom/streamrip" target="_blank" rel="noopener noreferrer">nathom/streamrip</a></legend>
+            <p id="deezer-status-line" style="margin-bottom:6px;"></p>
+            <p class="status-meta" style="margin-bottom:6px;">
+              <span data-i18n="deezer_auth_desc">Uses Deezer ARL cookie encrypted per user (passed via ephemeral /dev/shm config.toml).</span>
+              <button type="button" class="help-tip" data-tip="tip_deezer_auth" aria-label="?">?</button>
+              <button type="button" class="btn-retro btn-tonal" style="margin-left:6px;padding:2px 8px;font-size:10px;" data-action="open-doc-file" data-doc-en="docs/DEEZER_ARL_EN.md" data-doc-ru="docs/DEEZER_ARL_RU.md" data-i18n="btn_how_get_arl">How to get ARL</button>
+            </p>
+            <form id="deezerAuthForm" method="post" autocomplete="off">
+              <div class="form-row">
+                <label for="deezer-arl-input" data-i18n="deezer_lbl_arl">Deezer ARL cookie:</label>
+                <input type="password" id="deezer-arl-input" name="arl" class="input-retro" autocomplete="new-password" data-i18n-placeholder="deezer_ph_arl" placeholder="Paste 192-char hex ARL cookie value">
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_deezer_save">Save &amp; Verify</button>
+                <button type="button" class="btn-retro btn-tonal" data-action="deezer-verify" data-i18n="btn_gamdl_verify">Verify session</button>
+                <button type="button" class="btn-retro btn-danger" data-action="deezer-clear" data-i18n="btn_deezer_clear">Clear ARL</button>
+              </div>
+            </form>
+            <div id="deezer-auth-status" class="status-meta" style="margin-top:6px;"></div>
+            <form id="deezerLossyPolicyForm" method="post" style="margin-top:8px;">
+              <div class="form-row">
+                <label for="deezer-lossy-policy" data-i18n="deezer_lossy_lbl">Lossy fallback if no FLAC:</label>
+                <select id="deezer-lossy-policy" name="policy" class="select-retro">
+                  <option value="yes" data-i18n="opt_deezer_lossy_yes">Yes (MP3 320/128 fallback)</option>
+                  <option value="no" data-i18n="opt_yamdl_lossy_no">No (strict lossless)</option>
+                </select>
+                <button type="submit" class="btn-retro btn-tonal" data-i18n="btn_save_yamdl_policy">Save</button>
+              </div>
+              <div id="deezer-lossy-status" class="status-meta"></div>
+            </form>
+          </fieldset>
+
+          <fieldset data-provider="ytdlp">
+            <legend>yt-dlp (YT Music / SoundCloud / Bandcamp / YouTube) — <a href="https://github.com/yt-dlp/yt-dlp" target="_blank" rel="noopener noreferrer">yt-dlp/yt-dlp</a></legend>
+            <p id="ytdlp-status-line" style="margin-bottom:6px;"></p>
+            <p class="status-meta" style="margin-bottom:6px;">
+              <span data-i18n="ytdlp_auth_desc">Public tracks and videos work without login. Optional Netscape cookies.txt are split by domain and merged without overwriting other services.</span>
+              <button type="button" class="help-tip" data-tip="tip_ytdlp_auth" aria-label="?">?</button>
+              <button type="button" class="btn-retro btn-tonal" style="margin-left:6px;padding:2px 8px;font-size:10px;" data-action="open-doc-file" data-doc-en="docs/COOKIES_GUIDE_EN.md" data-doc-ru="docs/COOKIES_GUIDE_RU.md" data-i18n="btn_how_get_cookies">How to get cookies.txt</button>
+            </p>
+            <div class="form-row">
+              <label for="ytdlp-cookie-service" data-i18n="ytdlp_lbl_cookie_svc">Cookies service:</label>
+              <select id="ytdlp-cookie-service" class="select-retro">
+                <option value="auto" data-i18n="opt_cookie_auto">Auto (merge by domain)</option>
+                <option value="bandcamp">Bandcamp (bandcamp.com)</option>
+                <option value="soundcloud">SoundCloud (soundcloud.com)</option>
+                <option value="youtube">YouTube / Google (youtube.com)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="ytdlp-cookies-file" data-i18n="ytdlp_lbl_cookies_file">Upload cookies.txt:</label>
+              <input type="file" id="ytdlp-cookies-file" accept=".txt,text/plain" class="input-retro">
+              <button type="button" class="btn-retro btn-primary" data-action="ytdlp-cookies-upload" data-i18n="btn_ytdlp_upload_cookies">Upload</button>
+            </div>
+            <div id="ytdlp-cookies-summary" class="tiles-badges" style="margin-top:4px; align-items:center;"></div>
+            <div id="ytdlp-cookies-msg" class="status-meta"></div>
+            <details class="gamdl-alt-details" id="ytdlp-proxy-details">
+              <summary><span data-i18n="ytdlp_proxy_title">Optional: HTTP / SOCKS5 proxy for yt-dlp</span> <button type="button" class="help-tip" data-tip="tip_ytdlp_proxy" aria-label="?">?</button></summary>
+              <form id="ytdlpProxyForm" method="post" autocomplete="off" style="margin-top:6px;">
+                <div class="form-row">
+                  <label for="ytdlp-proxy-input" data-i18n="yamdl_proxy_lbl">Proxy URL:</label>
+                  <input type="text" id="ytdlp-proxy-input" name="proxy_url" class="input-retro" autocomplete="off" data-i18n-placeholder="yamdl_proxy_ph" placeholder="http://host:port or socks5://user:pass@host:port">
+                </div>
+                <div id="ytdlp-proxy-status" class="status-meta"></div>
+                <div class="btn-row">
+                  <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_proxy">Save proxy</button>
+                  <button type="button" class="btn-retro btn-tonal" data-action="ytdlp-proxy-clear" data-i18n="btn_clear_proxy">Clear proxy</button>
+                </div>
+              </form>
             </details>
           </fieldset>
         </div>
@@ -543,6 +595,31 @@
               </div>
               <div class="btn-row">
                 <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_zip_limits">Save ZIP Limits</button>
+              </div>
+            </form>
+          </fieldset>
+          <fieldset id="admin-ytdlp-fieldset">
+            <legend><span data-i18n="sec_admin_ytdlp">yt-dlp: Updates &amp; Global Limits</span> <button type="button" class="help-tip" data-tip="tip_admin_ytdlp" aria-label="?">?</button></legend>
+            <div id="admin-ytdlp-status" class="status-meta" style="margin-bottom:6px; white-space:pre-line;"></div>
+            <div class="btn-row" style="margin-bottom:8px;">
+              <button type="button" id="btn-ytdlp-update" class="btn-retro btn-primary" data-action="ytdlp-update" data-i18n="btn_ytdlp_update">Check &amp; Update yt-dlp</button>
+              <button type="button" class="btn-retro btn-tonal" data-action="ytdlp-refresh" data-i18n="btn_refresh">Refresh</button>
+            </div>
+            <form id="adminYtdlpLimitsForm" method="post">
+              <div class="form-row">
+                <label for="ytl-video-mb" data-i18n="lbl_ytl_video">Max video size (MB, 0=unlim):</label>
+                <input type="number" min="0" max="100000" step="1" id="ytl-video-mb" name="max_video_mb" class="input-retro" value="2000" required>
+              </div>
+              <div class="form-row">
+                <label for="ytl-audio-mb" data-i18n="lbl_ytl_audio">Max audio size (MB, 0=unlim):</label>
+                <input type="number" min="0" max="5000" step="1" id="ytl-audio-mb" name="max_audio_mb" class="input-retro" value="200" required>
+              </div>
+              <div class="form-row">
+                <label for="ytl-pl-items" data-i18n="lbl_ytl_pl">Max playlist items (1–500):</label>
+                <input type="number" min="1" max="500" step="1" id="ytl-pl-items" name="max_playlist_items" class="input-retro" value="50" required>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_ytl">Save yt-dlp Limits</button>
               </div>
             </form>
           </fieldset>
@@ -731,6 +808,16 @@
                 <option value="yadal">TIDAL (yadal)</option>
                 <option value="yamdl">Yandex Music (yamdl)</option>
                 <option value="gamdl">Apple Music (gamdl)</option>
+                <option value="deezer">Deezer (streamrip)</option>
+                <option value="ytdlp">YT Music / SoundCloud / Bandcamp (yt-dlp)</option>
+              </select>
+            </div>
+            <div class="form-row" id="search-ytdlp-source-row" style="display:none;">
+              <label for="search-ytdlp-source" data-i18n="lbl_ytdlp_source">Music source:</label>
+              <select id="search-ytdlp-source" class="select-retro">
+                <option value="ytmusic">YouTube Music</option>
+                <option value="soundcloud">SoundCloud</option>
+                <option value="bandcamp">Bandcamp</option>
               </select>
             </div>
             <div class="form-row">
@@ -810,11 +897,30 @@
                 <option value="yadal">TIDAL (yadal)</option>
                 <option value="yamdl">Yandex Music (yamdl)</option>
                 <option value="gamdl">Apple Music (gamdl)</option>
+                <option value="deezer">Deezer (streamrip)</option>
+                <option value="ytdlp">yt-dlp (YT / SoundCloud / Bandcamp)</option>
               </select>
+            </div>
+            <div id="dl-ytdlp-media-wrap" style="display:none;">
+              <div class="form-row">
+                <label for="dl-media-mode" data-i18n="lbl_media_mode">Media mode:</label>
+                <select id="dl-media-mode" name="media_mode" class="select-retro">
+                  <option value="audio" data-i18n="opt_media_audio">Audio only</option>
+                  <option value="video_separate" data-i18n="opt_media_video_sep">Video: separate streams (no merge)</option>
+                  <option value="video_remux" data-i18n="opt_media_video_remux">Video: single file (no re-encoding)</option>
+                </select>
+              </div>
+              <div class="form-row" id="dl-video-container-row" style="display:none;">
+                <label for="dl-video-container" data-i18n="lbl_video_container">Container:</label>
+                <select id="dl-video-container" name="video_container" class="select-retro">
+                  <option value="mkv">MKV (recommended)</option>
+                  <option value="mp4">MP4</option>
+                </select>
+              </div>
             </div>
             <div class="form-row">
               <label for="tidal-url" data-i18n="lbl_url">URL or ID:</label>
-              <input type="text" id="tidal-url" name="url" class="input-retro" data-i18n-placeholder="ph_url" placeholder="https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | isrc:..." required>
+              <input type="text" id="tidal-url" name="url" class="input-retro" data-i18n-placeholder="ph_url" placeholder="https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | https://www.deezer.com/... | https://youtube.com/... | isrc:..." required>
             </div>
             <div class="form-row">
               <label for="dl-folder" data-i18n="lbl_folder">Folder (optional):</label>
@@ -826,7 +932,8 @@
                 <option value="various" data-i18n="opt_various">Various</option>
                 <option value="various_albums" data-i18n="opt_various_albums">Various Albums</option>
                 <option value="music" data-i18n="opt_music">music</option>
-                <option value="zip" data-i18n="opt_zip">Download ZIP</option>
+                <option value="direct" id="opt-target-direct" data-i18n="opt_direct_separate_video" style="display:none;">Download separate files (video + audio)</option>
+                <option value="zip" data-i18n="opt_zip">Download (file for track / ZIP for album)</option>
               </select>
             </div>
             <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_download">Download »</button></div>
@@ -939,6 +1046,6 @@
 
   <div id="dd-toast-container" class="dd-toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=y17"></script>
+  <script src="./static/app.js?v=y24"></script>
 </body>
 </html>

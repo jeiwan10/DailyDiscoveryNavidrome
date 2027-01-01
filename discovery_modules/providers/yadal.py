@@ -55,6 +55,20 @@ _PTY_LAST_START: dict[str, float] = {}
 _PTY_LOCK = threading.Lock()
 
 
+def _resolve_yadal_bin() -> str:
+    cfg = env_str("YADAL_BIN", "")
+    if cfg and Path(cfg).is_file():
+        return cfg
+    for cand in (
+        str(SCRIPT_DIR / "plugins" / "yadal" / "yadal"),
+        "/usr/local/bin/yadal",
+    ):
+        if Path(cand).is_file():
+            return cand
+    found = shutil.which("yadal")
+    return found or (cfg or str(SCRIPT_DIR / "plugins" / "yadal" / "yadal"))
+
+
 
 
 _YADAL_LOCK_LOCAL = threading.local()
@@ -333,7 +347,7 @@ class YadalProvider(BaseProvider):
     auth_help = "PKCE OAuth via official TIDAL login page; session is encrypted per user."
 
     def is_available(self) -> bool:
-        bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+        bin_path = _resolve_yadal_bin()
         return Path(bin_path).is_file() or shutil.which("yadal") is not None
 
     def get_auth_status(self, username: str) -> dict:
@@ -453,7 +467,7 @@ class YadalProvider(BaseProvider):
                 return DownloadResult(ok=False, not_found=True, provider=self.name)
             return DownloadResult(ok=False, failed=True, provider=self.name, error=f"TIDAL API {status}")
 
-        bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+        bin_path = _resolve_yadal_bin()
         if dry_run:
             log_msg(tr("dry_run", artist=query.artist, title=query.title, cmd=f"{bin_path} download --output {outdir} {tidal_url}", sess=""), user=username)
             return DownloadResult(ok=False, failed=False, not_found=False, provider=self.name)
@@ -526,7 +540,7 @@ class YadalProvider(BaseProvider):
         stage = Path(tempfile.mkdtemp(prefix=".yadal_stage_", dir=str(dest)))
         session_file = self._pick_session(username)
         secret_list = _get_session_secrets(session_file, username)
-        bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+        bin_path = _resolve_yadal_bin()
         try:
             try:
                 with self._session_ctx(session_file, username) as sess_arg:
@@ -646,7 +660,7 @@ def start_pty_auth(username: str) -> dict:
     tmp_out.mkdir(parents=True, exist_ok=True)
     session_tmp = tmp_dir / "session.json"
     enc_target = _user_enc_session_path(username)
-    bin_path = env_str("YADAL_BIN", "/usr/local/bin/yadal")
+    bin_path = _resolve_yadal_bin()
     env = build_sanitized_subprocess_env({
         "HOME": str(tmp_dir),
         "XDG_CONFIG_HOME": str(tmp_dir),

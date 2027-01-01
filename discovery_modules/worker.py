@@ -17,7 +17,7 @@ import zipfile
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from discovery_modules.config import SCRIPT_DIR, STATE_DIR, env_int, env_str
 from discovery_modules.db import (
@@ -37,6 +37,7 @@ from discovery_modules.db import (
     get_user,
     get_user_identity,
     get_user_storage,
+    get_ytdlp_limits,
     init_db,
     is_job_cancel_requested,
     is_user_background_allowed,
@@ -52,6 +53,7 @@ from discovery_modules.local_auth import is_downloaders_only
 from discovery_modules.logger import log_msg
 from discovery_modules.providers import get_provider
 from discovery_modules.providers.base import (
+    VIDEO_EXTS,
     clear_job_cancel,
     detect_provider_from_url_shared,
     normalize_media_url_shared,
@@ -62,6 +64,51 @@ from discovery_modules.storage import AUDIO_EXTS, is_path_inside, run_nextcloud_
 
 ZIP_ROOT = Path(env_str("YADAL_TMP_DIR", str(STATE_DIR / "dailydiscoveryjobs")))
 ZIP_ROOT.mkdir(parents=True, exist_ok=True)
+_KNOWN_JOB_PROVIDERS = {"yadal", "yamdl", "gamdl", "ytdlp", "deezer"}
+
+
+def _provider_job_dir(provider_name: str, job_id: str) -> Path:
+    safe_p = re.sub(r"[^a-z0-9_-]+", "", (provider_name or "").strip().lower())
+    if safe_p in _KNOWN_JOB_PROVIDERS:
+        return ZIP_ROOT / safe_p / job_id
+    return ZIP_ROOT / job_id
+
+
+def _is_single_item_url(url: str) -> bool:
+    val = (url or "").strip()
+    if not val:
+        return False
+    low = val.lower()
+    if low.startswith("isrc:"):
+        return True
+    sp = urlsplit(val)
+    host = (sp.hostname or "").lower()
+    path = sp.path.rstrip("/")
+    path_low = path.lower()
+    qs = parse_qs(sp.query)
+
+    if host in ("tidal.com", "listen.tidal.com"):
+        return "/track/" in path_low and "/album/" not in path_low and "/playlist/" not in path_low
+    if host in ("music.yandex.ru", "music.yandex.com", "music.yandex.by", "music.yandex.kz"):
+        return "/track/" in path_low and "/playlists/" not in path_low
+    if host in ("music.apple.com", "classical.music.apple.com"):
+        if "i" in qs and any(str(x).strip() for x in qs["i"]):
+            return True
+        return "/song/" in path_low
+    if host in ("deezer.com", "www.deezer.com"):
+        return "/track/" in path_low
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"):
+        if "list" in qs:
+            return False
+        if host == "youtu.be":
+            return len([p for p in path.split("/") if p]) == 1
+        return ("/watch" in path_low and "v" in qs) or "/shorts/" in path_low
+    if host in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"):
+        parts = [p for p in path.split("/") if p]
+        return len(parts) >= 2 and "/sets/" not in path_low
+    if host == "bandcamp.com" or host.endswith(".bandcamp.com"):
+        return "/track/" in path_low
+    return False
 
 _INTERACTIVE_JOB_TYPES = ("provider_download", "nextcloud_scan")
 _BATCH_JOB_TYPES = ("discovery_run", "weekly_sync")
@@ -299,14 +346,24 @@ def _cleanup_orphan_zip_dirs() -> None:
         }
     finally:
         conn.close()
-    for p in ZIP_ROOT.iterdir():
+
+    def _maybe_prune(p: Path) -> None:
         if p.is_symlink() or not p.is_dir() or p.name in active_ids:
-            continue
+            return
         if not is_path_inside(p, ZIP_ROOT) or p.resolve() == ZIP_ROOT.resolve():
-            continue
+            return
         with contextlib.suppress(OSError):
             if (time.time() - p.stat().st_mtime) > 120:
                 shutil.rmtree(p, ignore_errors=True)
+
+    for p in ZIP_ROOT.iterdir():
+        if p.is_symlink() or not p.is_dir():
+            continue
+        if p.name in _KNOWN_JOB_PROVIDERS:
+            for sub in p.iterdir():
+                _maybe_prune(sub)
+        else:
+            _maybe_prune(p)
 
 
 def _run_bounded_py_subprocess(cmd: list[str], *, cwd: Path, timeout: int = 3600, username: str = "") -> tuple[int, list[str], bool]:
@@ -563,12 +620,18 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
     if not prov or not prov.is_available():
         raise RuntimeError(f"Provider '{provider_name}' is not installed or unavailable")
 
+    media_mode = str(payload.get("media_mode") or "audio").strip().lower()
+    video_container = str(payload.get("video_container") or "mkv").strip().lower()
+    is_browser_dl = target in ("zip", "direct")
+    if media_mode != "audio" and (provider_name != "ytdlp" or not is_browser_dl):
+        raise RuntimeError("Video downloads are allowed only with provider=ytdlp and browser destination")
+
     storage = get_user_storage(uid)
     if not storage or not storage.get("dirs_confirmed"):
-        if target != "zip":
+        if not is_browser_dl:
             raise RuntimeError(tr("storage_not_confirmed"))
 
-    job_dir = ZIP_ROOT / job_id
+    job_dir = _provider_job_dir(provider_name, job_id)
     dl_dir = job_dir / "files"
     keep_dir = False
     limits = get_server_zip_limits()
@@ -596,10 +659,16 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
 
         min_free_bytes = int(limits["zip_min_free_mb"]) * 1024 * 1024
         max_job_bytes = int(limits["zip_max_job_mb"]) * 1024 * 1024
+        if provider_name == "ytdlp":
+            yt_lim = get_ytdlp_limits()
+            yt_cap_mb = int(yt_lim["max_video_mb"]) if media_mode != "audio" else int(yt_lim["max_audio_mb"])
+            if yt_cap_mb > 0:
+                yt_cap_bytes = yt_cap_mb * 1024 * 1024
+                max_job_bytes = yt_cap_bytes if max_job_bytes <= 0 else min(max_job_bytes, yt_cap_bytes)
         max_job_files = int(limits["zip_max_files_per_job"])
         total_budget_bytes = int(limits["zip_total_budget_mb"]) * 1024 * 1024
 
-        if target == "zip":
+        if is_browser_dl:
             if shutil.disk_usage(ZIP_ROOT).free < min_free_bytes:
                 raise RuntimeError(f"Insufficient free disk space for ZIP (need >= {limits['zip_min_free_mb']} MB)")
             if total_budget_bytes > 0:
@@ -630,7 +699,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                         quota_abort_reason["msg"] = f"Free disk space dropped below reserve ({limits['zip_min_free_mb']} MB)"
                         cancel_ev.set()
                         return
-                if target == "zip":
+                if is_browser_dl:
                     j_bytes, j_files = _dir_usage_stats(job_dir)
                     if max_job_bytes > 0 and j_bytes > max_job_bytes:
                         quota_abort_reason["msg"] = f"Job exceeded max ZIP size limit ({limits['zip_max_job_mb']} MB)"
@@ -662,14 +731,19 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 "allow_lossy": bool(payload.get("allow_lossy")),
                 "skip_non_lossless": bool(payload.get("skip_non_lossless")),
             }
-            if "resume_from_idx" in inspect.signature(prov.download_url).parameters:
+            dl_sig = inspect.signature(prov.download_url).parameters
+            if "resume_from_idx" in dl_sig:
                 dl_kwargs["resume_from_idx"] = max(1, int(payload.get("resume_from_idx") or 1))
+            if "media_mode" in dl_sig:
+                dl_kwargs["media_mode"] = media_mode
+            if "video_container" in dl_sig:
+                dl_kwargs["video_container"] = video_container
             ok, detail = prov.download_url(url, outdir, uid, **dl_kwargs)
         finally:
             watch_stop.set()
             wd_thread.join(timeout=2)
 
-        if target != "zip" and created_files:
+        if not is_browser_dl and created_files:
             record_job_files(job_id, uid, created_files)
 
         if quota_abort_reason["msg"]:
@@ -677,7 +751,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
 
         if detail == "cancelled" or cancel_ev.is_set() or is_job_cancel_requested(job_id):
             deleted_cnt = 0
-            if target != "zip" and (created_files or count_job_files(job_id) > 0):
+            if not is_browser_dl and (created_files or count_job_files(job_id) > 0):
                 conn_c = get_conn()
                 try:
                     crow = conn_c.execute("SELECT result_json FROM jobs_queue WHERE job_id=?", (job_id,)).fetchone()
@@ -708,7 +782,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 if head.strip().isdigit():
                     resume_idx = max(1, int(head.strip()))
                     reason = tail.strip()[:200]
-            if target == "zip":
+            if is_browser_dl:
                 keep_dir = True
                 _, zip_staged_cnt = _dir_usage_stats(dl_dir)
                 tot_saved = zip_staged_cnt
@@ -721,7 +795,7 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 "resume_from_idx": resume_idx,
                 "created_files_count": tot_saved,
             }
-            if target == "zip":
+            if is_browser_dl:
                 res_confirm["job_dir"] = str(job_dir)
             return res_confirm
 
@@ -729,10 +803,10 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
         resumed_idx_val = max(1, int(payload.get("resume_from_idx") or 1))
         if not ok:
             if resumed_idx_val > 1 and str(detail).startswith("resumed_no_more_tracks"):
-                if target == "zip" and _dir_usage_stats(dl_dir)[1] > 0:
+                if is_browser_dl and _dir_usage_stats(dl_dir)[1] > 0:
                     ok = True
                     detail = "partial:resumed"
-                elif target != "zip" and count_job_files(job_id) > 0:
+                elif not is_browser_dl and count_job_files(job_id) > 0:
                     return {
                         "status": "done_partial_error",
                         "created_files_count": count_job_files(job_id),
@@ -743,13 +817,64 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
 
         partial_summary = detail[8:] if detail.startswith("partial:") else ""
 
-        if target == "zip":
+        if is_browser_dl:
             files = [
                 p for p in dl_dir.rglob("*")
                 if not p.is_symlink() and p.is_file() and p.name != "dl_logs.txt" and is_path_inside(p, dl_dir)
             ]
             if not files:
                 raise RuntimeError(tr("web_yadal_nofiles", job=job_id))
+
+            media_only = [f for f in files if f.suffix.lower() in (VIDEO_EXTS | AUDIO_EXTS)]
+            auto_single_direct = (
+                target == "zip"
+                and media_mode != "video_separate"
+                and len(media_only) == 1
+                and _is_single_item_url(url)
+            )
+            if (target == "direct" or auto_single_direct) and media_only:
+                ordered_media = sorted(media_only, key=lambda f: (0 if f.suffix.lower() in VIDEO_EXTS else 1, f.name))
+                raw_bytes = sum(int(f.stat().st_size) for f in ordered_media)
+                if max_job_bytes > 0 and raw_bytes > max_job_bytes:
+                    raise RuntimeError(f"Download size ({raw_bytes // (1024*1024)} MB) exceeds max job limit ({max_job_bytes // (1024*1024)} MB)")
+                if total_budget_bytes > 0:
+                    used_now, _ = _dir_usage_stats(ZIP_ROOT)
+                    if used_now > total_budget_bytes:
+                        raise RuntimeError(f"Server temporary storage budget exceeded ({limits['zip_total_budget_mb']} MB)")
+                exp_ts = time.time() + 900
+                parts_meta = []
+                tot_direct = len(ordered_media)
+                for idx_d, src_d in enumerate(ordered_media, 1):
+                    dst_d = job_dir / src_d.name
+                    if dst_d.exists():
+                        dst_d = job_dir / f"{src_d.stem}_{idx_d}{src_d.suffix}"
+                    os.replace(src_d, dst_d)
+                    parts_meta.append({
+                        "part": idx_d,
+                        "total": tot_direct,
+                        "zip_path": str(dst_d),
+                        "zip_filename": dst_d.name,
+                        "size_bytes": int(dst_d.stat().st_size),
+                        "ticket": secrets.token_urlsafe(24),
+                        "ticket_exp": exp_ts,
+                        "downloaded": False,
+                        "expired": False,
+                    })
+                shutil.rmtree(dl_dir, ignore_errors=True)
+                keep_dir = True
+                first = parts_meta[0]
+                log_msg(f"[DL {job_id}] Direct media file(s) ready ({tot_direct}): {first['zip_filename']}", user=username)
+                return {
+                    "status": "ready",
+                    "zip_path": first["zip_path"],
+                    "zip_filename": first["zip_filename"],
+                    "job_dir": str(job_dir),
+                    "ticket": first["ticket"],
+                    "ticket_exp": first["ticket_exp"],
+                    "parts": parts_meta,
+                    "partial_summary": partial_summary,
+                }
+
             raw_bytes = sum(int(f.stat().st_size) for f in files)
             if max_job_bytes > 0 and raw_bytes > max_job_bytes:
                 raise RuntimeError(f"ZIP source size ({raw_bytes // (1024*1024)} MB) exceeds max job limit ({limits['zip_max_job_mb']} MB)")

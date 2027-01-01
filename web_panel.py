@@ -59,6 +59,7 @@ from discovery_modules.db import (
     get_user_by_nd_identity,
     get_user_identity,
     get_user_storage,
+    get_ytdlp_limits,
     increment_user_auth_version,
     is_bearer_token_revoked,
     is_user_background_allowed,
@@ -81,6 +82,7 @@ from discovery_modules.db import (
     set_setting,
     set_storage_progress as set_storage_progress_db,
     set_system_nd_creds,
+    set_ytdlp_limits,
     update_user_profile,
     upsert_user_storage,
     verify_web_session,
@@ -113,10 +115,12 @@ from discovery_modules.local_auth import (
 )
 from discovery_modules.logger import is_debug_enabled, log_debug, log_msg
 from discovery_modules.providers import get_all_providers, get_provider
-from discovery_modules.providers.base import PROVIDER_ALLOWED_HOSTS, detect_provider_from_url_shared, redact_secrets, request_job_cancel
+from discovery_modules.providers.base import PROVIDER_ALLOWED_HOSTS, detect_provider_from_url_shared, is_host_allowed_for_provider, redact_secrets, request_job_cancel
 from discovery_modules.providers import gamdl as gamdl_mod
 from discovery_modules.providers import yadal as yadal_mod
 from discovery_modules.providers import yamdl as yamdl_mod
+from discovery_modules.providers import deezer as deezer_mod
+from discovery_modules.providers import ytdlp as ytdlp_mod
 from discovery_modules.storage import (
     confirm_and_setup_user_storage,
     detect_nextcloud_public_url,
@@ -1665,6 +1669,21 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
             else:
                 p_item["probe_ready"] = shutil.which("ffprobe") is not None
                 p_item["tag_ready"] = shutil.which("ffmpeg") is not None
+        elif p.name == "ytdlp":
+            eff_proxy = ytdlp_mod.get_user_proxy(uname)
+            js_rt, _ = ytdlp_mod.detect_js_runtime()
+            p_item["has_proxy"] = bool(eff_proxy)
+            p_item["has_personal_proxy"] = ytdlp_mod.has_personal_proxy(uname)
+            p_item["proxy_blocked_by_policy"] = ytdlp_mod.is_personal_proxy_blocked_by_policy(uname)
+            p_item["proxy_masked"] = ytdlp_mod.mask_proxy_url(eff_proxy) if eff_proxy else ""
+            ck_sum = ytdlp_mod.get_cookies_summary(uname)
+            p_item["cookies_summary"] = ck_sum
+            p_item["has_cookies"] = any(v["present"] for v in ck_sum.values())
+            p_item["js_runtime"] = js_rt
+            p_item["ytmusicapi_ready"] = ytdlp_mod._ytmusicapi_available()
+        elif p.name == "deezer":
+            p_item["has_arl"] = bool(deezer_mod.get_user_arl(uname))
+            p_item["lossy_policy"] = deezer_mod.get_user_lossy_policy(uname)
 
         providers_info.append(p_item)
 
@@ -1794,7 +1813,7 @@ def save_user_profile(
             dedup_p: list[str] = []
             for raw_p in clean_raw.split(","):
                 cand_p = raw_p.strip().lower()
-                if cand_p in ("yadal", "yamdl", "gamdl") and cand_p not in seen_p:
+                if cand_p in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer") and cand_p not in seen_p:
                     seen_p.add(cand_p)
                     dedup_p.append(cand_p)
             kwargs["provider_priority"] = dedup_p
@@ -1978,6 +1997,79 @@ def admin_save_jobs_retention(
     return JSONResponse({"ok": True, "jobs_retention": saved})
 
 
+def _read_ytdlp_status() -> dict:
+    pdir = SCRIPT_DIR / "plugins" / "ytdlp"
+    bin_p = pdir / "yt-dlp"
+    st_p = pdir / "ytdlp_update_status.json"
+    gpg_p = pdir / "ytdlp.gpg"
+    trig_p = pdir / "trigger" / ".update.trigger"
+    st_data = _safe_json_dict(st_p.read_text(encoding="utf-8", errors="replace")) if st_p.is_file() else {}
+    import importlib.util
+    js_rt = "deno" if shutil.which("deno") else ("node" if shutil.which("node") else "")
+    return {
+        "installed": bin_p.is_file(),
+        "binary_path": str(bin_p),
+        "status": str(st_data.get("status") or ("ready" if bin_p.is_file() else "not_installed")),
+        "current_version": str(st_data.get("current_version") or ""),
+        "latest_version": str(st_data.get("latest_version") or ""),
+        "sha256": str(st_data.get("sha256") or ""),
+        "gpg_key_installed": gpg_p.is_file(),
+        "gpg_verified": bool(st_data.get("gpg_verified")),
+        "gpg_note": str(st_data.get("gpg_note") or ("key configured" if gpg_p.is_file() else "key not configured")),
+        "error": str(st_data.get("error") or ""),
+        "checked_at": float(st_data.get("checked_at") or 0.0),
+        "trigger_pending": trig_p.exists(),
+        "js_runtime": js_rt,
+        "ytmusicapi_ready": importlib.util.find_spec("ytmusicapi") is not None,
+    }
+
+
+@router.get("/api/admin/ytdlp/status")
+def admin_get_ytdlp_status(_: dict = Depends(check_admin)) -> JSONResponse:
+    return JSONResponse({"ok": True, "status": _read_ytdlp_status(), "limits": get_ytdlp_limits()})
+
+
+@router.post("/api/admin/ytdlp/update")
+def admin_trigger_ytdlp_update(admin: dict = Depends(check_admin)) -> JSONResponse:
+    tdir = SCRIPT_DIR / "plugins" / "ytdlp" / "trigger"
+    if tdir.is_symlink():
+        raise HTTPException(status_code=500, detail="Unsafe symlink on trigger directory")
+    tdir.mkdir(parents=True, exist_ok=True)
+    trig_p = tdir / ".update.trigger"
+    if trig_p.exists():
+        return JSONResponse({"ok": True, "already_pending": True, "status": _read_ytdlp_status()})
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(trig_p), flags, 0o640)
+        os.close(fd)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to create update trigger: {exc}")
+    log_msg(f"Admin '{admin['username']}' requested yt-dlp update check", user=admin["username"])
+    return JSONResponse({"ok": True, "triggered": True, "status": _read_ytdlp_status()})
+
+
+@router.post("/api/admin/ytdlp/limits")
+def admin_save_ytdlp_limits(
+    max_video_mb: int = Form(...),
+    max_audio_mb: int = Form(...),
+    max_playlist_items: int = Form(...),
+    admin: dict = Depends(check_admin),
+) -> JSONResponse:
+    try:
+        limits = set_ytdlp_limits(
+            max_video_mb=int(max_video_mb),
+            max_audio_mb=int(max_audio_mb),
+            max_playlist_items=int(max_playlist_items),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(
+        f"Admin '{admin['username']}' updated yt-dlp limits: video={limits['max_video_mb']}MB, "
+        f"audio={limits['max_audio_mb']}MB, playlist_items={limits['max_playlist_items']}"
+    )
+    return JSONResponse({"ok": True, "limits": limits})
+
+
 @router.post("/api/admin/zip-limits")
 def admin_save_zip_limits(
     zip_part_max_mb: int = Form(...),
@@ -2124,13 +2216,14 @@ def provider_search(
     type: str = "track",
     limit: int = 20,
     storefront: str = "",
+    source: str = "",
     artist: str = "",
     album: str = "",
     title: str = "",
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     pname = (provider or "").strip().lower()
-    if pname not in ("yadal", "yamdl", "gamdl"):
+    if pname not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer"):
         raise HTTPException(status_code=400, detail="Unknown provider")
     a_clean = (artist or "").strip()[:120]
     al_clean = (album or "").strip()[:120]
@@ -2164,20 +2257,32 @@ def provider_search(
                 album=al_clean,
                 title=t_clean,
             )
+        elif pname == "ytdlp":
+            raw_results = prov.search(
+                q_clean,
+                user["username"],
+                search_type=stype,
+                limit=lim,
+                source=(source or "ytmusic").strip().lower(),
+            )
         else:
             raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim)
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
     except Exception as exc:
         log_msg(f"Search failed ({pname}): {exc}", level="WARN", user=user["username"])
+        err_s = str(exc).strip()
+        if "Bandcamp blocked" in err_s or "Fastly Client Challenge" in err_s or "bot challenge" in err_s.lower():
+            u_obj = get_user(user["username"]) or {}
+            with lang_context(u_obj.get("ui_lang") or None):
+                raise HTTPException(status_code=502, detail=tr("bandcamp_search_blocked"))
         raise HTTPException(status_code=502, detail=f"{pname} search failed")
 
-    allowed_hosts = _ALLOWED_SEARCH_HOSTS[pname]
     safe_results: list[dict] = []
     for item in raw_results:
         url = str(item.get("url") or "").strip()
         sp = urlsplit(url)
-        if sp.scheme != "https" or (sp.hostname or "").lower() not in allowed_hosts:
+        if sp.scheme != "https" or not is_host_allowed_for_provider(sp.hostname or "", pname):
             continue
         safe_results.append({
             "provider": pname,
@@ -2253,6 +2358,115 @@ def yamdl_proxy_save(proxy_url: str = Form(""), user: dict = Depends(check_auth)
         "proxy_blocked_by_policy": yamdl_mod.is_personal_proxy_blocked_by_policy(uname),
         "proxy_masked": yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else "",
     })
+
+
+@router.get("/api/providers/ytdlp/proxy")
+def ytdlp_proxy_get(user: dict = Depends(check_auth)) -> JSONResponse:
+    uname = user["username"]
+    eff_proxy = ytdlp_mod.get_user_proxy(uname)
+    return JSONResponse({
+        "ok": True,
+        "has_proxy": bool(eff_proxy),
+        "has_personal_proxy": ytdlp_mod.has_personal_proxy(uname),
+        "proxy_blocked_by_policy": ytdlp_mod.is_personal_proxy_blocked_by_policy(uname),
+        "proxy_masked": ytdlp_mod.mask_proxy_url(eff_proxy) if eff_proxy else "",
+    })
+
+
+@router.post("/api/providers/ytdlp/proxy")
+def ytdlp_proxy_save(proxy_url: str = Form(""), user: dict = Depends(check_auth)) -> JSONResponse:
+    uname = user["username"]
+    ok, res_or_err = ytdlp_mod.save_user_proxy(uname, proxy_url)
+    if not ok:
+        raise HTTPException(status_code=400, detail=res_or_err)
+    log_msg(f"Updated yt-dlp proxy ({'set: ' + res_or_err if res_or_err else 'cleared'})", user=uname)
+    eff_proxy = ytdlp_mod.get_user_proxy(uname)
+    return JSONResponse({
+        "ok": True,
+        "has_proxy": bool(eff_proxy),
+        "has_personal_proxy": ytdlp_mod.has_personal_proxy(uname),
+        "proxy_blocked_by_policy": ytdlp_mod.is_personal_proxy_blocked_by_policy(uname),
+        "proxy_masked": ytdlp_mod.mask_proxy_url(eff_proxy) if eff_proxy else "",
+    })
+
+
+@router.post("/api/providers/ytdlp/cookies")
+async def ytdlp_cookies_upload(
+    file: UploadFile = File(...),
+    service: str = Form("auto"),
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    svc_clean = (service or "auto").strip().lower()
+    if svc_clean not in ("auto", "bandcamp", "soundcloud", "youtube"):
+        raise HTTPException(status_code=400, detail="Invalid cookie service")
+    raw = await file.read(ytdlp_mod.MAX_COOKIES_BYTES + 1)
+    if len(raw) > ytdlp_mod.MAX_COOKIES_BYTES:
+        raise HTTPException(status_code=413, detail="cookies.txt exceeds 2 MB limit")
+    ok, msg = await run_in_threadpool(lambda: ytdlp_mod.save_user_cookies(user["username"], raw, service=svc_clean))
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    ck_sum = ytdlp_mod.get_cookies_summary(user["username"])
+    log_msg(f"Updated yt-dlp cookies.txt (service={svc_clean}, {msg})", user=user["username"])
+    return JSONResponse({
+        "ok": True,
+        "cookies_summary": ck_sum,
+        "has_cookies": any(v["present"] for v in ck_sum.values()),
+        "message": msg,
+    })
+
+
+@router.delete("/api/providers/ytdlp/cookies")
+def ytdlp_cookies_delete(service: str = "all", user: dict = Depends(check_auth)) -> JSONResponse:
+    svc_clean = (service or "all").strip().lower()
+    if svc_clean not in ("all", "bandcamp", "soundcloud", "youtube"):
+        raise HTTPException(status_code=400, detail="Invalid cookie service")
+    ytdlp_mod.clear_user_cookies(user["username"], service=svc_clean)
+    ck_sum = ytdlp_mod.get_cookies_summary(user["username"])
+    log_msg(f"Cleared yt-dlp cookies.txt (service={svc_clean})", user=user["username"])
+    return JSONResponse({
+        "ok": True,
+        "cookies_summary": ck_sum,
+        "has_cookies": any(v["present"] for v in ck_sum.values()),
+    })
+
+
+@router.post("/api/providers/deezer/auth")
+def deezer_auth_save(arl: str = Form(""), user: dict = Depends(check_auth)) -> JSONResponse:
+    ok, info_or_err = deezer_mod.save_user_arl(user["username"], arl)
+    if not ok:
+        raise HTTPException(status_code=400, detail=str(info_or_err))
+    if isinstance(info_or_err, dict) and info_or_err.get("cleared"):
+        log_msg("Cleared Deezer ARL cookie", user=user["username"])
+        return JSONResponse({"ok": True, "authenticated": False})
+    info = info_or_err if isinstance(info_or_err, dict) else {}
+    log_msg(f"Verified & saved Deezer ARL (country={info.get('country', '?')}, lossless={info.get('lossless')})", user=user["username"])
+    return JSONResponse({"ok": True, "authenticated": True, **info})
+
+
+@router.post("/api/providers/deezer/auth/verify")
+def deezer_auth_verify(user: dict = Depends(check_auth)) -> JSONResponse:
+    arl = deezer_mod.get_user_arl(user["username"])
+    ok, info_or_err = deezer_mod.verify_arl(arl)
+    if not ok:
+        return JSONResponse({"ok": False, "error": str(info_or_err)}, status_code=400)
+    return JSONResponse({"ok": True, **(info_or_err if isinstance(info_or_err, dict) else {})})
+
+
+@router.delete("/api/providers/deezer/auth")
+def deezer_auth_delete(user: dict = Depends(check_auth)) -> JSONResponse:
+    deezer_mod.clear_user_arl(user["username"])
+    log_msg("Deleted Deezer ARL cookie", user=user["username"])
+    return JSONResponse({"ok": True, "authenticated": False})
+
+
+@router.post("/api/providers/deezer/lossy-policy")
+def deezer_lossy_policy_save(policy: str = Form("yes"), user: dict = Depends(check_auth)) -> JSONResponse:
+    try:
+        saved = deezer_mod.set_user_lossy_policy(user["username"], policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(f"Updated Deezer lossy policy: {saved}", user=user["username"])
+    return JSONResponse({"ok": True, "policy": saved})
 
 
 @router.post("/api/providers/yamdl/lossy-policy")
@@ -2603,22 +2817,35 @@ def media_download(
     provider: str = Form("auto"),
     folder_name: str = Form(""),
     lossless_policy: str = Form("ask"),
+    media_mode: str = Form("audio"),
+    video_container: str = Form("mkv"),
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     normalized_url = normalize_media_input(url)
     if not normalized_url:
-        raise HTTPException(status_code=400, detail="Provide a valid TIDAL, Yandex Music, Apple Music URL, isrc:... or numeric TIDAL ID")
-    if target not in ("music", "various", "various_albums", "zip"):
+        raise HTTPException(status_code=400, detail="Provide a valid TIDAL, Yandex Music, Apple Music, YouTube, SoundCloud, or Bandcamp URL, isrc:... or numeric TIDAL ID")
+    if target not in ("music", "various", "various_albums", "zip", "direct"):
         raise HTTPException(status_code=400, detail="Unknown destination.")
     detected_prov = detect_provider_from_url_shared(normalized_url)
     chosen_prov = provider.strip().lower()
-    if chosen_prov not in ("yadal", "yamdl", "gamdl"):
+    if chosen_prov not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer"):
         chosen_prov = detected_prov or detect_provider_from_url(normalized_url)
     elif detected_prov and chosen_prov != detected_prov:
         raise HTTPException(
             status_code=400,
             detail=f"Selected provider '{chosen_prov}' does not match URL service '{detected_prov}'.",
         )
+    m_mode = (media_mode or "audio").strip().lower()
+    if m_mode not in ("audio", "video_separate", "video_remux"):
+        raise HTTPException(status_code=400, detail="Invalid media_mode")
+    v_cont = "mp4" if (video_container or "").strip().lower() == "mp4" else "mkv"
+    if m_mode == "audio" and target == "direct":
+        raise HTTPException(status_code=400, detail="Direct separate file destination is only for video mode")
+    if m_mode != "audio":
+        if chosen_prov != "ytdlp":
+            raise HTTPException(status_code=400, detail="Video download mode is supported only for yt-dlp")
+        if target not in ("zip", "direct"):
+            raise HTTPException(status_code=400, detail="Video downloads must use Destination = Download file(s) or Download ZIP")
     pol = (lossless_policy or "ask").strip().lower()
     if pol not in ("ask", "skip", "lossy"):
         pol = "ask"
@@ -2640,6 +2867,8 @@ def media_download(
             "lossless_policy": pol,
             "allow_lossy": (pol == "lossy"),
             "skip_non_lossless": (pol == "skip"),
+            "media_mode": m_mode,
+            "video_container": v_cont,
             "grant_user_id": ident.get("user_id") or "",
             "grant_auth_version": int(ident.get("auth_version") or 1),
         },
@@ -2676,7 +2905,7 @@ def unified_jobs_list(all: int = 0, limit: int = 30, user: dict = Depends(check_
         created_at = float(r.get("created_at") or 0.0)
         finished_at = float(r.get("finished_at") or 0.0)
         is_active = st in ("queued", "running", "ready", "downloading", "done_scan_failed", "awaiting_lossy_confirm")
-        is_recent = (now - (finished_at or created_at)) < (900 if payload.get("target") == "zip" else 1800)
+        is_recent = (now - (finished_at or created_at)) < (900 if payload.get("target") in ("zip", "direct") else 1800)
         if not (is_active or is_recent):
             continue
 
@@ -2820,9 +3049,11 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
     if not _JOB_ID_RE.match(jid):
         raise HTTPException(status_code=400, detail="Invalid job_id")
     want_del = (delete_files == 1)
+    rm_job_dir = ""
+    rm_prov = ""
     with db_tx() as conn:
         row = conn.execute(
-            "SELECT user_id, username, job_type, status, progress_stage, result_json FROM jobs_queue WHERE job_id=?",
+            "SELECT user_id, username, job_type, status, progress_stage, payload_json, result_json FROM jobs_queue WHERE job_id=?",
             (jid,),
         ).fetchone()
         if not row:
@@ -2851,6 +3082,8 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
         if st not in ("queued", "awaiting_lossy_confirm"):
             raise HTTPException(status_code=409, detail=f"Job is already '{st}'")
         if remove == 1 and st == "awaiting_lossy_confirm":
+            rm_job_dir = str(_safe_json_dict(row["result_json"]).get("job_dir") or "")
+            rm_prov = re.sub(r"[^a-z0-9_-]+", "", str(_safe_json_dict(row["payload_json"]).get("provider") or "").strip().lower())
             conn.execute("DELETE FROM jobs_queue WHERE job_id=?", (jid,))
         else:
             mark_job_cancel_requested(jid, conn=conn)
@@ -2859,6 +3092,10 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
                 (time.time(), jid),
             )
     if remove == 1 and st == "awaiting_lossy_confirm":
+        if rm_job_dir:
+            _safe_rmtree_job_dir(rm_job_dir)
+        if rm_prov:
+            _safe_rmtree_job_dir(str(ZIP_ROOT / rm_prov / jid))
         _safe_rmtree_job_dir(str(ZIP_ROOT / jid))
         return JSONResponse({"ok": True, "removed": True})
     return JSONResponse({"ok": True, "cancelling": False})
@@ -2919,7 +3156,7 @@ def tidal_jobs_list(user: dict = Depends(check_auth)) -> JSONResponse:
         res = _safe_json_dict(r.get("result_json"))
         st = r["status"]
         if st in ("queued", "running", "ready", "downloading", "done_scan_failed") or (
-            payload.get("target") == "zip" and (time.time() - float(r.get("created_at") or 0.0)) < 900
+            payload.get("target") in ("zip", "direct") and (time.time() - float(r.get("created_at") or 0.0)) < 900
         ):
             out.append({
                 "job_id": r["job_id"],
@@ -3248,9 +3485,24 @@ def tidal_zip(job_id: str, part: int = 1, ticket: str = "", request: Request = N
         finally:
             _mark_zip_part_state(job_id, part_num, completed=completed)
 
+    media_types = {
+        ".zip": "application/zip",
+        ".mkv": "video/x-matroska",
+        ".mp4": "video/mp4",
+        ".m4v": "video/x-m4v",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+        ".m4a": "audio/mp4",
+        ".mp3": "audio/mpeg",
+        ".opus": "audio/opus",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+        ".wav": "audio/wav",
+    }
+    eff_media_type = media_types.get(zip_path.suffix.lower(), "application/octet-stream")
     return StreamingResponse(
         _iter_zip(),
-        media_type="application/zip",
+        media_type=eff_media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(zip_filename)}',
             "Content-Length": str(file_size),
@@ -3327,6 +3579,8 @@ def admin_overview(admin: dict = Depends(check_admin)) -> JSONResponse:
         "playlist_limits": get_global_playlist_limits(),
         "playlist_schedule": None if is_downloaders_only() else get_playlist_schedule_status(),
         "zip_limits": get_server_zip_limits(),
+        "ytdlp_status": _read_ytdlp_status(),
+        "ytdlp_limits": get_ytdlp_limits(),
         "jobs_retention": get_jobs_retention_settings(),
         "dedup_settings": get_dedup_settings(probe_fs=True, force_probe=False),
         "yamdl_allow_private_proxy": yamdl_mod.is_private_proxy_allowed(),
@@ -3991,6 +4245,10 @@ _ALLOWED_DOC_FILES: dict[str, dict] = {
     "SECURITY.md": {"candidates": ("SECURITY.md",), "kind": "md", "title_en": "Security Policy (SECURITY.md)", "title_ru": "Политика безопасности (SECURITY.md)"},
     "docs/DOCUMENTATION_EN.md": {"candidates": ("docs/DOCUMENTATION_EN.md",), "kind": "md", "title_en": "Technical Docs (EN)", "title_ru": "Техническая документация (EN)"},
     "docs/DOCUMENTATION_RU.md": {"candidates": ("docs/DOCUMENTATION_RU.md",), "kind": "md", "title_en": "Technical Docs (RU)", "title_ru": "Техническая документация (RU)"},
+    "docs/COOKIES_GUIDE_EN.md": {"candidates": ("docs/COOKIES_GUIDE_EN.md",), "kind": "md", "title_en": "How to Export cookies.txt", "title_ru": "Как получить cookies.txt (EN)"},
+    "docs/COOKIES_GUIDE_RU.md": {"candidates": ("docs/COOKIES_GUIDE_RU.md",), "kind": "md", "title_en": "How to Export cookies.txt (RU)", "title_ru": "Как получить cookies.txt"},
+    "docs/DEEZER_ARL_EN.md": {"candidates": ("docs/DEEZER_ARL_EN.md",), "kind": "md", "title_en": "How to Get Deezer ARL", "title_ru": "Как получить Deezer ARL (EN)"},
+    "docs/DEEZER_ARL_RU.md": {"candidates": ("docs/DEEZER_ARL_RU.md",), "kind": "md", "title_en": "How to Get Deezer ARL (RU)", "title_ru": "Как получить Deezer ARL"},
     "LICENSE": {"candidates": ("LICENSE",), "kind": "text", "title_en": "License (LICENSE)", "title_ru": "Лицензия (LICENSE)"},
     "licenses/yadal.txt": {"candidates": ("licenses/yadal.txt", "LICENSE-yadal-GPL3.txt"), "kind": "text", "title_en": "yadal License (GPL-3.0)", "title_ru": "Лицензия yadal (GPL-3.0)"},
     "LICENSE-yadal-GPL3.txt": {"candidates": ("LICENSE-yadal-GPL3.txt", "licenses/yadal.txt"), "kind": "text", "title_en": "yadal License (GPL-3.0)", "title_ru": "Лицензия yadal (GPL-3.0)"},

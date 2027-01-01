@@ -21,6 +21,10 @@ Daily Discovery is a self-hosted Discover Weekly / Release Radar alternative for
 |---|---|---|---|
 | `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | `v3.0.0` (`schema_version = 3`) | Web portal, SQLite, workers, rotator, prefetcher, providers, `install.sh` |
 | `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `releases/latest` (`v1.3.2` at `v3.0.0`, `PLUGIN_API_VERSION = 1`) | Optional native in-memory Yandex Music plugin without `--token` in `/proc/<pid>/cmdline` |
+| `yadal` | `/opt/daily_discovery/plugins/yadal/yadal` | Pinned rev `683d16b6` | Standalone TIDAL binary |
+| `yamdl` | `/opt/daily_discovery/plugins/yamdl/yamdl` | GitHub releases | Standalone Yandex Music CLI binary |
+| `yt-dlp` | `/opt/daily_discovery/plugins/ytdlp/yt-dlp` | `plugins/ytdlp/update_ytdlp.sh` | Standalone binary with weekly root timer + GPG check |
+| `streamrip` (Deezer) | `/opt/daily_discovery/plugins/streamrip/venv/` | Isolated mini-venv | Python < 3.14 CLI runner |
 
 ### 1.2 Libraries & External Binaries
 - **Python `>= 3.10`** (`requirements.txt`):
@@ -30,7 +34,7 @@ Daily Discovery is a self-hosted Discover Weekly / Release Radar alternative for
   - `cryptography>=44.0.0` — `Fernet` + `HKDF-SHA256` per-user encryption of tokens, proxies, and sessions.
   - `yandex-music[crypto]>=3.2.0` — Yandex Music API, Device Flow OAuth, search, likes, and in-memory `encraw` stream decryption.
   - Python stdlib: `sqlite3` (WAL + Backup API), `hashlib.scrypt`, `fcntl.flock`, `pty`/`select`, `zipfile` (`ZIP_STORED`), `urllib.request`, `subprocess`.
-- **Optional venv package:** `gamdl[widevine]>=5,<6` (Apple Music).
+- **Optional packages:** `gamdl[widevine]>=5,<6` and `ytmusicapi>=1.12.0` in main venv; `streamrip>=2.1,<3` in isolated mini-venv `plugins/streamrip/venv/`.
 - **System binaries & services:**
   - `ffprobe` & `ffmpeg` — mandatory stream verification (+ 0.25 s `ffmpeg -xerror` decode test) and lossless remux/tagging/cover art (`-c copy`).
   - `yadal` (`/usr/local/bin/yadal`, Rust, pinned commit `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`) — TIDAL downloader (installed/updated from `yadal-*` tags in `install.sh`, never colliding with `v3.*` app tags).
@@ -499,7 +503,7 @@ Every downloaded file across all providers passes `verify_audio_file()` (`ffprob
 - **Cancellation & Job File Deletion:** `SIGTERM` to process group (`killpg`), 2.5 s grace period, then `SIGKILL`. Cancel checks full `count_job_files(job_id) > 0` (covering resumed attempts). Deletion uses parent `dir_fd` (`O_DIRECTORY|O_NOFOLLOW`) + `os.unlink(..., dir_fd=p_fd)` verifying `(dev_id, inode, size_bytes, mtime_ns, sha256_prefix)`. Conflicted/error rows stay in `job_files` and API/UI report `{deleted, missing, conflict, io_error, skipped}`.
 
 ### 5.5 Multipart ZIP Archives
-- Packed with `ZIP_STORED` into parts <= `ZIP_PART_MAX_MB` (1800 MB).
+- Packed with `ZIP_STORED` into parts <= `ZIP_PART_MAX_MB` (1800 MB), **except** single-track/single-video downloads across all providers (when `_is_single_item_url()` matches and 1 media file is produced, or `target="direct"` for `video_separate`), which are streamed directly as `.flac`/`.m4a`/`.mp3`/`.opus`/`.mkv`/`.mp4` without `.zip` wrapping. Albums, playlists, and multi-track sets always use multipart ZIP.
 - Enforces `zip_max_job_mb`, `zip_max_files_per_job`, `zip_total_budget_mb`, and `zip_min_free_mb` (disk reserve also enforced on direct downloads) pre-start, via 3 s watchdog thread, and per file.
 - `POST /api/tidal/zip/{job_id}/prepare-cookie?part=N` mints a **fresh** single-download ticket inside an `HttpOnly; SameSite=Strict` cookie scoped to `{prefix}/api/tidal/zip/{job_id}` (`Secure` on HTTPS). Raw `download_ticket` is omitted from JSON (UI uses `has_zip`).
 - Parallel downloads of the same part are rejected (`in_flight`, `HTTP 409`). On completion (`sent == file_size`), `ticket` is cleared and part TTL drops to 120 s.
@@ -628,6 +632,11 @@ The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 respon
 | `GAMDL_MAX_AUTH_STATE_KB` | `512` | Max `apple-auth.json` upload/state size in KB (`64..4096`) |
 | `GAMDL_CONCURRENT_DOWNLOADS` | `1` | Concurrency cap for `gamdl` |
 | `GAMDL_DELAY_MIN_SEC` / `MAX_SEC` | `2.0` / `6.0` | Inter-track pause for Apple Music |
+| `YTDLP_BIN` | `.../plugins/ytdlp/yt-dlp` | Standalone yt-dlp binary path |
+| `YTDLP_MAX_VIDEO_MB` / `AUDIO_MB` | `2000` / `200` | Global max video / audio size limits |
+| `YTDLP_MAX_PLAYLIST_ITEMS` | `50` | Max playlist items per yt-dlp job |
+| `DEEZER_RIP_BIN` | `.../plugins/streamrip/venv/bin/rip` | streamrip binary path in mini-venv |
+| `DEEZER_TIMEOUT_SEC` / `URL_TIMEOUT_SEC` | `180` / `1800` | Deezer track and collection timeouts |
 | `MAX_DOWNLOADS_PER_RUN` / `YADAL_MAX_FAILURES` | `20` / `3` | Download cap & circuit breaker threshold |
 
 </details>
@@ -682,6 +691,14 @@ Browser authentication uses opaque server-side `HttpOnly; SameSite=Strict` cooki
 | `/api/providers/gamdl/auth/pair/start` | `POST` | Authed | Generates single-use pairing command (10 min) |
 | `/api/providers/gamdl/auth/import` | `POST` | Token/Session | token reserved before multipart parsing |
 | `/api/providers/gamdl/auth/verify` | `POST` | Authed | Verifies saved session & subscription |
+| `/api/providers/deezer/auth` | `POST/DELETE` | Authed | Save, verify, or clear Deezer ARL cookie |
+| `/api/providers/deezer/auth/verify` | `POST` | Authed | Verifies saved Deezer ARL session |
+| `/api/providers/deezer/lossy-policy` | `POST` | Authed | Quality fallback policy (`yes`/`no`) |
+| `/api/providers/ytdlp/cookies` | `POST/DELETE` | Authed | Upload or clear cookies.txt (`auto`/`bandcamp`/`soundcloud`/`youtube`) |
+| `/api/providers/ytdlp/proxy` | `GET/POST` | Authed | Encrypted per-user proxy with SSRF check |
+| `/api/admin/ytdlp/status` | `GET` | Admin | Updater status, SHA-256, GPG, JS runtime, limits |
+| `/api/admin/ytdlp/update` | `POST` | Admin | Safely requests update via systemd.path trigger |
+| `/api/admin/ytdlp/limits` | `POST` | Admin | Configures global video/audio/playlist limits |
 | `/api/lb/warmup/{start,upload,jobs}` | `POST/GET` | User (`full`) | History warm-up (text, file <= 5 MB, list) |
 | `/api/lb/warmup/favorites/{src}[/start]` | `GET/POST` | User (`full`) | Preview/import favorites (`navidrome`/`yadal`/`yamdl`) |
 | `/api/lb/warmup/jobs/{id}/cancel` | `POST` | User (`full`) | Atomic warm-up cancel |

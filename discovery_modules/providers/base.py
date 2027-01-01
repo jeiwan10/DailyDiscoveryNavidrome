@@ -19,12 +19,19 @@ from urllib.parse import urlsplit
 from discovery_modules.logger import log_msg
 
 AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wave", ".alac", ".aiff", ".aif", ".ape", ".wv", ".tta", ".wma", ".mka", ".dsf", ".dff"}
+VIDEO_EXTS = {".mkv", ".mp4", ".webm", ".mov", ".m4v"}
 MEDIA_FILE_MODE = 0o644
 
 PROVIDER_ALLOWED_HOSTS: dict[str, set[str]] = {
     "yadal": {"tidal.com", "listen.tidal.com"},
     "yamdl": {"music.yandex.ru", "music.yandex.com", "music.yandex.by", "music.yandex.kz"},
     "gamdl": {"music.apple.com", "classical.music.apple.com"},
+    "ytdlp": {
+        "music.youtube.com", "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
+        "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com",
+        "bandcamp.com",
+    },
+    "deezer": {"deezer.com", "www.deezer.com"},
 }
 
 _SAFE_SUBPROCESS_ENV_KEYS = (
@@ -82,6 +89,17 @@ def has_unsafe_url_chars(raw: str) -> bool:
     return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw)
 
 
+def is_host_allowed_for_provider(host: str, pname: str) -> bool:
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if h in PROVIDER_ALLOWED_HOSTS.get(pname, set()):
+        return True
+    if pname == "ytdlp" and h.endswith(".bandcamp.com") and len(h) > len(".bandcamp.com"):
+        return True
+    return False
+
+
 def detect_provider_from_url_shared(url: str) -> str | None:
     val = (url or "").strip()
     if not val or has_unsafe_url_chars(val):
@@ -92,8 +110,8 @@ def detect_provider_from_url_shared(url: str) -> str | None:
     if sp.scheme.lower() != "https":
         return None
     host = (sp.hostname or "").lower()
-    for pname, hosts in PROVIDER_ALLOWED_HOSTS.items():
-        if host in hosts:
+    for pname in PROVIDER_ALLOWED_HOSTS:
+        if is_host_allowed_for_provider(host, pname):
             return pname
     return None
 
@@ -118,7 +136,7 @@ def normalize_media_url_shared(raw: str) -> str | None:
     except ValueError:
         return None
     host = (sp.hostname or "").lower()
-    if any(host in hosts for hosts in PROVIDER_ALLOWED_HOSTS.values()):
+    if any(is_host_allowed_for_provider(host, pname) for pname in PROVIDER_ALLOWED_HOSTS):
         return val
     return None
 
@@ -431,6 +449,54 @@ def run_cancellable_media_cmd(
     t_out.join(timeout=2)
     t_err.join(timeout=2)
     return rc, b"".join(out_chunks).decode("utf-8", errors="replace"), cancelled
+
+
+def verify_video_file(
+    path: Path,
+    *,
+    require_probe: bool = True,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Verifies downloaded video container has a valid video stream via ffprobe (zero transcode)."""
+    try:
+        if not path.is_file() or path.is_symlink() or path.suffix.lower() not in VIDEO_EXTS or path.stat().st_size <= 0:
+            return False, "invalid_video_file"
+    except OSError:
+        return False, "stat_error"
+    if shutil.which("ffprobe") is None:
+        if require_probe:
+            return False, "ffprobe_missing"
+        return True, "unprobed_ffprobe_missing"
+    try:
+        rc, stdout_txt, cancelled = run_cancellable_media_cmd(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,width,height",
+                "-of", "json",
+                str(path),
+            ],
+            timeout=20,
+            cancel_event=cancel_event,
+        )
+        if cancelled:
+            return False, "cancelled"
+        if rc != 0 or not stdout_txt.strip():
+            return False, "ffprobe_failed"
+        info = json.loads(stdout_txt)
+        streams = info.get("streams") or []
+        if not streams or not isinstance(streams[0], dict):
+            return False, "no_video_stream"
+        st0 = streams[0]
+        codec = str(st0.get("codec_name") or "").strip().lower()
+        w = int(st0.get("width") or 0)
+        h = int(st0.get("height") or 0)
+        if not codec or w <= 0 or h <= 0:
+            return False, "invalid_video_params"
+        return True, f"{codec}:{w}x{h}"
+    except Exception as exc:
+        return False, f"probe_exc:{type(exc).__name__}"
 
 
 def verify_audio_file(

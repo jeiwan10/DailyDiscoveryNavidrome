@@ -4,3 +4,4 @@ uvicorn>=0.34.0
 python-multipart>=0.0.21
 cryptography>=44.0.0
 yandex-music[crypto]>=3.2.0
+ytmusicapi>=1.12.0

@@ -37,9 +37,9 @@ BOOTSTRAPPED_FROM_GIT=0
 REPO_URL="https://github.com/jeiwan10/DailyDiscoveryNavidrome"
 YAMDL_NATIVE_REPO_URL="https://github.com/jeiwan10/DailyDiscoveryNavidrome-yamdl-native"
 YADAL_PINNED_REV="683d16b6bd88c45bc3493411ee384a6fc9ea8b72"
-YADAL_BIN_SELECTED="/usr/local/bin/yadal"
+YADAL_BIN_SELECTED="$APP_DIR/plugins/yadal/yadal"
 YADAL_INSTALL_SOURCE="repo_jeiwan10"
-YAMDL_BIN_SELECTED="/usr/local/bin/yamdl"
+YAMDL_BIN_SELECTED="$APP_DIR/plugins/yamdl/yamdl"
 GAMDL_ENABLED_VAL="0"
 YADAL_BUILT_BY_SCRIPT=0
 INSTALLED_RUSTUP=0
@@ -268,6 +268,8 @@ _is_allowed_env_key() {
     YAMDL_BATCH_PAUSE_MAX_SEC|GAMDL_BIN|GAMDL_ENABLED|GAMDL_STOREFRONT|GAMDL_CODEC_PRIORITY|\
     GAMDL_DRM_FALLBACK|GAMDL_PLAYREADY_DEVICE|GAMDL_CONCURRENT_DOWNLOADS|GAMDL_URL_TIMEOUT_SEC|GAMDL_MAX_AUTH_STATE_KB|\
     GAMDL_DELAY_MIN_SEC|GAMDL_DELAY_MAX_SEC|ZIP_PART_MAX_MB|ZIP_MAX_MB|ZIP_MAX_JOB_MB|ZIP_MAX_FILES_PER_JOB|ZIP_TOTAL_BUDGET_MB|ZIP_MIN_FREE_MB|ZIP_ALLOW_QUERY_TICKET|\
+    YTDLP_BIN|YTDLP_MAX_VIDEO_MB|YTDLP_MAX_AUDIO_MB|YTDLP_MAX_PLAYLIST_ITEMS|YTDLP_TIMEOUT_SEC|YTDLP_URL_TIMEOUT_SEC|\
+    DEEZER_RIP_BIN|DEEZER_TIMEOUT_SEC|DEEZER_URL_TIMEOUT_SEC|\
     PROVIDER_PRIORITY|APPLE_ISRC_CACHE_TTL_DAYS|MAX_DOWNLOADS_PER_RUN|YADAL_MAX_FAILURES|MAX_RUN_MINUTES|\
     DRY_RUN_DOWNLOAD|TOTAL_TRACKS|MAX_PER_ARTIST|RETENTION_DAYS|CRON_SLEEP_MAX_SEC|\
     MUSIC_ROOT|DISCOVERY_DIR|VARIOUS_DIR|VARIOUS_ALBUMS_DIR|\
@@ -396,17 +398,40 @@ PY
 }
 
 apply_app_permissions() {
-  mkdir -p "$STATE_DIR/users" "$LOGS_DIR" "$APP_DIR/plugins/yamdl-native" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
+  mkdir -p "$STATE_DIR/users" "$LOGS_DIR" "$APP_DIR/plugins/yamdl-native" "$APP_DIR/plugins/yadal" "$APP_DIR/plugins/yamdl" "$APP_DIR/plugins/ytdlp/trigger" "$APP_DIR/plugins/streamrip" "$APP_DIR/config/yadal/.cache" "$APP_DIR/config_single/yadal" "$APP_DIR/config_album/yadal"
   touch "$APP_LOG_FILE" "$INSTALL_LOG_FILE"
 
   # Least-privilege permissions: root:<SVC_GROUP> owns code & static assets (0750 dirs / 0640 files)
   chown -R root:"$SVC_GROUP" "$APP_DIR"
-  find "$APP_DIR" -maxdepth 4 -path "$APP_DIR/venv" -prune -o -type d -exec chmod 0750 {} + 2>/dev/null || true
-  find "$APP_DIR" -maxdepth 4 -path "$APP_DIR/venv" -prune -o -type f -exec chmod 0640 {} + 2>/dev/null || true
+  find "$APP_DIR" -maxdepth 4 \( -path "$APP_DIR/venv" -o -path "$APP_DIR/plugins/streamrip/venv" \) -prune -o -type d -exec chmod 0750 {} + 2>/dev/null || true
+  find "$APP_DIR" -maxdepth 4 \( -path "$APP_DIR/venv" -o -path "$APP_DIR/plugins/streamrip/venv" \) -prune -o -type f -exec chmod 0640 {} + 2>/dev/null || true
 
   for py_entry in daily_discovery.py mb_prefetch.py web_panel.py; do
     [[ -f "$APP_DIR/$py_entry" ]] && chmod 0750 "$APP_DIR/$py_entry"
   done
+  for pbin in "$APP_DIR/plugins/yadal/yadal" "$APP_DIR/plugins/yamdl/yamdl" "$APP_DIR/plugins/ytdlp/yt-dlp"; do
+    if [[ -f "$pbin" ]]; then
+      chown root:"$SVC_GROUP" "$pbin"
+      chmod 0750 "$pbin"
+    fi
+  done
+  if [[ -f "$APP_DIR/plugins/ytdlp/update_ytdlp.sh" ]]; then
+    chown root:root "$APP_DIR/plugins/ytdlp/update_ytdlp.sh"
+    chmod 0700 "$APP_DIR/plugins/ytdlp/update_ytdlp.sh"
+  fi
+  if [[ -f "$APP_DIR/plugins/ytdlp/ytdlp.gpg" ]]; then
+    chown root:root "$APP_DIR/plugins/ytdlp/ytdlp.gpg"
+    chmod 0644 "$APP_DIR/plugins/ytdlp/ytdlp.gpg"
+  fi
+  if [[ -d "$APP_DIR/plugins/ytdlp/trigger" ]]; then
+    chown "$SVC_USER:$SVC_GROUP" "$APP_DIR/plugins/ytdlp/trigger"
+    chmod 0750 "$APP_DIR/plugins/ytdlp/trigger"
+  fi
+  if [[ -d "$APP_DIR/plugins/streamrip/venv" ]]; then
+    chown -R root:"$SVC_GROUP" "$APP_DIR/plugins/streamrip/venv"
+    chmod -R u+rwX,g+rX,g-w,o-rwx "$APP_DIR/plugins/streamrip/venv"
+    [[ -d "$APP_DIR/plugins/streamrip/venv/bin" ]] && find "$APP_DIR/plugins/streamrip/venv/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
+  fi
   if [[ -f "$APP_DIR/install.sh" ]]; then
     chown root:root "$APP_DIR/install.sh"
     chmod 0700 "$APP_DIR/install.sh"
@@ -570,7 +595,7 @@ create_snapshot_backup() {
   mkdir -p "$stage_dir/app" "$stage_dir/systemd"
 
   local -a ps=()
-  tar -C "$APP_DIR"     --exclude='./venv'     --exclude='./logs/*.gz'     --exclude='./state/daily_discovery.db*'     --exclude='./state/dailydiscoveryjobs'     --exclude='./state/dailydiscoveryjobs/*'     -cf - . | tar -C "$stage_dir/app" -xf -
+  tar -C "$APP_DIR"     --exclude='./venv'     --exclude='./logs/*.gz'     --exclude='./state/daily_discovery.db*'     --exclude='./state/dailydiscoveryjobs'     --exclude='./state/dailydiscoveryjobs/*'     --exclude='./state/yadal_jobs'     --exclude='./state/yadal_jobs/*'     -cf - . | tar -C "$stage_dir/app" -xf -
   ps=("${PIPESTATUS[@]}")
   if [[ "${ps[0]:-1}" -ne 0 || "${ps[1]:-1}" -ne 0 ]]; then
     err "$(t 'Failed to copy application files into backup staging!' 'Ошибка копирования файлов приложения в staging бэкапа!')"
@@ -1305,13 +1330,23 @@ else:
         pass
 PY
 
-  for b in "${YADAL_BIN:-/usr/local/bin/yadal}" "${YAMDL_BIN:-/usr/local/bin/yamdl}" "${APP_DIR}/venv/bin/gamdl" "ffmpeg" "ffprobe"; do
+  for b in "${YADAL_BIN:-${APP_DIR}/plugins/yadal/yadal}" "${YAMDL_BIN:-${APP_DIR}/plugins/yamdl/yamdl}" "${APP_DIR}/venv/bin/gamdl" "${APP_DIR}/plugins/ytdlp/yt-dlp" "${APP_DIR}/plugins/streamrip/venv/bin/rip" "ffmpeg" "ffprobe" "gpg"; do
     if [[ -x "$b" ]] || command -v "$b" >/dev/null 2>&1; then
       echo "Binary ok: $b"
     else
       echo "Binary missing: $b"
     fi
   done
+  if command -v deno >/dev/null 2>&1; then
+    echo "JS runtime (deno): $(deno --version 2>/dev/null | head -n1 || echo ok)"
+  elif command -v node >/dev/null 2>&1; then
+    echo "JS runtime (node): $(node --version 2>/dev/null | head -n1 || echo ok)"
+  else
+    echo "JS runtime: missing (YouTube via yt-dlp requires deno >= 2.3 or node >= 20)"
+  fi
+  echo "yt-dlp GPG key: $([[ -f "${APP_DIR}/plugins/ytdlp/ytdlp.gpg" ]] && echo present || echo missing)"
+  echo "discovery-ytdlp-update.timer: $(systemctl is-active discovery-ytdlp-update.timer 2>/dev/null || echo inactive)"
+  echo "discovery-ytdlp-update.path: $(systemctl is-active discovery-ytdlp-update.path 2>/dev/null || echo inactive)" 
   echo "Maintenance lock: ${DD_MAINT_LOCK:-/var/lock/daily_discovery_maint.lock}"
   if [[ -x "${APP_DIR}/venv/bin/python" ]]; then
     PYTHONPATH="${APP_DIR}" "${APP_DIR}/venv/bin/python" -c "from discovery_modules.storage import probe_music_reflink_support; print('reflink_probe:', probe_music_reflink_support(force=False))" 2>/dev/null || true
@@ -1411,9 +1446,9 @@ run_remove() {
   echo
   ask_yn "Confirm removal? / Подтвердить удаление?" "n" || { warn "Cancelled / Отменено."; exit 0; }
 
-  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
-  systemctl disable discovery-web.service discovery-mb-prefetch.timer 2>/dev/null || true
-  rm -f /etc/systemd/system/discovery-web.service /etc/systemd/system/discovery-mb-prefetch.service /etc/systemd/system/discovery-mb-prefetch.timer /etc/logrotate.d/daily-discovery
+  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service discovery-ytdlp-update.timer discovery-ytdlp-update.path discovery-ytdlp-update.service discovery-ytdlp-trigger.service 2>/dev/null || true
+  systemctl disable discovery-web.service discovery-mb-prefetch.timer discovery-ytdlp-update.timer discovery-ytdlp-update.path 2>/dev/null || true
+  rm -f /etc/systemd/system/discovery-web.service /etc/systemd/system/discovery-mb-prefetch.service /etc/systemd/system/discovery-mb-prefetch.timer /etc/systemd/system/discovery-ytdlp-update.service /etc/systemd/system/discovery-ytdlp-update.timer /etc/systemd/system/discovery-ytdlp-update.path /etc/systemd/system/discovery-ytdlp-trigger.service /etc/logrotate.d/daily-discovery
   systemctl daemon-reload
   remove_project_cron_for_user "$target_user" || true
   rm -rf "$APP_DIR" /tmp/daily_discovery.lock
@@ -2247,15 +2282,17 @@ acquire_yadal_binary() {
           fi
         fi
         if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
-          install -m 0755 "$tmp_bin" /usr/local/bin/yadal; rm -rf "$tmp_dir"
-          YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="repo_jeiwan10"; export YADAL_RELEASE_TAG="$y_tag"; ok "Installed yadal ($y_tag, $pkg_arch)"; return 0
+          mkdir -p "$APP_DIR/plugins/yadal"
+          install -m 0750 -o root -g "$SVC_GROUP" "$tmp_bin" "$APP_DIR/plugins/yadal/yadal"; rm -rf "$tmp_dir"
+          YADAL_BIN_SELECTED="$APP_DIR/plugins/yadal/yadal"; YADAL_INSTALL_SOURCE="repo_jeiwan10"; export YADAL_RELEASE_TAG="$y_tag"; ok "Installed yadal ($y_tag, $pkg_arch)"; return 0
         fi
         rm -rf "$tmp_dir"; warn "Failed to download yadal from ${y_arch_url}" ;;
       2) REPO_URL="$(normalize_dir_path "$(ask "$(t 'Repository URL' 'URL репозитория')" "$REPO_URL")")" ;;
       3)
         local p; p="$(ask_file "$(t 'Path to yadal binary' 'Путь к бинарнику yadal')" "")"
         if [[ -x "$p" ]]; then
-          install -m 0755 "$p" /usr/local/bin/yadal; YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="manual_path"; ok "Installed yadal from $p"; return 0
+          mkdir -p "$APP_DIR/plugins/yadal"
+          install -m 0750 -o root -g "$SVC_GROUP" "$p" "$APP_DIR/plugins/yadal/yadal"; YADAL_BIN_SELECTED="$APP_DIR/plugins/yadal/yadal"; YADAL_INSTALL_SOURCE="manual_path"; ok "Installed yadal from $p"; return 0
         else warn "File not found or not executable: $p"; fi ;;
       4)
         case "$PKG_MGR" in
@@ -2269,8 +2306,9 @@ acquire_yadal_binary() {
           export PATH="$HOME/.cargo/bin:$PATH"
         fi
         cargo_install_yadal_ref "$YADAL_PINNED_REV" 0
-        install -m 0755 "$(command -v yadal)" /usr/local/bin/yadal
-        YADAL_BIN_SELECTED="/usr/local/bin/yadal"; YADAL_INSTALL_SOURCE="source_codeberg"; YADAL_BUILT_BY_SCRIPT=1; return 0 ;;
+        mkdir -p "$APP_DIR/plugins/yadal"
+        install -m 0750 -o root -g "$SVC_GROUP" "$(command -v yadal)" "$APP_DIR/plugins/yadal/yadal"
+        YADAL_BIN_SELECTED="$APP_DIR/plugins/yadal/yadal"; YADAL_INSTALL_SOURCE="source_codeberg"; YADAL_BUILT_BY_SCRIPT=1; return 0 ;;
       5) [[ ! -x "$YADAL_BIN_SELECTED" ]] && YADAL_BIN_SELECTED=""; return 0 ;;
     esac
   done
@@ -2452,14 +2490,211 @@ else:
 PY
 )"
     if [[ -n "$yb" && -f "$yb" ]]; then
-      install -m 0755 "$yb" /usr/local/bin/yamdl
-      YAMDL_BIN_SELECTED="/usr/local/bin/yamdl"
+      mkdir -p "$APP_DIR/plugins/yamdl"
+      install -m 0750 -o root -g "$SVC_GROUP" "$yb" "$APP_DIR/plugins/yamdl/yamdl"
+      YAMDL_BIN_SELECTED="$APP_DIR/plugins/yamdl/yamdl"
       export YAMDL_RELEASE_TAG="$latest_tag"
       if ! command -v ffprobe >/dev/null 2>&1 && [[ "$PKG_MGR" == "apt" ]]; then apt-get install -y ffmpeg || true; fi
       ok "Installed yamdl (${latest_tag})"
     else warn "Extracted yamdl is not a valid Linux ELF binary"; fi
   fi
   rm -rf "$tmp_dir"
+}
+
+check_ytdlp_js_runtime() {
+  if command -v deno >/dev/null 2>&1; then
+    local d_ver
+    d_ver="$(deno --version 2>/dev/null | awk 'NR==1{print $2}' || true)"
+    ok "$(t "JS runtime deno (${d_ver}) detected for yt-dlp" "Обнаружен JS-рантайм deno (${d_ver}) для yt-dlp")"
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    local n_ver n_maj
+    n_ver="$(node --version 2>/dev/null | head -n1 || true)"
+    n_maj="$(printf '%s' "$n_ver" | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
+    if [[ "$n_maj" =~ ^[0-9]+$ ]] && (( n_maj >= 20 )); then
+      ok "$(t "JS runtime node (${n_ver}) detected for yt-dlp (--js-runtimes node)" "Обнаружен JS-рантайм node (${n_ver}) для yt-dlp (--js-runtimes node)")"
+      return 0
+    fi
+    warn "$(t "Node.js ${n_ver} is < 20; YouTube EJS in yt-dlp requires node >= 20 or deno >= 2.3." "Node.js ${n_ver} < 20; для YouTube EJS в yt-dlp нужен node >= 20 или deno >= 2.3.")"
+  else
+    warn "$(t "Neither deno (>= 2.3) nor node (>= 20) found; YouTube downloads via yt-dlp require a JS runtime." "Не найден ни deno (>= 2.3), ни node (>= 20); для YouTube в yt-dlp нужен JS-рантайм.")"
+  fi
+  if ask_yn "$(t 'Attempt to install nodejs via system package manager now?' 'Попытаться установить nodejs через пакетный менеджер сейчас?')" "n"; then
+    case "$PKG_MGR" in
+      apt) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs || true ;;
+      dnf) dnf install -y nodejs || true ;;
+      pacman) pacman -Sy --noconfirm --needed nodejs || true ;;
+    esac
+  fi
+}
+
+pin_ytdlp_gpg_key() {
+  local gpg_dst="${APP_DIR}/plugins/ytdlp/ytdlp.gpg"
+  [[ -f "$gpg_dst" ]] && return 0
+  if ! command -v gpg >/dev/null 2>&1; then
+    if ask_yn "$(t 'Install gnupg (gpg) to verify yt-dlp release signatures (SHA2-256SUMS.sig)?' 'Установить gnupg (gpg) для криптографической проверки подписей yt-dlp (SHA2-256SUMS.sig)?')" "y"; then
+      case "$PKG_MGR" in
+        apt) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y gnupg || true ;;
+        dnf) dnf install -y gnupg2 || true ;;
+        pacman) pacman -Sy --noconfirm --needed gnupg || true ;;
+      esac
+    fi
+  fi
+  command -v gpg >/dev/null 2>&1 || { warn "$(t 'gpg unavailable; yt-dlp updater will verify SHA2-256SUMS only.' 'gpg недоступен; обновлятор yt-dlp будет проверять только SHA2-256SUMS.')"; return 0; }
+  local tmp_k tmp_gh
+  tmp_k="$(mktemp)"
+  tmp_gh="$(mktemp -d)"
+  chmod 0700 "$tmp_gh"
+  if curl --proto '=https' --tlsv1.2 -fsSL --max-time 20 "https://github.com/yt-dlp/yt-dlp/raw/master/public.key" -o "$tmp_k" && [[ -s "$tmp_k" ]]; then
+    echo
+    GNUPGHOME="$tmp_gh" gpg --show-keys --with-fingerprint "$tmp_k" 2>/dev/null || true
+    if ask_yn "$(t 'Pin this official yt-dlp GPG signing key to plugins/ytdlp/ytdlp.gpg?' 'Закрепить этот официальный GPG-ключ yt-dlp в plugins/ytdlp/ytdlp.gpg?')" "y"; then
+      mkdir -p "$(dirname "$gpg_dst")"
+      install -m 0644 -o root -g root "$tmp_k" "$gpg_dst"
+      ok "$(t "Pinned yt-dlp GPG key: $gpg_dst" "GPG-ключ yt-dlp закреплён: $gpg_dst")"
+    fi
+  else
+    warn "$(t 'Failed to download yt-dlp public.key; continuing with SHA2-256SUMS verification.' 'Не удалось скачать public.key yt-dlp; продолжаем с проверкой SHA2-256SUMS.')"
+  fi
+  rm -rf "$tmp_k" "$tmp_gh"
+}
+
+acquire_ytdlp_binary() {
+  explain "Optional yt-dlp adapter (YouTube Music / SoundCloud / Bandcamp / YouTube video in ZIP). Disabled by default in automated playlists." "Опциональный адаптер yt-dlp (YouTube Music / SoundCloud / Bandcamp / видео YouTube в ZIP). В автосборке плейлистов по умолчанию отключён."
+  local ytdlp_bin="${APP_DIR}/plugins/ytdlp/yt-dlp"
+  local cur_v="" latest_v=""
+  if [[ -x "$ytdlp_bin" && ! -L "$ytdlp_bin" ]]; then
+    cur_v="$(runuser -u nobody -- timeout 10 "$ytdlp_bin" --version 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+  fi
+  latest_v="$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 12 "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" 2>/dev/null | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("tag_name") or "").strip())' 2>/dev/null || true)"
+  if [[ -n "$cur_v" && -n "$latest_v" && "$cur_v" == "$latest_v" ]]; then
+    ok "$(t "yt-dlp is already installed and up to date ($cur_v)" "yt-dlp уже установлен и актуален ($cur_v)")"
+    check_ytdlp_js_runtime
+    pin_ytdlp_gpg_key
+    return 0
+  fi
+  local prompt_en="" prompt_ru="" def_ans="n"
+  if [[ -n "$cur_v" ]]; then
+    def_ans="y"
+    prompt_en="Update yt-dlp (${cur_v} -> ${latest_v:-latest}) with SHA-256/GPG check?"
+    prompt_ru="Обновить yt-dlp (${cur_v} -> ${latest_v:-latest}) с проверкой SHA-256/GPG?"
+  else
+    prompt_en="Install optional yt-dlp binary (${latest_v:-latest}) with SHA-256/GPG check?"
+    prompt_ru="Установить опциональный бинарник yt-dlp (${latest_v:-latest}) с проверкой SHA-256/GPG?"
+  fi
+  ask_yn "$(t "$prompt_en" "$prompt_ru")" "$def_ans" || return 0
+  check_ytdlp_js_runtime
+  pin_ytdlp_gpg_key
+  if [[ -x "${APP_DIR}/plugins/ytdlp/update_ytdlp.sh" ]]; then
+    "${APP_DIR}/plugins/ytdlp/update_ytdlp.sh" || warn "$(t 'yt-dlp install/update returned non-zero; check Admin UI.' 'Установка/обновление yt-dlp завершилось ошибкой; проверьте в Админке.')"
+  else
+    warn "$(t 'plugins/ytdlp/update_ytdlp.sh missing; run Block F1a or --update.' 'Отсутствует plugins/ytdlp/update_ytdlp.sh.')"
+  fi
+}
+
+install_ytdlp_updater_units() {
+  local upd_sh="${APP_DIR}/plugins/ytdlp/update_ytdlp.sh"
+  local trig_path="${APP_DIR}/plugins/ytdlp/trigger/.update.trigger"
+  [[ -x "$upd_sh" ]] || return 0
+
+  cat > /etc/systemd/system/discovery-ytdlp-update.service <<EOF
+[Unit]
+Description=Daily Discovery yt-dlp Weekly Updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=${upd_sh}
+NoNewPrivileges=true
+PrivateTmp=true
+EOF
+
+  cat > /etc/systemd/system/discovery-ytdlp-trigger.service <<EOF
+[Unit]
+Description=Daily Discovery yt-dlp Manual UI Triggered Updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=${upd_sh} --from-trigger
+NoNewPrivileges=true
+PrivateTmp=true
+EOF
+
+  cat > /etc/systemd/system/discovery-ytdlp-update.timer <<EOF
+[Unit]
+Description=Weekly yt-dlp binary update check
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  cat > /etc/systemd/system/discovery-ytdlp-update.path <<EOF
+[Unit]
+Description=Trigger yt-dlp update when UI creates .update.trigger
+
+[Path]
+PathExists=${trig_path}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now discovery-ytdlp-update.timer discovery-ytdlp-update.path 2>/dev/null || true
+}
+
+acquire_streamrip_deezer() {
+  local sr_root="${APP_DIR}/plugins/streamrip"
+  local sr_venv="${sr_root}/venv"
+  local sr_rip="${sr_venv}/bin/rip"
+  explain "Optional Deezer adapter (nathom/streamrip, GPL-3.0) installed in an isolated mini-venv (${sr_venv}) so it never conflicts with main venv dependencies." "Опциональный адаптер Deezer (nathom/streamrip, GPL-3.0) в изолированном мини-venv (${sr_venv}) — не конфликтует с пакетами основного venv."
+  security_warn "Using third-party Deezer clients may violate Deezer ToS. Consider using a separate account." "Использование сторонних клиентов Deezer может нарушать правила сервиса. По возможности используйте отдельный аккаунт."
+
+  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info < (3, 14) else 1)' 2>/dev/null; then
+    warn "$(t 'Python >= 3.14 detected: streamrip 2.2.x pins Pillow<11 (max Python 3.13); skipping streamrip cleanly.' 'Обнаружен Python >= 3.14: streamrip 2.2.x требует Pillow<11 (макс. Python 3.13); пропуск streamrip без ошибки.')"
+    return 0
+  fi
+
+  local cur_v="" latest_v=""
+  [[ -x "${sr_venv}/bin/pip" ]] && cur_v="$("${sr_venv}/bin/pip" show streamrip 2>/dev/null | awk '/^Version:/{print $2}' || true)"
+  latest_v="$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 10 "https://pypi.org/pypi/streamrip/json" 2>/dev/null | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["info"]["version"]))' 2>/dev/null || true)"
+  if [[ -n "$cur_v" && -n "$latest_v" && "$cur_v" == "$latest_v" ]]; then
+    ok "$(t "streamrip (Deezer) is already installed and up to date ($cur_v)" "streamrip (Deezer) уже установлен и актуален ($cur_v)")"
+    return 0
+  fi
+
+  local def_ans="n"
+  [[ -n "$cur_v" ]] && def_ans="y"
+  local p_en="Install/update streamrip (Deezer) in isolated mini-venv (${cur_v:-none} -> ${latest_v:-latest})?"
+  local p_ru="Установить/обновить streamrip (Deezer) в изолированный мини-venv (${cur_v:-нет} -> ${latest_v:-latest})?"
+  ask_yn "$(t "$p_en" "$p_ru")" "$def_ans" || return 0
+
+  local had_venv=0
+  [[ -d "$sr_venv" ]] && had_venv=1
+  mkdir -p "$sr_root"
+  if ! python3 -m venv "$sr_venv" ||        ! "${sr_venv}/bin/pip" install --no-input -U "streamrip>=2.1,<3" ||        ! "${sr_venv}/bin/pip" check >/dev/null 2>&1 ||        ! "${sr_rip}" --help >/dev/null 2>&1; then
+    warn "$(t 'Failed to install or verify streamrip in isolated mini-venv; continuing installation without Deezer.' 'Не удалось установить или проверить streamrip в мини-venv; установка продолжается без Deezer.')"
+    [[ "$had_venv" -eq 0 ]] && rm -rf "$sr_venv" || true
+    return 0
+  fi
+
+  chown -R root:"$SVC_GROUP" "$sr_root"
+  chmod 0750 "$sr_root"
+  chmod -R u+rwX,g+rX,g-w,o-rwx "$sr_venv"
+  [[ -d "${sr_venv}/bin" ]] && find "${sr_venv}/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
+  ok "$(t "Installed streamrip (Deezer) cleanly into ${sr_venv}" "streamrip (Deezer) успешно установлен в ${sr_venv}")"
+  return 0
 }
 
 acquire_gamdl() {
@@ -3149,7 +3384,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 CapabilityBoundingSet=
 UMask=0027
-ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album /tmp /dev/shm ${music_root}
+ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/plugins/ytdlp/trigger ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album /tmp /dev/shm ${music_root}
 
 [Install]
 WantedBy=multi-user.target
@@ -3197,6 +3432,7 @@ WantedBy=timers.target
 EOF
 
   install_logrotate
+  install_ytdlp_updater_units
   systemctl daemon-reload
   if [[ "${APP_MODE:-full}" == "downloaders_only" ]]; then
     systemctl stop discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
@@ -3264,7 +3500,7 @@ maybe_wrap_in_screen
 
 if [[ "$MODE" == "renew_session" ]]; then
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="$(id -gn "$SVC_USER" 2>/dev/null || echo "$SVC_USER")"
-  load_env_safe "$APP_DIR/.env"; YADAL_BIN_SELECTED="${YADAL_BIN:-/usr/local/bin/yadal}"
+  load_env_safe "$APP_DIR/.env"; YADAL_BIN_SELECTED="${YADAL_BIN:-$APP_DIR/plugins/yadal/yadal}"
   enable_install_log
   if run_renew_session_menu; then
     if detect_tidal_country_from_session && [[ -f "$APP_DIR/.env" ]]; then
@@ -3344,6 +3580,8 @@ if [[ "$MODE" == "install" ]]; then
     acquire_yamdl_binary
     acquire_yamdl_native_plugin
     acquire_gamdl
+    acquire_ytdlp_binary
+    acquire_streamrip_deezer
     run_yadal_pkce_auth
   fi
   if [[ "$DOWNLOADERS_ONLY" -eq 1 ]]; then
@@ -3416,6 +3654,8 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
     acquire_yamdl_binary
     acquire_yamdl_native_plugin
     acquire_gamdl
+    acquire_ytdlp_binary
+    acquire_streamrip_deezer
   fi
   sync_env_from_example
   SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER

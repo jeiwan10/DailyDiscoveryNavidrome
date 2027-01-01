@@ -14,7 +14,7 @@ Daily Discovery for Navidrome (hereinafter referred to as "the Software") is an 
 The Software is **NOT** a Digital Rights Management (DRM) circumvention utility, protection bypass mechanism, decryption tool, copyright infringement apparatus, or terms-of-service cracking suite. 
 - The Software **does not include, ship with, or distribute** any proprietary decryption keys, Widevine Content Decryption Modules (`.wvd`), PlayReady Device Certificates (`.prd`), proprietary reverse-engineered client secrets, or pre-authenticated API credentials.
 - The Software does not host, mirror, store, cache, or distribute copyrighted audio recordings, albums, tracks, or artwork.
-- All media acquisition and streaming interactions occur through optional, independently developed external third-party command-line utilities and plugins (`yadal`, `yamdl`, `gamdl`, and optional `yamdl_native` plugin), which are entirely separate software packages developed and maintained by third parties under their own independent licenses.
+- All media acquisition and streaming interactions occur through optional, independently developed external third-party command-line utilities and plugins (`yadal`, `yamdl`, `gamdl`, `streamrip`, `yt-dlp`, and optional `yamdl_native` plugin), which are entirely separate software packages developed and maintained by third parties under their own independent licenses.
 
 ### 0.2 Absolute Transfer of Legal Responsibility to the End User
 **BY INSTALLING, CONFIGURING, OR RUNNING THIS SOFTWARE, THE USER EXPRESSLY ACKNOWLEDGES AND AGREES THAT:**
@@ -34,6 +34,8 @@ Connecting external media accounts through unofficial integrations carries inher
 | **TIDAL**<br>(`yadal` CLI) | Unofficial API access; local export of audio streams; violation of TIDAL Terms of Service. | **Medium** | Revocation of OAuth refresh tokens; IP-based rate limiting; temporary or permanent suspension of TIDAL subscription account. |
 | **Yandex Music**<br>(`yamdl` / `yamdl_native`) | Automated scraping and unofficial API calls via `yandex-music-api`; potential terms violation. | **Medium–High**<br>*(Linked Yandex ID)* | Token invalidation; captcha triggers; permanent ban of Yandex Music access; potential restriction or security lockouts affecting the user's primary linked **Yandex ID** (including Yandex Mail, Disk, and ID services). |
 | **Apple Music**<br>(`gamdl` API / import) | Third-party client usage; DRM content licensing; reverse-engineered Store protocol. | **High**<br>*(Highest Risk)* | Exhaustion of Apple's 90-day device authorization limits (`failureType=3058`); immediate media subscription revocation; potential investigation, lockout, or permanent termination of the linked **Apple Account / Apple ID** (affecting iCloud data, App Store purchases, and Apple hardware activation). |
+| **Deezer**<br>(`streamrip` CLI) | Unofficial API access; master `arl` cookie usage; streaming audio export. | **Medium** | Revocation of `arl` cookie session; IP rate limits; temporary or permanent suspension of Deezer account. |
+| **yt-dlp**<br>(YT / SC / Bandcamp) | Web scraping; potential bot-detection on YouTube; account session export via cookies.txt. | **Low–Medium** | YouTube IP bot-check / captcha; avoid uploading cookies from primary Google Account (use disposable account or proxy). |
 
 ### Recommended User Safeguards:
 - **Dedicated Secondary Accounts:** Users are strongly advised to utilize separate, secondary, or disposable accounts for Yandex Music and Apple Music that are unlinked from primary email accounts, iCloud storage, or purchased hardware devices.
@@ -78,7 +80,10 @@ To protect against unauthenticated resource exhaustion and denial-of-service via
                    ├──► state/users/id_<user_id>/yadal_session.enc (0600)
                    ├──► state/users/id_<user_id>/yamdl_token.enc   (0600)
                    ├──► state/users/id_<user_id>/yamdl_proxy.enc   (0600)
-                   └──► state/users/id_<user_id>/gamdl_auth.enc    (0600)
+                   ├──► state/users/id_<user_id>/gamdl_auth.enc    (0600)
+                   ├──► state/users/id_<user_id>/deezer_arl.enc    (0600)
+                   ├──► state/users/id_<user_id>/ytdlp_cookies_*.enc (0600)
+                   └──► state/users/id_<user_id>/ytdlp_proxy.enc   (0600)
 ```
 
 ### 3.1 Immutable UUID Identity & Per-User Key Derivation (v3.0.0)
@@ -108,7 +113,7 @@ When third-party tools require decrypted session files (such as `yadal` or `gamd
 - By default (`DD_REQUIRE_SHM=0`), if `/dev/shm` is unavailable, the system logs a warning and falls back to a private disk temp directory (`0700`); set `DD_REQUIRE_SHM=1` to fail closed strictly in RAM. Downloaded audio stages temporarily under `outdir` (`.yn_stage_*`, `.yadal_stage_*`, `.gamdl_stage_*`).
 
 ### 3.4 Sanitized Subprocess Environments
-When launching external downloader binaries (`yadal`, `yamdl`, `gamdl`), the execution wrapper invokes `build_sanitized_subprocess_env()`:
+Plugin binaries reside in `/opt/daily_discovery/plugins/` with strict permissions (`plugins/yadal`, `plugins/yamdl`, and `plugins/ytdlp` owned by `root:<SVC_GROUP> 0750`; `update_ytdlp.sh` owned by `root:root 0700`; `streamrip` isolated in `plugins/streamrip/venv/`). When launching external downloader binaries (`yadal`, `yamdl`, `gamdl`, `streamrip`, `yt-dlp`), the execution wrapper invokes `build_sanitized_subprocess_env()`:
 - Sensitive application variables (`ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN`, master keys, and `.env` exports) are **completely stripped** from the child environment.
 - Only a minimal, vetted allowlist of environment keys is passed (`PATH`, `LANG`, `LC_ALL`, `TZ`, `SSL_CERT_FILE`, and proxy settings).
 
@@ -180,7 +185,7 @@ Daily Discovery для Navidrome (далее — «ПО») представля�
 ПО **НЕ ЯВЛЯЕТСЯ** средством обхода систем защиты авторских прав (DRM), средством взлома алгоритмов шифрования, инструментом нарушения авторских прав или утилитой обхода лицензионных ограничений.
 - В составе ПО **полностью отсутствуют** любые закрытые ключи дешифрования, модули Widevine CDM (`.wvd`), сертификаты устройств PlayReady (`.prd`), проприетарные клиентские секреты или встроенные сервисные токены.
 - ПО не распространяет, не хранит, не кэширует и не раздаёт аудиозаписи, музыкальные треки, альбомы или обложки, защищённые авторским правом.
-- Загрузка аудиопотоков и взаимодействие со сторонними платформами осуществляются исключительно через подключаемые внешние сторонние утилиты и плагины (`yadal`, `yamdl`, `gamdl` и плагин `yamdl_native`), являющиеся независимыми проектами сторонних разработчиков и распространяемые под их собственными лицензиями.
+- Загрузка аудиопотоков и взаимодействие со сторонними платформами осуществляются исключительно через подключаемые внешние сторонние утилиты и плагины (`yadal`, `yamdl`, `gamdl`, `streamrip`, `yt-dlp` и плагин `yamdl_native`), являющиеся независимыми проектами сторонних разработчиков и распространяемые под их собственными лицензиями.
 
 ### 0.2 Безусловный перенос ответственности на конечного пользователя
 **УСТАНАВЛИВАЯ, НАСТРАИВАЯ ИЛИ ИСПОЛЬЗУЯ ЭТО ПРОГРАММНОЕ ОБЕСПЕЧЕНИЕ, ПОЛЬЗОВАТЕЛЬ БЕЗОГОВОРОЧНО ПОДТВЕРЖДАЕТ И СОГЛАШАЕТСЯ С ТЕМ, ЧТО:**
@@ -200,6 +205,8 @@ Daily Discovery для Navidrome (далее — «ПО») представля�
 | **TIDAL**<br>(`yadal` CLI) | Неофициальное обращение к API; экспорт аудиопотоков в локальные файлы. | **Средний** | Отзыв OAuth токенов; блокировка по IP-адресу; временная или постоянная блокировка подписки TIDAL. |
 | **Яндекс.Музыка**<br>(`yamdl` / `yamdl_native`) | Неофициальный API через `yandex-music-api`; превышение лимитов запросов. | **Средний–Высокий**<br>*(Единый Яндекс ID)* | Отзыв токена; появление капчи; блокировка доступа к Яндекс.Музыке; риск принудительной блокировки или сброса безопасности основного аккаунта **Яндекс ID** (включая Яндекс.Почту, Диск и финансовые сервисы). |
 | **Apple Music**<br>(`gamdl` API / импорт) | Использование сторонних клиентов; DRM-лицензирование; эмуляция протокола Store. | **Высокий**<br>*(Максимальный)* | Исчерпание лимита привязки устройств на 90 дней (`failureType=3058`); аннулирование медиа-подписки; расследование и перманентная блокировка учётной записи **Apple Account / Apple ID** (потеря доступа к iCloud, покупкам в App Store и привязке устройств Apple). |
+| **Deezer**<br>(`streamrip` CLI) | Неофициальный доступ к API; использование cookie `arl`; экспорт аудиопотоков. | **Средний** | Отзыв сессии `arl`; ограничения по IP; временная или постоянная блокировка учётной записи Deezer. |
+| **yt-dlp**<br>(YT / SC / Bandcamp) | Веб-скрейпинг; защита от ботов на YouTube; экспорт сессий через cookies.txt. | **Низкий–Средний** | Проверки капчей на YouTube; избегайте загрузки cookies основного аккаунта Google (используйте прокси или отдельный аккаунт). |
 
 ### Рекомендации по снижению рисков:
 - **Второстепенные аккаунты:** Настоятельно рекомендуется заводить отдельные второстепенные учётные записи для Яндекс.Музыки и Apple Music, не привязанные к вашей основной почте, личным данным или устройствам Apple.
@@ -262,7 +269,7 @@ state/users/id_<user_id>/
 - По умолчанию (`DD_REQUIRE_SHM=0`) при недоступности `/dev/shm` система пишет предупреждение в лог и использует временный каталог на диске (`0700`); для строгого отказа без fallback на диск задайте `DD_REQUIRE_SHM=1`. Загружаемое аудио временно размещается в `.yn_stage_*` / `.yadal_stage_*` / `.gamdl_stage_*` внутри `outdir`.
 
 ### 3.4 Очистка окружения дочерних процессов
-Перед запуском бинарников загрузчиков функция `build_sanitized_subprocess_env()` очищает переменные:
+Бинарники загрузчиков размещены в `/opt/daily_discovery/plugins/` с разделением прав (`plugins/yadal`, `plugins/yamdl` и `plugins/ytdlp` принадлежат `root:<SVC_GROUP> 0750`; скрипт `update_ytdlp.sh` — `root:root 0700`; `streamrip` изолирован в `plugins/streamrip/venv/`). Перед запуском функция `build_sanitized_subprocess_env()` очищает переменные:
 - Переменные `ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN`, мастер-ключи и данные из `.env` **полностью удаляются** из окружения дочернего процесса.
 - В процесс передаются только базовые переменные (`PATH`, `LANG`, `LC_ALL`, системные сертификаты и параметры прокси).
 

@@ -6,11 +6,15 @@ from discovery_modules.providers.base import BaseProvider, DownloadResult, Track
 from discovery_modules.providers.gamdl import GamdlProvider
 from discovery_modules.providers.yadal import YadalProvider
 from discovery_modules.providers.yamdl import YamdlProvider
+from discovery_modules.providers.deezer import DeezerProvider
+from discovery_modules.providers.ytdlp import YtdlpProvider
 
 PROVIDERS: dict[str, BaseProvider] = {
     "yadal": YadalProvider(),
     "yamdl": YamdlProvider(),
     "gamdl": GamdlProvider(),
+    "ytdlp": YtdlpProvider(),
+    "deezer": DeezerProvider(),
 }
 
 

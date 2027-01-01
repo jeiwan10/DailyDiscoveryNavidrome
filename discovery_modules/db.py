@@ -2840,3 +2840,33 @@ def count_apple_isrc_cache() -> int:
         return 0
     finally:
         conn.close()
+
+
+def get_ytdlp_limits() -> dict:
+    def _int_s(key: str, default: int, min_v: int, max_v: int) -> int:
+        raw = get_setting(key, "")
+        try:
+            v = int(float(raw)) if raw != "" else default
+        except (TypeError, ValueError):
+            v = default
+        return max(min_v, min(max_v, v))
+
+    return {
+        "max_video_mb": _int_s("ytdlp_max_video_mb", env_int("YTDLP_MAX_VIDEO_MB", 2000), 0, 100000),
+        "max_audio_mb": _int_s("ytdlp_max_audio_mb", env_int("YTDLP_MAX_AUDIO_MB", 200), 0, 5000),
+        "max_playlist_items": _int_s("ytdlp_max_playlist_items", env_int("YTDLP_MAX_PLAYLIST_ITEMS", 50), 1, 500),
+    }
+
+
+def set_ytdlp_limits(*, max_video_mb: int, max_audio_mb: int, max_playlist_items: int) -> dict:
+    if max_video_mb < 0 or max_video_mb > 100000:
+        raise ValueError("max_video_mb must be between 0 and 100000 (0 = unlimited)")
+    if max_audio_mb < 0 or max_audio_mb > 5000:
+        raise ValueError("max_audio_mb must be between 0 and 5000 (0 = unlimited)")
+    if max_playlist_items < 1 or max_playlist_items > 500:
+        raise ValueError("max_playlist_items must be between 1 and 500")
+    with db_tx() as conn:
+        set_setting("ytdlp_max_video_mb", str(int(max_video_mb)), conn=conn)
+        set_setting("ytdlp_max_audio_mb", str(int(max_audio_mb)), conn=conn)
+        set_setting("ytdlp_max_playlist_items", str(int(max_playlist_items)), conn=conn)
+    return get_ytdlp_limits()

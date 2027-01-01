@@ -21,6 +21,10 @@ Daily Discovery — это self-hosted альтернатива Discover Weekly 
 |---|---|---|---|
 | `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | `v3.0.0` (`schema_version = 3`) | Веб-портал, SQLite, воркеры, ротатор, префетчер, провайдеры, `install.sh` |
 | `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `releases/latest` (`v1.3.2` на момент `v3.0.0`, `PLUGIN_API_VERSION = 1`) | Опциональный нативный плагин загрузки Яндекс.Музыки в RAM без передачи `--token` в `/proc/<pid>/cmdline` |
+| `yadal` | `/opt/daily_discovery/plugins/yadal/yadal` | Закреплённый rev `683d16b6` | Автономный бинарник TIDAL |
+| `yamdl` | `/opt/daily_discovery/plugins/yamdl/yamdl` | Релизы GitHub | Автономный бинарник CLI Яндекс.Музыки |
+| `yt-dlp` | `/opt/daily_discovery/plugins/ytdlp/yt-dlp` | `plugins/ytdlp/update_ytdlp.sh` | Автономный бинарник с недельным root-таймером и проверкой GPG |
+| `streamrip` (Deezer) | `/opt/daily_discovery/plugins/streamrip/venv/` | Изолированный мини-venv | CLI-загрузчик для Python < 3.14 |
 
 ### 1.2 Используемые библиотеки и внешние бинарники
 - **Python `>= 3.10`** (`requirements.txt`):
@@ -30,7 +34,7 @@ Daily Discovery — это self-hosted альтернатива Discover Weekly 
   - `cryptography>=44.0.0` — `Fernet` + `HKDF-SHA256` для по-пользовательского шифрования токенов, прокси и сессий.
   - `yandex-music[crypto]>=3.2.0` — API Яндекс.Музыки, Device Flow OAuth, поиск, лайки и расшифровка `encraw`-потоков в памяти.
   - Стандартная библиотека Python: `sqlite3` (WAL + Backup API), `hashlib.scrypt`, `fcntl.flock`, `pty`/`select`, `zipfile` (`ZIP_STORED`), `urllib.request`, `subprocess`.
-- **Опциональные пакеты в `venv`:** `gamdl[widevine]>=5,<6` (Apple Music).
+- **Опциональные пакеты:** `gamdl[widevine]>=5,<6` и `ytmusicapi>=1.12.0` в основном venv; `streamrip>=2.1,<3` в изолированном мини-venv `plugins/streamrip/venv/`.
 - **Системные бинарники и службы:**
   - `ffprobe` и `ffmpeg` — обязательная верификация реального аудиопотока (плюс 0.25 с декодирования `ffmpeg -xerror`) и lossless-ремукс с тегами/обложками (`-c copy`).
   - `yadal` (`/usr/local/bin/yadal`, Rust, закреплённый коммит `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`) — загрузчик TIDAL.
@@ -500,7 +504,7 @@ stateDiagram-v2
 - **Отмена и удаление файлов задачи:** `SIGTERM` по process group (`killpg`), grace period 2.5 с, затем `SIGKILL`. При отмене проверяется полный реестр `count_job_files(job_id) > 0` (работает и после `resume_from_idx`). Удаление использует `os.open` родительского каталога (`O_DIRECTORY|O_NOFOLLOW`) + `os.unlink(..., dir_fd=p_fd)` со сверкой `(dev_id, inode, size_bytes, mtime_ns, sha256_prefix)`. Спорные/изменённые записи **остаются** в `job_files` со статусом `conflict`/`io_error`, а API и UI выводят `{deleted, missing, conflict, io_error, skipped}`.
 
 ### 5.5 Многочастные ZIP-архивы
-- Файлы упаковываются без сжатия (`ZIP_STORED`) в части до `ZIP_PART_MAX_MB` (1800 МБ).
+- Файлы упаковываются без сжатия (`ZIP_STORED`) в части до `ZIP_PART_MAX_MB` (1800 МБ), **за исключением** одиночных треков и одиночных видеороликов у всех провайдеров (если URL распознан `_is_single_item_url()` и получен 1 медиафайл, либо выбран `target="direct"` для `video_separate`) — они отдаются в браузер напрямую файлом (`.flac`/`.m4a`/`.mp3`/`.opus`/`.mkv`/`.mp4`) без обёртки в `.zip`. Альбомы, плейлисты и сеты всегда пакуются в многочастный ZIP.
 - До старта, каждые 3 секунды watchdog-потоком и перед каждым файлом проверяются серверные лимиты: `zip_max_job_mb`, `zip_max_files_per_job`, `zip_total_budget_mb`, `zip_min_free_mb` (резерв диска действует и для прямых загрузок).
 - **Cookie-авторизация:** `POST /api/tidal/zip/{job_id}/prepare-cookie?part=N` выпускает **свежий** однократный `ticket` в `HttpOnly; SameSite=Strict` cookie с точным путём `{prefix}/api/tidal/zip/{job_id}` (`Secure` на HTTPS). Сырой `download_ticket` в JSON-ответах не возвращается (используется флаг `has_zip`).
 - **Single-flight:** параллельная выгрузка одной части блокируется флагом `in_flight` (`HTTP 409`). После полной передачи (`sent == file_size`) `ticket` стирается, а TTL части сокращается до 120 с.
@@ -629,6 +633,11 @@ stateDiagram-v2
 | `GAMDL_MAX_AUTH_STATE_KB` | `512` | Макс. размер `apple-auth.json` в КБ (`64..4096`) |
 | `GAMDL_CONCURRENT_DOWNLOADS` | `1` | Ограничение параллелизма `gamdl` |
 | `GAMDL_DELAY_MIN_SEC` / `MAX_SEC` | `2.0` / `6.0` | Пауза между треками Apple Music |
+| `YTDLP_BIN` | `.../plugins/ytdlp/yt-dlp` | Путь к бинарнику yt-dlp |
+| `YTDLP_MAX_VIDEO_MB` / `AUDIO_MB` | `2000` / `200` | Глобальные лимиты размера видео / аудио |
+| `YTDLP_MAX_PLAYLIST_ITEMS` | `50` | Макс. число треков в плейлисте yt-dlp |
+| `DEEZER_RIP_BIN` | `.../plugins/streamrip/venv/bin/rip` | Путь к бинарнику rip в мини-venv |
+| `DEEZER_TIMEOUT_SEC` / `URL_TIMEOUT_SEC` | `180` / `1800` | Таймауты для треков и коллекций Deezer |
 | `MAX_DOWNLOADS_PER_RUN` / `YADAL_MAX_FAILURES` | `20` / `3` | Лимит загрузок и circuit breaker за ротацию |
 
 </details>
@@ -683,6 +692,14 @@ stateDiagram-v2
 | `/api/providers/gamdl/auth/pair/start` | `POST` | Авторизован | Генерация одноразовой команды (10 мин) |
 | `/api/providers/gamdl/auth/import` | `POST` | Токен/Сессия | токен зарезервирован до разбора multipart |
 | `/api/providers/gamdl/auth/verify` | `POST` | Авторизован | Проверка сохранённой сессии и подписки |
+| `/api/providers/deezer/auth` | `POST/DELETE` | Авторизован | Сохранение, проверка или очистка ARL Deezer |
+| `/api/providers/deezer/auth/verify` | `POST` | Авторизован | Проверка сохранённой сессии Deezer |
+| `/api/providers/deezer/lossy-policy` | `POST` | Авторизован | Политика качества Deezer (`yes`/`no`) |
+| `/api/providers/ytdlp/cookies` | `POST/DELETE` | Авторизован | Загрузка или очистка cookies.txt (`auto`/`bandcamp`/`soundcloud`/`youtube`) |
+| `/api/providers/ytdlp/proxy` | `GET/POST` | Авторизован | Зашифрованный персональный прокси с защитой SSRF |
+| `/api/admin/ytdlp/status` | `GET` | Админ | Статус обновления, SHA-256, GPG, JS runtime, лимиты |
+| `/api/admin/ytdlp/update` | `POST` | Админ | Запрос обновления через триггер systemd.path |
+| `/api/admin/ytdlp/limits` | `POST` | Админ | Настройка серверных лимитов видео/аудио/плейлистов |
 | `/api/lb/warmup/{start,upload,jobs}` | `POST/GET` | Пользователь (`full`) | Прогрев истории (текст, файл <= 5 МБ, список) |
 | `/api/lb/warmup/favorites/{src}[/start]` | `GET/POST` | Пользователь (`full`) | Предпросмотр и импорт лайков (`navidrome`/`yadal`/`yamdl`) |
 | `/api/lb/warmup/jobs/{id}/cancel` | `POST` | Пользователь (`full`) | Атомарная отмена прогрева |

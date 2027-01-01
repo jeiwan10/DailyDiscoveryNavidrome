@@ -49,6 +49,20 @@ _YM_LAST_START: dict[str, float] = {}
 _YM_LOCK = threading.Lock()
 
 
+def _resolve_yamdl_bin() -> str:
+    cfg = env_str("YAMDL_BIN", "")
+    if cfg and Path(cfg).is_file():
+        return cfg
+    for cand in (
+        str(SCRIPT_DIR / "plugins" / "yamdl" / "yamdl"),
+        "/usr/local/bin/yamdl",
+    ):
+        if Path(cand).is_file():
+            return cand
+    found = shutil.which("yamdl")
+    return found or (cfg or str(SCRIPT_DIR / "plugins" / "yamdl" / "yamdl"))
+
+
 def _require_uid(identifier: str) -> str:
     uid = resolve_user_id(identifier)
     if not uid:
@@ -580,7 +594,7 @@ class YamdlProvider(BaseProvider):
     auth_help = "OAuth Device Flow via yandex-music-api (MarshalX/yandex-music-api). Token is encrypted per user."
 
     def _has_cli_binary(self) -> bool:
-        bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
+        bin_path = _resolve_yamdl_bin()
         return Path(bin_path).is_file() or shutil.which("yamdl") is not None
 
     def is_available(self) -> bool:
@@ -775,7 +789,7 @@ class YamdlProvider(BaseProvider):
         if not self._has_cli_binary():
             return DownloadResult(ok=False, failed=True, provider=self.name, error="yamdl CLI binary not installed")
 
-        bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
+        bin_path = _resolve_yamdl_bin()
         base_fmt = env_str("YAMDL_FORMAT", "flac").strip().lower()
         cli_formats = ["mp3"] if base_fmt == "mp3" else (["flac", "mp3"] if allow_lossy else [base_fmt])
         dl_env = build_sanitized_subprocess_env({"YAMDL_PROXY": proxy} if proxy else None)
@@ -1056,7 +1070,7 @@ class YamdlProvider(BaseProvider):
             elif backend == "native":
                 return False, "yamdl_native plugin is not installed or incompatible"
 
-        bin_path = env_str("YAMDL_BIN", "/usr/local/bin/yamdl")
+        bin_path = _resolve_yamdl_bin()
         track_urls = self._resolve_collection_track_urls(url, token, username)
         if not track_urls:
             ok_s, moved_s, det_s = False, [], "no_files"

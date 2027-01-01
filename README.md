@@ -6,7 +6,7 @@
 
 # Daily Discovery for Navidrome 🎵
 
-**A self-hosted Spotify / Apple Music / Yandex Music / Tidal Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
+**A self-hosted Spotify / Apple Music / Yandex Music / Tidal Discover Weekly & Release Radar alternative for [Navidrome](https://www.navidrome.org/) / Subsonic** — powered by **ListenBrainz**, **MusicBrainz**, and pluggable media providers (**TIDAL**, **Yandex Music**, **Apple Music**, **Deezer**, **yt-dlp**) with a multi-user **Web Control Portal** and standalone **`--downloaders-only`** mode.
 
 <p>
   <a href="docs/DOCUMENTATION_EN.md"><img src="https://img.shields.io/badge/Docs-English-a8c7fa?style=flat-square&labelColor=f3f6fc" alt="English Docs"></a>
@@ -27,7 +27,7 @@
 > **🤖 Human & AI Co-Engineering Disclaimer:** This project was originally designed with AI assistance and thoroughly audited, hardened, refined, and verified in production Linux environments by human engineers. Always keep backups (`--restore` with optional AES-256-CBC passphrase encryption is built into `install.sh`).
 
 > [!WARNING]
-> **⚖️ Legal & Service Terms Notice:** Daily Discovery is **NOT** a DRM circumvention tool, protection bypass utility, or Terms-of-Service violator. It is a self-hosted media orchestration hub for Navidrome with optional adapters for external utilities (`yadal`, `yamdl`, `gamdl`, and optional `yamdl_native` plugin). Connecting third-party streaming services **may violate** their Terms of Service and could cause token revocation or account restrictions. **Where possible**, use secondary accounts. See [SECURITY.md](SECURITY.md).
+> **⚖️ Legal & Service Terms Notice:** Daily Discovery is **NOT** a DRM circumvention tool, protection bypass utility, or Terms-of-Service violator. It is a self-hosted media orchestration hub for Navidrome with optional adapters for external utilities (`yadal`, `yamdl`, `gamdl`, `streamrip`, `yt-dlp`, and optional `yamdl_native` plugin). Connecting third-party streaming services **may violate** their Terms of Service and could cause token revocation or account restrictions. **Where possible**, use secondary accounts. See [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -58,6 +58,8 @@ Daily Discovery brings automated discovery playlists to your self-hosted Navidro
 | **TIDAL Account** | Optional | Optional | For FLAC / Hi-Res downloads via official PKCE OAuth (`yadal`) |
 | **Yandex Music Account** | Optional | Optional | For FLAC / MP3 downloads via official Device Flow (`yamdl` / `yamdl_native`) |
 | **Apple Music Account** | Optional | Optional | For ALAC / AAC downloads via direct API or local `apple-auth.json` pairing (`gamdl`) |
+| **Deezer Account (ARL)** | Optional | Optional | For FLAC / MP3 downloads via `streamrip` in isolated mini-venv |
+| **yt-dlp** | Optional | Optional | For YouTube Music, SoundCloud, Bandcamp, and YouTube video in ZIP |
 | **Nextcloud (occ)** | Optional | Optional | If your music directory is hosted inside Nextcloud (e.g. `php /var/www/nextcloud/occ`) |
 
 </details>
@@ -117,7 +119,7 @@ The interactive installer guides you through:
 
 ### Tab 2: Profile & Storage
 - **ListenBrainz User & Token:** Connects your personal ListenBrainz profile for recommendations.
-- **Downloader priority:** 3 ranked priority dropdowns (1st, 2nd, 3rd) with an option to set any slot to `Disabled` to completely exclude that provider from automated downloads.
+- **Downloader priority:** Dynamic ranked priority dropdowns (up to 5 slots matching installed modules) with an option to set any slot to `Disabled` to completely exclude that provider from automated downloads (uninstalled providers are hidden automatically).
 - **Sync Weekly Exploration/Jams:** Automatically creates and updates ListenBrainz weekly playlists.
 - **Download missing Weekly tracks:** Downloads missing songs from `LB Weekly Exploration` / `Jams` into `DailyDiscovery`.
 - **Recommendation Service Activation:**
@@ -145,6 +147,8 @@ All credentials are encrypted per user with HKDF-SHA256 (bound to immutable UUID
   - *Option B (Direct API):* Sign in with Apple ID and password (2FA code prompted in UI, processed in server RAM only).
   - *Option A (Local PC import):* Generate a one-time pairing command to log in on your own PC, then import `apple-auth.json`.
   - *Verify session:* Tests your saved session and checks active subscription status.
+- **Deezer (streamrip):** ARL cookie authorization. Click `How to get ARL` in UI for browser DevTools guide, save and verify subscription tier (FLAC 16/44.1 or MP3 fallback). Session is encrypted in `deezer_arl.enc` and passed via ephemeral `/dev/shm` `config.toml` (`--no-db`).
+- **yt-dlp (YouTube Music / SoundCloud / Bandcamp / YouTube):** Public music and videos work without login. Upload optional `cookies.txt` with auto-domain merge (`bandcamp`, `soundcloud`, `youtube`) without overwriting other services. Optional HTTP/SOCKS5 proxy with SSRF protection.
 
 ---
 
@@ -153,10 +157,11 @@ All credentials are encrypted per user with HKDF-SHA256 (bound to immutable UUID
   - Select service (**TIDAL**, **Yandex Music**, **Apple Music**), choose **Track** or **Album**, type query, and search.
   - Click **Download** on any result to pre-fill the form and start downloading immediately.
 - **Direct Download Form:**
-  - `Provider`: Auto-detected from URL, or manually selected.
-  - `URL or ID`: Paste album/track link from TIDAL, Yandex, Apple Music, or enter `isrc:...`.
+  - `Provider`: Auto-detected from URL, or manually selected (TIDAL, Yandex, Apple Music, Deezer, yt-dlp).
+  - `Media mode (yt-dlp only)`: Audio only, Video: separate streams (0% CPU; single video streams are downloaded directly without `.zip`, playlists are packed into ZIP with `merge_instructions.txt`), or Video: remuxed single file (`-c copy` into MKV/MP4 downloaded directly without `.zip`).
+  - `URL or ID`: Paste album/track link from TIDAL, Yandex, Apple Music, Deezer, YouTube, SoundCloud, Bandcamp, or enter `isrc:...`.
   - `Folder (optional)`: Custom subfolder name inside your destination.
-  - `Destination`: Choose `Various`, `Various Albums`, `music`, or `Download ZIP`.
+  - `Destination`: Choose `Various`, `Various Albums`, `music`, or `Download (file for track / ZIP for album)` (single tracks and single remuxed videos download directly without `.zip`; albums, playlists, and multi-track sets pack into multipart ZIP).
 - **Multipart ZIP Archives:** Large downloads are automatically split into manageable parts (e.g. 1.8 GB). Each part can be downloaded with a single click via secure temporary cookies and cleaned up afterwards with `Delete archive`.
 - **Yandex Music Lossy Policy (`auto` / `yes` / `no`):** In Downloaders Auth -> Yandex Music, choose *Download lossy if no lossless*: `Automatically` (default: scheduled runs download best available without prompting; manual UI downloads ask **once** if lossless is missing (when `yamdl_native` is enabled; pre-submit prompt applies to playlists), resuming via `resume_from_idx`), `Yes` (never asks, falls back to max lossy), or `No` (never asks, strictly skips tracks without lossless).
 - **Safe Task Cancellation:** Stopping an active download gives you the option to keep or delete partially downloaded files.
@@ -228,6 +233,8 @@ The **Admin** tab is available exclusively to administrators:
 | **TIDAL (`yadal`)** | PKCE OAuth (`pty`) | ✅ TIDAL API | ✅ Favorites API | ✅ FLAC / Hi-Res | Session encrypted in RAM (`/dev/shm`); no hardcoded `TIDAL_TOKEN` |
 | **Yandex Music (`yamdl` / `yamdl_native`)** | OAuth Device Flow | ✅ `yandex-music-api` | ✅ Liked Tracks | ✅ FLAC / MP3 | Optional `yamdl_native` plugin downloads in RAM without `--token` in `/proc`; optional HTTP/SOCKS5 proxy |
 | **Apple Music (`gamdl`)** | Direct API (RAM) or local `apple-auth.json` | ✅ iTunes Search API | ➖ Upload playlist file | ✅ ALAC / AAC | Paced download (`--concurrent-downloads 1`); prefer local `apple-auth.json` pairing |
+| **Deezer (`streamrip`)** | ARL cookie | ✅ Deezer API / ISRC | ➖ Upload playlist file | ✅ FLAC / MP3 | Installed in isolated mini-venv `plugins/streamrip/venv/`; ephemeral `/dev/shm` `config.toml` |
+| **yt-dlp** | None (public) / `cookies.txt` | ✅ YT Music, SC, Bandcamp | ➖ Upload playlist file | ➖ Lossy (Opus/AAC/MP3) / FLAC on Bandcamp | Standalone binary in `plugins/ytdlp/`; weekly root updater + GPG check; separate video streams (0% CPU) |
 
 ---
 
@@ -257,7 +264,7 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/ya
 
 # Daily Discovery для Navidrome 🎵
 
-**Self-hosted аналог Discover Weekly и Release Radar из Spotify / Apple Music / Яндекс Музыки / Tidal для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и подключаемых загрузчиков (**TIDAL**, **Яндекс.Музыка**, **Apple Music**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
+**Self-hosted аналог Discover Weekly и Release Radar из Spotify / Apple Music / Яндекс Музыки / Tidal для [Navidrome](https://www.navidrome.org/) / Subsonic** на базе **ListenBrainz**, **MusicBrainz** и подключаемых загрузчиков (**TIDAL**, **Яндекс.Музыка**, **Apple Music**, **Deezer**, **yt-dlp**) с многопользовательской веб-панелью управления и автономным режимом **`--downloaders-only`**.
 
 </div>
 
@@ -265,7 +272,7 @@ Third-party components retain their own licenses: `yadal` (GPL-3.0, [licenses/ya
 > **🤖 Дисклеймер о совместной разработке:** Проект изначально спроектирован при участии нейросетей и тщательно проверен, доработан, защищён и протестирован инженерами на живых серверах Linux. Рекомендуется делать бэкапы (в `install.sh` встроен механизм `--restore` с опциональным шифрованием AES-256-CBC по паролю).
 
 > [!WARNING]
-> **⚖️ Предупреждение о правилах сервисов:** Daily Discovery **НЕ является** средством обхода DRM, систем защиты или нарушителем правил сервисов. Это self-hosted оркестратор медиатеки Navidrome с опциональными адаптерами к внешним утилитам (`yadal`, `yamdl`, `gamdl` и плагину `yamdl_native`). Использование сторонних клиентов **может нарушать** правила стриминговых платформ и привести к отзыву токенов или ограничениям аккаунта. **По возможности** используйте отдельные аккаунты. Подробнее — в [SECURITY.md](SECURITY.md).
+> **⚖️ Предупреждение о правилах сервисов:** Daily Discovery **НЕ является** средством обхода DRM, систем защиты или нарушителем правил сервисов. Это self-hosted оркестратор медиатеки Navidrome с опциональными адаптерами к внешним утилитам (`yadal`, `yamdl`, `gamdl`, `streamrip`, `yt-dlp` и плагину `yamdl_native`). Использование сторонних клиентов **может нарушать** правила стриминговых платформ и привести к отзыву токенов или ограничениям аккаунта. **По возможности** используйте отдельные аккаунты. Подробнее — в [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -296,6 +303,8 @@ Daily Discovery переносит привычный опыт персонал�
 | **Аккаунт TIDAL** | Опционально | Опционально | Для скачивания FLAC / Hi-Res через официальный вход PKCE (`yadal`) |
 | **Аккаунт Яндекс.Музыки** | Опционально | Опционально | Для скачивания FLAC / MP3 через официальный Device Flow (`yamdl` / `yamdl_native`) |
 | **Аккаунт Apple Music** | Опционально | Опционально | Для скачивания ALAC / AAC через прямой API или импорт `apple-auth.json` (`gamdl`) |
+| **Аккаунт Deezer (ARL)** | Опционально | Опционально | Для скачивания FLAC / MP3 через `streamrip` в изолированном мини-venv |
+| **yt-dlp** | Опционально | Опционально | Для YouTube Music, SoundCloud, Bandcamp и видео YouTube в ZIP |
 | **Nextcloud (occ)** | Опционально | Опционально | Если папка с музыкой подключена к Nextcloud (например `php /var/www/nextcloud/occ`) |
 
 </details>
@@ -355,7 +364,7 @@ sudo bash install.sh --downloaders-only
 
 ### Вкладка 2: Профиль и папки
 - **Пользователь и токен ListenBrainz:** Привязка профиля ListenBrainz для получения персональных рекомендаций.
-- **Приоритет загрузчиков:** 3 выпадающих списка приоритета (1-й, 2-й, 3-й) с возможностью выбора «Отключен» для полного исключения сервиса из автоматических загрузок.
+- **Приоритет загрузчиков:** Динамические выпадающие списки приоритета (до 5 слотов под установленные модули) с возможностью выбора «Отключен» для полного исключения сервиса из автоматических загрузок (неустановленные модули скрываются автоматически).
 - **Синхронизация Weekly Exploration/Jams:** Включение автоматического создания еженедельных плейлистов ListenBrainz.
 - **Скачивать недостающие для Weekly:** Загружает отсутствующие в библиотеке треки из `LB Weekly Exploration` / `Jams` в папку `DailyDiscovery`.
 - **Активация рекомендательного сервиса:**
@@ -383,6 +392,8 @@ sudo bash install.sh --downloaders-only
   - *Вариант B (Прямой API):* Вход по Apple ID и паролю (код 2FA запрашивается прямо в интерфейсе, данные обрабатываются только в RAM).
   - *Вариант A (Импорт с ПК):* Генерация одноразовой команды для авторизации на своём компьютере с последующей загрузкой `apple-auth.json`.
   - *Проверить сессию:* Проверка валидности сохранённой сессии и активности подписки.
+- **Deezer (streamrip):** Вход по cookie ARL. Нажмите `Как получить ARL` в UI для пошаговой инструкции, сохраните и проверьте статус тарифа (FLAC 16/44.1 или откат на MP3). Токен шифруется в `deezer_arl.enc` и передаётся через временный `/dev/shm` `config.toml` (`--no-db`).
+- **yt-dlp (YouTube Music / SoundCloud / Bandcamp / YouTube):** Публичные треки и видео работают без входа. Доступна загрузка `cookies.txt` с автоматическим объединением по доменам (`bandcamp`, `soundcloud`, `youtube`) без перезаписи других сервисов. Поддерживается персональный HTTP/SOCKS5 прокси.
 
 ---
 
@@ -391,10 +402,11 @@ sudo bash install.sh --downloaders-only
   - Выберите сервис (**TIDAL**, **Яндекс.Музыка**, **Apple Music**), тип (**Трек** или **Альбом**), введите запрос и нажмите `Найти`.
   - Нажмите `Скачать` в таблице результатов, чтобы автоматически заполнить форму и начать загрузку.
 - **Форма загрузки медиа:**
-  - `Провайдер`: Определяется автоматически по ссылке или выбирается вручную.
-  - `Ссылка или ID`: Ссылка на альбом или трек из TIDAL, Яндекс.Музыки, Apple Music, либо код `isrc:...`.
+  - `Провайдер`: Определяется автоматически по ссылке или выбирается вручную (TIDAL, Яндекс.Музыка, Apple Music, Deezer, yt-dlp).
+  - `Режим загрузки (только yt-dlp)`: Только аудио, Видео: отдельные потоки (0% CPU; для одного ролика видео и аудио скачиваются напрямую без `.zip`, для плейлиста пакуются в ZIP с `merge_instructions.txt`), или Видео: склейка в один файл (`-c copy` в MKV/MP4, отдаётся напрямую без `.zip`).
+  - `Ссылка или ID`: Ссылка на альбом или трек из TIDAL, Яндекс.Музыки, Apple Music, Deezer, YouTube, SoundCloud, Bandcamp, либо код `isrc:...`.
   - `Папка (опционально)`: Имя подпапки в месте назначения.
-  - `Назначение`: `Various`, `Various Albums`, `music` или `Скачать ZIP`.
+  - `Назначение`: `Various`, `Various Albums`, `music` или `Скачать (трек файлом / альбом в ZIP)` (одиночный трек или склеенное видео скачивается напрямую файлом без `.zip`; альбомы, плейлисты и сеты пакуются в многочастный ZIP).
 - **Многочастные ZIP-архивы:** Большие загрузки автоматически делятся на части (например по 1.8 ГБ). Каждая часть скачивается по защищённой временной cookie и может быть удалена кнопкой `Удалить архив`.
 - **Политика качества Яндекс.Музыки (`auto` / `yes` / `no`):** В настройках Яндекс.Музыки (вкладка «Загрузчики») доступен выбор «Качать в lossy, если нет lossless»: `Автоматически` (по умолчанию: автосборка по таймеру качает как получится без вопросов, а ручная загрузка в UI спрашивает **1 раз** при проблемах с lossless (при активном плагине `yamdl_native`; предварительный выбор — для плейлистов) с продолжением по `resume_from_idx`), `Да` (никогда не спрашивает, всегда докачивает макс. доступный lossy) или `Нет` (никогда не спрашивает, строго пропускает треки без lossless).
 - **Безопасная отмена загрузки:** При остановке активного скачивания система предложит сохранить или удалить частично скачанные файлы.
@@ -466,6 +478,8 @@ sudo bash install.sh --downloaders-only
 | **TIDAL (`yadal`)** | PKCE OAuth (`pty`) | ✅ API TIDAL | ✅ API избранного | ✅ FLAC / Hi-Res | Сессия в RAM (`/dev/shm`), без открытого `TIDAL_TOKEN` |
 | **Яндекс.Музыка (`yamdl` / `yamdl_native`)** | Device Flow OAuth | ✅ `yandex-music-api` | ✅ Лайкнутые треки | ✅ FLAC / MP3 | Опциональный плагин `yamdl_native` качает в RAM без `--token` в `/proc`; поддержка HTTP/SOCKS5 прокси |
 | **Apple Music (`gamdl`)** | Прямой API (RAM) или локальный `apple-auth.json` | ✅ API поиска iTunes | ➖ Загрузка плейлиста | ✅ ALAC / AAC | Загрузка по одному треку (`--concurrent-downloads 1`); рекомендуется локальный импорт |
+| **Deezer (`streamrip`)** | Cookie ARL | ✅ Deezer API / ISRC | ➖ Загрузка плейлиста | ✅ FLAC / MP3 | Изолированный мини-venv `plugins/streamrip/venv/`; временный `/dev/shm` `config.toml` |
+| **yt-dlp** | Без входа (публично) / `cookies.txt` | ✅ YT Music, SC, Bandcamp | ➖ Загрузка плейлиста | ➖ Lossy (Opus/AAC/MP3) / FLAC на Bandcamp | Автономный бинарник в `plugins/ytdlp/`; недельный root-апдейтер с GPG; раздельные потоки видео (0% CPU) |
 
 ---
 

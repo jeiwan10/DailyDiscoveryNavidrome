@@ -10,8 +10,8 @@ const I18N = {
     win_logs: "📄 Execution Log (daily_discovery.log)",
     minimize: "Minimize",
     banner_title: "Daily Discovery & Lossless Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl",
-    banner_sub_standalone: "Downloaders-Only Mode • yadal / yamdl / gamdl",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl / deezer / yt-dlp",
+    banner_sub_standalone: "Downloaders-Only Mode • yadal / yamdl / gamdl / deezer / yt-dlp",
     mode_standalone: "Downloaders Only",
     lang_label: "Lang:",
     theme_label: "Theme:",
@@ -93,7 +93,8 @@ const I18N = {
     opt_various: "Various",
     opt_various_albums: "Various Albums",
     opt_music: "music",
-    opt_zip: "Download ZIP",
+    opt_zip: "Download (file for track / ZIP for album)",
+    opt_zip_force: "Download ZIP",
     btn_download: "Download »",
     sec_profile: "ListenBrainz & Service Settings",
     lbl_service_active: "Service active:",
@@ -327,6 +328,8 @@ const I18N = {
     btn_cancel_del: "Stop & delete files",
     btn_delete_job_files: "Delete files",
     btn_delete_archive: "Delete archive",
+    btn_delete_file: "Delete file",
+    opt_dl_browser_video: "Download file (direct / ZIP for playlist)",
     zip_part_lbl: "Part",
     tip_playlists: "Rebuild rotates the oldest idle slot (1..3). --init refreshes all 3. --dry-run simulates without writing. Local-only skips downloads. Sync LB Weekly updates only LB Weekly Exploration & Jams.",
     tip_nc_scan: "Runs Nextcloud occ files:scan for the selected directory so newly downloaded files appear in Nextcloud.",
@@ -387,6 +390,49 @@ const I18N = {
     lbl_az_budget: "Total ZIP storage budget (MB, 0=unlim):",
     lbl_az_free: "Min free disk reserve (MB):",
     btn_save_zip_limits: "Save ZIP Limits",
+    sec_admin_ytdlp: "yt-dlp: Updates & Global Limits",
+    btn_ytdlp_update: "Check & Update yt-dlp",
+    lbl_ytl_video: "Max video size (MB, 0=unlim):",
+    lbl_ytl_audio: "Max audio size (MB, 0=unlim):",
+    lbl_ytl_pl: "Max playlist items (1–500):",
+    btn_save_ytl: "Save yt-dlp Limits",
+    ytl_limits_saved: "yt-dlp global limits saved.",
+    ytl_upd_triggered: "Update check requested via systemd.path (refreshing status shortly)...",
+    ytl_upd_pending: "Update check is already pending.",
+    tip_admin_ytdlp: "yt-dlp updates run as root via weekly systemd timer or systemd.path trigger (never writable by www-data), checking SHA2-256SUMS + pinned GPG key and testing --version as nobody.\n\nGlobal limits protect low-RAM/disk VPS hosts via --max-filesize and download watchdog.",
+    lbl_prio_4: "4th priority:",
+    lbl_prio_5: "5th priority:",
+    providers_none_installed: "No optional downloader modules are currently installed. Run install.sh --update as root to install desired providers.",
+    deezer_auth_desc: "Uses Deezer ARL cookie encrypted per user (passed via ephemeral /dev/shm config.toml).",
+    tip_deezer_auth: "Public Deezer catalog search works without login. Downloading tracks requires an ARL cookie encrypted per user via HKDF-SHA256. Prefer a secondary account.",
+    btn_how_get_arl: "How to get ARL",
+    deezer_lbl_arl: "Deezer ARL cookie:",
+    deezer_ph_arl: "Paste 192-char hex ARL cookie value",
+    btn_deezer_save: "Save & Verify",
+    btn_deezer_clear: "Clear ARL",
+    deezer_lossy_lbl: "Lossy fallback if no FLAC:",
+    opt_deezer_lossy_yes: "Yes (MP3 320/128 fallback)",
+    deezer_verifying: "Verifying Deezer ARL...",
+    deezer_arl_cleared: "Deezer ARL cleared.",
+    ytdlp_auth_desc: "Public tracks and videos work without login. Optional Netscape cookies.txt are split by domain and merged without overwriting other services.",
+    tip_ytdlp_auth: "YouTube Music / SoundCloud / Bandcamp public tracks work with zero login. Uploading cookies.txt splits entries into separate encrypted files per service (bandcamp, soundcloud, youtube) and merges keys without overwriting other services.",
+    btn_how_get_cookies: "How to get cookies.txt",
+    ytdlp_lbl_cookie_svc: "Cookies service:",
+    opt_cookie_auto: "Auto (merge by domain)",
+    ytdlp_lbl_cookies_file: "Upload cookies.txt:",
+    btn_ytdlp_upload_cookies: "Upload",
+    ytdlp_proxy_title: "Optional: HTTP / SOCKS5 proxy for yt-dlp",
+    tip_ytdlp_proxy: "Optional proxy for yt-dlp (YouTube / YouTube Music / SoundCloud / Bandcamp) downloads and CLI search. Useful if YouTube blocks your VPS IP. Accepted formats: http://host:port, https://host:port, socks5://user:pass@host:port, socks5h://host:port. Stored encrypted per user.",
+    ytdlp_pick_cookies: "Select a cookies.txt file first.",
+    ytdlp_cookies_cleared: "Cookies cleared.",
+    lbl_ytdlp_source: "Music source:",
+    lbl_media_mode: "Media mode:",
+    opt_media_audio: "Audio only",
+    opt_media_video_sep: "Video: separate streams (no merge)",
+    opt_media_video_remux: "Video: single file (no re-encoding)",
+    opt_direct_separate_video: "Download separate files (video + audio)",
+    opt_direct_single_video: "Download video file directly",
+    lbl_video_container: "Container:",
     zip_limits_saved: "Server ZIP limits saved.",
     zip_usage_lbl: "Current ZIP storage used:",
     yamdl_probe_missing: "⚠ ffprobe missing (strict lossless verification unavailable)",
@@ -428,8 +474,8 @@ const I18N = {
     win_logs: "📄 Журнал выполнения (daily_discovery.log)",
     minimize: "Свернуть",
     banner_title: "Daily Discovery & Lossless Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl",
-    banner_sub_standalone: "Режим «только загрузчики» • yadal / yamdl / gamdl",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl / deezer / yt-dlp",
+    banner_sub_standalone: "Режим «только загрузчики» • yadal / yamdl / gamdl / deezer / yt-dlp",
     mode_standalone: "Только загрузчики",
     lang_label: "Язык:",
     theme_label: "Тема:",
@@ -511,7 +557,8 @@ const I18N = {
     opt_various: "Various",
     opt_various_albums: "Various Albums",
     opt_music: "music",
-    opt_zip: "Скачать ZIP",
+    opt_zip: "Скачать (трек файлом / альбом в ZIP)",
+    opt_zip_force: "Скачать ZIP",
     btn_download: "Скачать »",
     sec_profile: "Настройки ListenBrainz и сервиса",
     lbl_service_active: "Сервис активен:",
@@ -745,6 +792,8 @@ const I18N = {
     btn_cancel_del: "Стоп + удалить",
     btn_delete_job_files: "Удалить файлы",
     btn_delete_archive: "Удалить архив",
+    btn_delete_file: "Удалить файл",
+    opt_dl_browser_video: "Скачать файл (напрямую / ZIP для плейлиста)",
     zip_part_lbl: "Часть",
     tip_playlists: "Пересборка обновляет самый старый свободный слот (1..3). --init обновляет все 3. --dry-run — только проверка без записи. Локальный режим — без скачиваний. Обновить LB Weekly — принудительная сборка только LB Weekly Exploration и Jams.",
     tip_nc_scan: "Запускает Nextcloud occ files:scan для выбранной папки, чтобы новые треки сразу появились в Nextcloud.",
@@ -805,6 +854,49 @@ const I18N = {
     lbl_az_budget: "Общий бюджет ZIP на сервере (МБ, 0=без лим.):",
     lbl_az_free: "Мин. резерв свободного места (МБ):",
     btn_save_zip_limits: "Сохранить лимиты ZIP",
+    sec_admin_ytdlp: "yt-dlp: обновления и глобальные лимиты",
+    btn_ytdlp_update: "Проверить и обновить yt-dlp",
+    lbl_ytl_video: "Макс. размер видео (МБ, 0=без лим.):",
+    lbl_ytl_audio: "Макс. размер аудио (МБ, 0=без лим.):",
+    lbl_ytl_pl: "Макс. треков в плейлисте (1–500):",
+    btn_save_ytl: "Сохранить лимиты yt-dlp",
+    ytl_limits_saved: "Глобальные лимиты yt-dlp сохранены.",
+    ytl_upd_triggered: "Запрос обновления отправлен в systemd.path (статус скоро обновится)...",
+    ytl_upd_pending: "Проверка обновления уже ожидает выполнения.",
+    tip_admin_ytdlp: "Обновления yt-dlp выполняются от root через недельный systemd timer или триггер systemd.path (www-data не имеет прав на запись бинарника), со сверкой SHA2-256SUMS + закреплённого GPG-ключа и тестом --version от nobody.\n\nГлобальные лимиты защищают VPS с малым RAM/диском через --max-filesize и watchdog.",
+    lbl_prio_4: "4-й приоритет:",
+    lbl_prio_5: "5-й приоритет:",
+    providers_none_installed: "Сейчас не установлен ни один опциональный модуль загрузчика. Запустите install.sh --update от root для выбора нужных модулей.",
+    deezer_auth_desc: "Использует cookie ARL, зашифрованный для каждого пользователя (передаётся только через временный config.toml в /dev/shm).",
+    tip_deezer_auth: "Публичный поиск по Deezer работает без входа. Для скачивания треков нужен ARL cookie, который шифруется ключом HKDF-SHA256. Рекомендуется отдельный аккаунт.",
+    btn_how_get_arl: "Как получить ARL",
+    deezer_lbl_arl: "Cookie ARL Deezer:",
+    deezer_ph_arl: "Вставьте значение ARL (192 hex-символа)",
+    btn_deezer_save: "Сохранить и проверить",
+    btn_deezer_clear: "Очистить ARL",
+    deezer_lossy_lbl: "Качать lossy, если нет FLAC:",
+    opt_deezer_lossy_yes: "Да (откат на MP3 320/128)",
+    deezer_verifying: "Проверка Deezer ARL...",
+    deezer_arl_cleared: "Deezer ARL удалён.",
+    ytdlp_auth_desc: "Публичные треки и видео работают без входа. Опциональные cookies.txt автоматически делятся по доменам и дополняются без перезаписи других сервисов.",
+    tip_ytdlp_auth: "YouTube Music / SoundCloud / Bandcamp для публичных релизов работают без логина. При загрузке cookies.txt сервер раскладывает куки в отдельные шифрованные файлы (bandcamp, soundcloud, youtube) и дополняет ключи без затирания других сервисов.",
+    btn_how_get_cookies: "Как получить cookies.txt",
+    ytdlp_lbl_cookie_svc: "Сервис cookies:",
+    opt_cookie_auto: "Авто (дополнить по доменам)",
+    ytdlp_lbl_cookies_file: "Загрузить cookies.txt:",
+    btn_ytdlp_upload_cookies: "Загрузить",
+    ytdlp_proxy_title: "Опционально: HTTP / SOCKS5 прокси для yt-dlp",
+    tip_ytdlp_proxy: "Опциональный прокси для скачивания и поиска через yt-dlp (YouTube / YouTube Music / SoundCloud / Bandcamp). Полезен, если YouTube блокирует IP вашего VPS. Форматы: http://host:port, https://host:port, socks5://user:pass@host:port, socks5h://host:port. Хранится зашифрованным для каждого пользователя.",
+    ytdlp_pick_cookies: "Сначала выберите файл cookies.txt.",
+    ytdlp_cookies_cleared: "Cookies очищены.",
+    lbl_ytdlp_source: "Музыкальный сервис:",
+    lbl_media_mode: "Режим загрузки:",
+    opt_media_audio: "Только аудио",
+    opt_media_video_sep: "Видео: без склейки (отдельные потоки)",
+    opt_media_video_remux: "Видео: склейка в один файл (без перекодирования)",
+    opt_direct_separate_video: "Скачать раздельно (видео + аудио)",
+    opt_direct_single_video: "Скачать видеофайлом напрямую",
+    lbl_video_container: "Контейнер:",
     zip_limits_saved: "Серверные лимиты ZIP сохранены.",
     zip_usage_lbl: "Сейчас занято ZIP-архивами:",
     yamdl_probe_missing: "⚠ не найден ffprobe (строгая проверка потока недоступна)",
@@ -882,6 +974,14 @@ let gamdlPoll = null;
 let gamdlApiPoll = null;
 let savedStorageState = {};
 let yamdlLossyPolicy = "auto";
+let installedProviders = ["yadal", "yamdl", "gamdl"];
+const PROVIDER_LABELS = {
+  yadal: "TIDAL (yadal)",
+  yamdl: "Yandex Music (yamdl)",
+  gamdl: "Apple Music (gamdl)",
+  deezer: "Deezer (streamrip)",
+  ytdlp: "yt-dlp (YT Music / SoundCloud / Bandcamp)",
+};
 let lastPlaylistParams = null;
 let lastPlaylistSchedule = null;
 const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
@@ -1024,7 +1124,14 @@ function applyAppModeVisibility() {
   }
   const sub = document.getElementById("banner-subtitle");
   if (sub) {
-    sub.textContent = standalone ? t("banner_sub_standalone") : t("banner_sub_full");
+    if (isAuthed && Array.isArray(installedProviders)) {
+      const provTxt = installedProviders.length ? installedProviders.join(" / ") : "—";
+      sub.textContent = standalone
+        ? `${t("mode_standalone")} • ${provTxt}`
+        : `Navidrome • ListenBrainz • ${provTxt}`;
+    } else {
+      sub.textContent = standalone ? t("banner_sub_standalone") : t("banner_sub_full");
+    }
   }
   const loginHint = document.getElementById("login-hint-text");
   if (loginHint) {
@@ -1617,6 +1724,16 @@ async function loadConfig(opts = {}) {
         : "";
     }
 
+    const provList = Array.isArray(cfg.providers) ? cfg.providers : [];
+    const availMap = {};
+    provList.forEach((p) => { availMap[p.name] = Boolean(p.available); });
+    installedProviders = provList.filter((p) => Boolean(p.available)).map((p) => p.name);
+    syncInstalledProviderVisibility(availMap, provList);
+    if (!preserveForms) {
+      const userPrio2 = Array.isArray(prof.provider_priority) ? prof.provider_priority : ["yadal", "yamdl", "gamdl"];
+      renderProviderPrioritySlots(userPrio2, preserveForms);
+    }
+
     const overviewEl = document.getElementById("auth-overview-badges");
     const alertsEl = document.getElementById("token-alerts");
     overviewEl.replaceChildren();
@@ -1638,10 +1755,12 @@ async function loadConfig(opts = {}) {
 
     let anyProvAuth = false;
     (cfg.providers || []).forEach((p) => {
-      if (p.authenticated) {
+      if (p.available && p.authenticated) {
         anyProvAuth = true;
       }
-      overviewEl.appendChild(makeBadge(`${p.name}: ${p.authenticated ? "OK" : "NO"}`, Boolean(p.authenticated)));
+      if (p.available) {
+        overviewEl.appendChild(makeBadge(`${p.name}: ${p.authenticated ? "OK" : "NO"}`, Boolean(p.authenticated)));
+      }
       if (p.name === "gamdl" && p.storefront) {
         const optAuto = document.getElementById("opt-storefront-auto");
         if (optAuto) {
@@ -1658,6 +1777,15 @@ async function loadConfig(opts = {}) {
         renderYamdlLossyStatus(yamdlLossyPolicy, p);
         const natLeg = document.getElementById("yamdl-native-legend");
         if (natLeg) natLeg.style.display = p.native_ready ? "" : "none";
+      }
+      if (p.name === "ytdlp") {
+        renderYtdlpProxyStatus(p);
+        renderYtdlpCookiesSummary(p.cookies_summary || {});
+      }
+      if (p.name === "deezer") {
+        const dlpSel = document.getElementById("deezer-lossy-policy");
+        if (dlpSel && !preserveForms) dlpSel.value = (p.lossy_policy === "no" ? "no" : "yes");
+        renderDeezerLossyStatus(p.lossy_policy || "yes");
       }
 
       const lineEl = document.getElementById(p.name + "-status-line");
@@ -1677,7 +1805,7 @@ async function loadConfig(opts = {}) {
           }
         }
       }
-      if (p.expired) {
+      if (p.available && p.expired) {
         const box = document.createElement("div");
         box.className = "notice-box";
         box.textContent = "⚠ " + t("tok_expired_alert").replace("{name}", p.display_name);
@@ -1946,7 +2074,8 @@ function buildJobCard(job) {
         const delArchBtn = document.createElement("button");
         delArchBtn.type = "button";
         delArchBtn.className = "btn-retro btn-tonal";
-        delArchBtn.textContent = t("btn_delete_archive");
+        const isZipPart = String(pt.zip_filename || "").toLowerCase().endsWith(".zip");
+        delArchBtn.textContent = isZipPart ? t("btn_delete_archive") : t("btn_delete_file");
         delArchBtn.addEventListener("click", () => deleteZipArchive(job.job_id, pt.part));
         row.appendChild(delArchBtn);
       }
@@ -2094,15 +2223,34 @@ function renderAllJobsViews() {
 
 async function pollUnifiedJobs() {
   if (!isAuthed) return;
+  if (isJobsPollInFlight) {
+    jobsPollQueued = true;
+    return;
+  }
+  isJobsPollInFlight = true;
+  lastJobsPollTs = Date.now();
   try {
     const res = await apiFetch("./api/jobs?limit=30");
-    if (handleUnauthorized(res) || !res.ok) return;
+    if (handleUnauthorized(res)) return;
+    if (!res.ok) {
+      jobsPollBackoffUntil = Date.now() + JOBS_IDLE_POLL_MS;
+      return;
+    }
     const data = await res.json();
+    jobsPollBackoffUntil = 0;
     cachedAllJobs = Array.isArray(data.jobs) ? data.jobs : [];
     lastQueueLen = Number(data.queue_len || 0);
     updateLiveStatus();
     renderAllJobsViews();
-  } catch (e) {}
+  } catch (e) {
+    jobsPollBackoffUntil = Date.now() + JOBS_IDLE_POLL_MS;
+  } finally {
+    isJobsPollInFlight = false;
+    if (jobsPollQueued) {
+      jobsPollQueued = false;
+      if (isAuthed) pollUnifiedJobs();
+    }
+  }
 }
 
 async function loadWarmupJobs() {
@@ -2113,11 +2261,15 @@ async function loadWarmupJobs() {
 // --- Search inside Downloader Advanced Block ---
 function syncSearchStorefrontVisibility() {
   const pSel = document.getElementById("search-provider");
-  const isApple = Boolean(pSel && pSel.value === "gamdl");
+  const pname = pSel ? pSel.value : "";
+  const isApple = pname === "gamdl";
+  const isYtdlp = pname === "ytdlp";
   const sfRow = document.getElementById("search-storefront-row");
+  const ytRow = document.getElementById("search-ytdlp-source-row");
   const qRow = document.getElementById("search-query-row");
   const appleFields = document.getElementById("search-apple-fields");
   if (sfRow) sfRow.style.display = isApple ? "" : "none";
+  if (ytRow) ytRow.style.display = isYtdlp ? "" : "none";
   if (qRow) qRow.style.display = isApple ? "none" : "";
   if (appleFields) appleFields.style.display = isApple ? "" : "none";
 }
@@ -2160,7 +2312,9 @@ document.getElementById("searchForm").addEventListener("submit", async (e) => {
   try {
     const sfVal = document.getElementById("search-storefront")?.value || "";
     const sfQuery = (provider === "gamdl" && sfVal && sfVal !== "auto") ? `&storefront=${encodeURIComponent(sfVal)}` : "";
-    const url = `./api/providers/${encodeURIComponent(provider)}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(stype)}&limit=20${sfQuery}${extraQuery}`;
+    const ytSrc = document.getElementById("search-ytdlp-source")?.value || "ytmusic";
+    const ytQuery = (provider === "ytdlp") ? `&source=${encodeURIComponent(ytSrc)}` : "";
+    const url = `./api/providers/${encodeURIComponent(provider)}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(stype)}&limit=20${sfQuery}${ytQuery}${extraQuery}`;
     const res = await apiFetch(url);
     if (handleUnauthorized(res)) return;
     const d = await res.json().catch(() => ({}));
@@ -2206,6 +2360,9 @@ document.getElementById("searchForm").addEventListener("submit", async (e) => {
       dlBtn.addEventListener("click", () => {
         document.getElementById("dl-provider").value = it.provider || provider;
         document.getElementById("tidal-url").value = it.url;
+        const mm = document.getElementById("dl-media-mode");
+        if (mm) mm.value = "audio";
+        syncDlVideoModeVisibility();
         document.getElementById("dlForm").dispatchEvent(new Event("submit", { cancelable: true }));
       });
       tdBtn.appendChild(dlBtn);
@@ -2281,8 +2438,16 @@ async function startWarmupFavorites(source) {
 
 // --- Logs & Poll Loop ---
 const AUTO_REFRESH_MAX_MS = 30 * 60 * 1000;
+const JOBS_IDLE_POLL_MS = 69000;
+const JOBS_ACTIVE_POLL_MS = 5000;
+const LOGS_AUTO_POLL_MS = 5000;
 let autoRefreshUntilTs = 0;
 let lastJobsPollTs = 0;
+let lastLogsPollTs = 0;
+let jobsPollBackoffUntil = 0;
+let isJobsPollInFlight = false;
+let jobsPollQueued = false;
+let isLogsPollInFlight = false;
 
 function updateAutoRefreshLabel() {
   const lbl = document.getElementById("log-interval-lbl");
@@ -2308,29 +2473,42 @@ document.getElementById("autoRefresh")?.addEventListener("change", (ev) => {
 });
 
 function hasActiveJobs() {
-  return cachedAllJobs.some((j) => ["queued", "running", "downloading"].includes(String(j.status || "")));
+  return cachedAllJobs.some((j) => ["queued", "running"].includes(String(j.status || "")));
+}
+
+function shouldPollJobsNow(nowMs) {
+  if (nowMs < jobsPollBackoffUntil) return false;
+  const minGapMs = hasActiveJobs() ? JOBS_ACTIVE_POLL_MS : JOBS_IDLE_POLL_MS;
+  return (nowMs - lastJobsPollTs) >= minGapMs;
 }
 
 async function refreshLogs(force = false) {
   if (!isAuthed) return;
   if (!force && document.hidden) return;
+  const nowMs = Date.now();
   const autoRefreshEl = document.getElementById("autoRefresh");
-  if (autoRefreshEl && autoRefreshEl.checked && autoRefreshUntilTs > 0 && Date.now() >= autoRefreshUntilTs) {
+  if (autoRefreshEl && autoRefreshEl.checked && autoRefreshUntilTs > 0 && nowMs >= autoRefreshUntilTs) {
     autoRefreshEl.checked = false;
     autoRefreshUntilTs = 0;
     updateAutoRefreshLabel();
     showToast(t("log_auto_expired"), "info");
   }
   if (!force && (!autoRefreshEl || !autoRefreshEl.checked)) {
-    const minGapMs = hasActiveJobs() ? 2000 : 10000;
-    if (Date.now() - lastJobsPollTs >= minGapMs) {
-      lastJobsPollTs = Date.now();
+    if (shouldPollJobsNow(nowMs)) {
       await pollUnifiedJobs();
     }
     return;
   }
+  if (!force && (nowMs - lastLogsPollTs) < LOGS_AUTO_POLL_MS) {
+    if (shouldPollJobsNow(nowMs)) {
+      await pollUnifiedJobs();
+    }
+    return;
+  }
+  if (isLogsPollInFlight) return;
+  isLogsPollInFlight = true;
+  lastLogsPollTs = nowMs;
   updateAutoRefreshLabel();
-  lastJobsPollTs = Date.now();
   try {
     const sel = window.getSelection();
     const pre = document.getElementById("logs");
@@ -2358,8 +2536,13 @@ async function refreshLogs(force = false) {
         pre.scrollTop = atBottom ? pre.scrollHeight : prevTop;
       }
     }
-    await pollUnifiedJobs();
-  } catch (e) {}
+    if (force || shouldPollJobsNow(Date.now())) {
+      await pollUnifiedJobs();
+    }
+  } catch (e) {
+  } finally {
+    isLogsPollInFlight = false;
+  }
 }
 
 // --- Provider Auth ---
@@ -3028,6 +3211,9 @@ async function loadAdminOverview() {
     const gh = document.getElementById("gl-limits-hint");
     if (gh) gh.textContent = currentLang === "ru" ? `Мин. доля своей библиотеки: ${gl.min_local_pct}%` : `Min own library share: ${gl.min_local_pct}%`;
   }
+  if (d.ytdlp_status || d.ytdlp_limits) {
+    renderAdminYtdlp(d.ytdlp_status || null, d.ytdlp_limits || null);
+  }
   if (d.zip_limits) {
     const zl = d.zip_limits;
     const pEl = document.getElementById("az-part-mb"); if (pEl && document.activeElement !== pEl) pEl.value = zl.zip_part_max_mb;
@@ -3607,6 +3793,71 @@ document.getElementById("adminJobsRetentionForm")?.addEventListener("submit", as
   loadAdminOverview();
 });
 
+function renderAdminYtdlp(st, lim) {
+  const stEl = document.getElementById("admin-ytdlp-status");
+  if (stEl && st) {
+    const ver = st.current_version || (st.installed ? "installed" : "not installed");
+    const lat = st.latest_version ? ` → latest: ${st.latest_version}` : "";
+    const chk = st.checked_at ? new Date(st.checked_at * 1000).toLocaleString() : t("sched_never");
+    const gpgTxt = st.gpg_verified ? "GPG ✔" : `GPG: ${st.gpg_note || "not verified"}`;
+    const jsTxt = st.js_runtime ? `JS: ${st.js_runtime}` : "JS: missing!";
+    const ytmTxt = `ytmusicapi: ${st.ytmusicapi_ready ? "OK" : "missing"}`;
+    const lines = [
+      `Binary: ${st.installed ? "OK" : "MISSING"} (${ver}${lat}) • Status: ${st.status || "idle"}${st.trigger_pending ? " [pending]" : ""}`,
+      `${gpgTxt} • ${jsTxt} • ${ytmTxt} • Checked: ${chk}`,
+    ];
+    if (st.sha256) lines.push(`SHA-256: ${String(st.sha256).slice(0, 16)}...`);
+    if (st.error) lines.push(`⚠ ${st.error}`);
+    stEl.textContent = lines.join("\n");
+  }
+  if (lim) {
+    const vEl = document.getElementById("ytl-video-mb"); if (vEl && document.activeElement !== vEl) vEl.value = lim.max_video_mb;
+    const aEl = document.getElementById("ytl-audio-mb"); if (aEl && document.activeElement !== aEl) aEl.value = lim.max_audio_mb;
+    const pEl = document.getElementById("ytl-pl-items"); if (pEl && document.activeElement !== pEl) pEl.value = lim.max_playlist_items;
+  }
+}
+
+async function refreshAdminYtdlpStatus() {
+  if (!isAuthed || !isAdmin) return;
+  const res = await apiFetch("./api/admin/ytdlp/status");
+  if (handleUnauthorized(res) || !res.ok) return;
+  const d = await res.json().catch(() => ({}));
+  renderAdminYtdlp(d.status || null, d.limits || null);
+}
+
+async function triggerAdminYtdlpUpdate() {
+  const btn = document.getElementById("btn-ytdlp-update");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("./api/admin/ytdlp/update", { method: "POST" });
+    if (handleUnauthorized(res)) return;
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) {
+      showToast(d.detail || "Error", "err");
+      return;
+    }
+    if (d.status) renderAdminYtdlp(d.status, null);
+    showToast(d.already_pending ? t("ytl_upd_pending") : t("ytl_upd_triggered"), "info");
+    setTimeout(refreshAdminYtdlpStatus, 3000);
+    setTimeout(refreshAdminYtdlpStatus, 8000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.getElementById("adminYtdlpLimitsForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/admin/ytdlp/limits", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    showToast(data.detail || "Error", "err");
+    return;
+  }
+  renderAdminYtdlp(null, data.limits || null);
+  showToast(t("ytl_limits_saved"), "ok");
+});
+
 document.getElementById("adminZipLimitsForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   const res = await apiFetch("./api/admin/zip-limits", { method: "POST", body: new FormData(e.target) });
@@ -3861,11 +4112,11 @@ checkAuthAndBoot();
 setInterval(() => refreshLogs(false), 2000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && isAuthed) {
-    lastJobsPollTs = Date.now();
-    pollUnifiedJobs();
     const chk = document.getElementById("autoRefresh");
     if (chk && chk.checked && autoRefreshUntilTs > Date.now()) {
       refreshLogs(true);
+    } else if (Date.now() >= jobsPollBackoffUntil) {
+      pollUnifiedJobs();
     }
   }
 });
@@ -3905,34 +4156,97 @@ async function cancelAndRemoveJob(jobId) {
 // ==========================================================================
 // DOWNLOADER PRIORITY SLOTS (Smart Swap & Exclude)
 // ==========================================================================
+function syncInstalledProviderVisibility(availMap, provList) {
+  const anyAvail = (installedProviders.length > 0);
+  const noneNotice = document.getElementById("providers-none-notice");
+  if (noneNotice) noneNotice.style.display = anyAvail ? "none" : "";
+
+  document.querySelectorAll("[data-provider]").forEach((el) => {
+    const p = el.getAttribute("data-provider");
+    if (!p) return;
+    el.style.display = availMap[p] ? "" : "none";
+  });
+
+  const filterSelectOptions = (selId, keepAuto) => {
+    const sel = document.getElementById(selId);
+    if (!sel) return;
+    let firstVis = "";
+    Array.from(sel.options).forEach((opt) => {
+      if (keepAuto && opt.value === "auto") {
+        opt.hidden = false;
+        opt.disabled = false;
+        return;
+      }
+      const vis = Boolean(availMap[opt.value]);
+      opt.hidden = !vis;
+      opt.disabled = !vis;
+      if (vis && !firstVis) firstVis = opt.value;
+    });
+    const curOpt = sel.options[sel.selectedIndex];
+    if (!curOpt || curOpt.disabled) {
+      sel.value = keepAuto ? "auto" : (firstVis || "");
+    }
+  };
+  filterSelectOptions("search-provider", false);
+  filterSelectOptions("dl-provider", true);
+  syncSearchStorefrontVisibility();
+  syncDlVideoModeVisibility();
+}
+
 function renderProviderPrioritySlots(prioList, preserveInputs = false) {
-  const s1 = document.getElementById("prio-slot-1");
-  const s2 = document.getElementById("prio-slot-2");
-  const s3 = document.getElementById("prio-slot-3");
   const hidden = document.getElementById("prof-prio");
-  if (!s1 || !s2 || !s3 || !hidden) return;
-
-  const valid = ["yadal", "yamdl", "gamdl"];
-  const clean = (prioList || []).filter((p) => valid.includes(p));
-  hidden.value = clean.length ? clean.join(",") : "none";
-
+  if (!hidden) return;
+  const avail = installedProviders.length ? installedProviders : [];
+  const valid = ["yadal", "yamdl", "gamdl", "deezer", "ytdlp"];
+  const clean = (prioList || []).filter((p) => valid.includes(p) && avail.includes(p));
   if (!preserveInputs) {
-    s1.value = clean[0] || "none";
-    s2.value = clean[1] || "none";
-    s3.value = clean[2] || "none";
+    hidden.value = clean.length ? clean.join(",") : "none";
+  }
+
+  const slotCount = Math.max(1, Math.min(5, avail.length || 1));
+  for (let idx = 1; idx <= 5; idx++) {
+    const row = document.getElementById("prio-row-" + idx);
+    const sel = document.getElementById("prio-slot-" + idx);
+    if (!row || !sel) continue;
+    if (idx > slotCount) {
+      row.style.display = "none";
+      sel.replaceChildren();
+      continue;
+    }
+    row.style.display = "";
+    const prevVal = sel.value;
+    sel.replaceChildren();
+    avail.forEach((pname) => {
+      const opt = document.createElement("option");
+      opt.value = pname;
+      opt.textContent = PROVIDER_LABELS[pname] || pname;
+      sel.appendChild(opt);
+    });
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "none";
+    noneOpt.textContent = t("opt_prio_none");
+    sel.appendChild(noneOpt);
+
+    if (!preserveInputs) {
+      sel.value = clean[idx - 1] || "none";
+    } else if (avail.includes(prevVal) || prevVal === "none") {
+      sel.value = prevVal;
+    } else {
+      sel.value = "none";
+    }
   }
 }
 
 function onPrioritySlotChange(changedEl) {
-  const s1 = document.getElementById("prio-slot-1");
-  const s2 = document.getElementById("prio-slot-2");
-  const s3 = document.getElementById("prio-slot-3");
   const hidden = document.getElementById("prof-prio");
-  if (!s1 || !s2 || !s3 || !hidden || !changedEl) return;
-
+  if (!hidden || !changedEl) return;
+  const slots = [];
+  for (let idx = 1; idx <= 5; idx++) {
+    const row = document.getElementById("prio-row-" + idx);
+    const sel = document.getElementById("prio-slot-" + idx);
+    if (row && sel && row.style.display !== "none") slots.push(sel);
+  }
   const changedVal = changedEl.value;
-  const slots = [s1, s2, s3];
-
   if (changedVal !== "none") {
     slots.forEach((s) => {
       if (s !== changedEl && s.value === changedVal) {
@@ -3940,10 +4254,60 @@ function onPrioritySlotChange(changedEl) {
       }
     });
   }
-
-  const active = slots.map((s) => s.value).filter((v) => v !== "none");
+  const active = slots.map((s) => s.value).filter((v) => v && v !== "none");
   hidden.value = active.length ? active.join(",") : "none";
 }
+
+function syncDlVideoModeVisibility() {
+  const provSel = document.getElementById("dl-provider");
+  const urlInp = document.getElementById("tidal-url");
+  const wrap = document.getElementById("dl-ytdlp-media-wrap");
+  const modeSel = document.getElementById("dl-media-mode");
+  const contRow = document.getElementById("dl-video-container-row");
+  const targetSel = document.getElementById("tidal-target");
+  if (!wrap || !modeSel || !targetSel) return;
+
+  const pVal = provSel ? provSel.value : "auto";
+  const uVal = (urlInp ? urlInp.value : "").trim().toLowerCase();
+  const isYtVideoUrl = /^https:\/\/(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)\//i.test(uVal);
+  const isYtMusicUrl = /^https:\/\/music\.youtube\.com\//i.test(uVal);
+  const showWrap = (pVal === "ytdlp") || (pVal === "auto" && (isYtVideoUrl || isYtMusicUrl));
+  wrap.style.display = showWrap ? "" : "none";
+  if (!showWrap) {
+    modeSel.value = "audio";
+  }
+
+  const isVideo = showWrap && modeSel.value !== "audio";
+  if (contRow) contRow.style.display = (showWrap && modeSel.value === "video_remux") ? "" : "none";
+  Array.from(targetSel.options).forEach((opt) => {
+    if (opt.value === "direct") {
+      opt.disabled = !isVideo;
+      opt.hidden = !isVideo;
+      opt.style.display = isVideo ? "" : "none";
+      if (isVideo) {
+        opt.textContent = (modeSel.value === "video_remux")
+          ? t("opt_direct_single_video")
+          : t("opt_direct_separate_video");
+      }
+    } else if (opt.value !== "zip") {
+      opt.disabled = isVideo;
+      opt.hidden = isVideo;
+    }
+  });
+  const zipOpt = targetSel.querySelector('option[value="zip"]');
+  if (zipOpt) {
+    zipOpt.textContent = isVideo ? t("opt_zip_force") : t("opt_zip");
+  }
+  if (isVideo && targetSel.value !== "direct" && targetSel.value !== "zip") {
+    targetSel.value = "direct";
+  } else if (!isVideo && targetSel.value === "direct") {
+    targetSel.value = "various";
+  }
+}
+
+document.getElementById("dl-provider")?.addEventListener("change", syncDlVideoModeVisibility);
+document.getElementById("tidal-url")?.addEventListener("input", syncDlVideoModeVisibility);
+document.getElementById("dl-media-mode")?.addEventListener("change", syncDlVideoModeVisibility);
 
 function renderYamdlLossyStatus(pol, info = null) {
   const el = document.getElementById("yamdl-lossy-status");
@@ -4002,6 +4366,184 @@ document.getElementById("yamdlProxyForm")?.addEventListener("submit", async (e) 
   renderYamdlProxyStatus(d);
   showToast(d.has_proxy ? `${t("yamdl_proxy_saved")} ${d.proxy_masked}` : t("yamdl_proxy_cleared"), "ok");
 });
+
+function renderDeezerLossyStatus(pol) {
+  const el = document.getElementById("deezer-lossy-status");
+  if (!el) return;
+  el.textContent = `${t("deezer_lossy_lbl")} ${t(pol === "no" ? "opt_yamdl_lossy_no" : "opt_deezer_lossy_yes")}`;
+}
+
+document.getElementById("deezerAuthForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("deezer-arl-input");
+  const stEl = document.getElementById("deezer-auth-status");
+  const fd = new FormData();
+  fd.append("arl", (inp?.value || "").trim());
+  if (stEl) stEl.textContent = t("deezer_verifying");
+  const res = await apiFetch("./api/providers/deezer/auth", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (inp) inp.value = "";
+  if (stEl) {
+    stEl.replaceChildren();
+    if (res.ok && d.ok) {
+      if (d.authenticated) {
+        stEl.appendChild(makeBadge(`✔ OK (${d.country || "?"}, lossless=${d.lossless ? "yes" : "no"})`, true));
+      } else {
+        stEl.textContent = t("deezer_arl_cleared");
+      }
+      loadConfig({ preserveForms: true });
+    } else {
+      stEl.appendChild(makeBadge("✖ " + (d.detail || "Error"), false));
+    }
+  }
+});
+
+async function verifyDeezerSession() {
+  const stEl = document.getElementById("deezer-auth-status");
+  if (stEl) stEl.textContent = t("deezer_verifying");
+  const res = await apiFetch("./api/providers/deezer/auth/verify", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (stEl) {
+    stEl.replaceChildren();
+    if (res.ok && d.ok) {
+      stEl.appendChild(makeBadge(`✔ OK (${d.country || "?"}, lossless=${d.lossless ? "yes" : "no"})`, true));
+    } else {
+      stEl.appendChild(makeBadge("✖ " + (d.error || d.detail || "Error"), false));
+    }
+  }
+}
+
+async function clearDeezerArl() {
+  const res = await apiFetch("./api/providers/deezer/auth", { method: "DELETE" });
+  if (handleUnauthorized(res)) return;
+  const stEl = document.getElementById("deezer-auth-status");
+  if (stEl) stEl.textContent = t("deezer_arl_cleared");
+  showToast(t("deezer_arl_cleared"), "info");
+  loadConfig({ preserveForms: true });
+}
+
+document.getElementById("deezerLossyPolicyForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/providers/deezer/lossy-policy", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || "Error", "err");
+    return;
+  }
+  renderDeezerLossyStatus(d.policy || "yes");
+});
+
+function renderYtdlpCookiesSummary(summary) {
+  const wrap = document.getElementById("ytdlp-cookies-summary");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  const labels = { bandcamp: "Bandcamp", soundcloud: "SoundCloud", youtube: "YouTube" };
+  ["bandcamp", "soundcloud", "youtube"].forEach((svc) => {
+    const info = (summary && summary[svc]) || { present: false, count: 0 };
+    const pill = document.createElement("span");
+    pill.style.cssText = "display:inline-flex;align-items:center;gap:4px;";
+    pill.appendChild(makeBadge(`${labels[svc]}: ${info.present ? `✔ (${info.count})` : "✖"}`, Boolean(info.present)));
+    if (info.present) {
+      const clrBtn = document.createElement("button");
+      clrBtn.type = "button";
+      clrBtn.className = "btn-retro btn-tonal";
+      clrBtn.style.cssText = "padding:1px 6px;font-size:10px;";
+      clrBtn.textContent = "✕";
+      clrBtn.title = `Clear ${labels[svc]}`;
+      clrBtn.addEventListener("click", () => clearYtdlpCookies(svc));
+      pill.appendChild(clrBtn);
+    }
+    wrap.appendChild(pill);
+  });
+}
+
+async function uploadYtdlpCookies() {
+  const inp = document.getElementById("ytdlp-cookies-file");
+  const svcSel = document.getElementById("ytdlp-cookie-service");
+  const msgEl = document.getElementById("ytdlp-cookies-msg");
+  if (!inp || !inp.files || !inp.files[0]) {
+    if (msgEl) msgEl.textContent = t("ytdlp_pick_cookies");
+    return;
+  }
+  const fd = new FormData();
+  fd.append("file", inp.files[0]);
+  fd.append("service", svcSel ? svcSel.value : "auto");
+  const res = await apiFetch("./api/providers/ytdlp/cookies", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  inp.value = "";
+  if (res.ok && d.ok) {
+    renderYtdlpCookiesSummary(d.cookies_summary || {});
+    if (msgEl) msgEl.textContent = "✔ " + (d.message || "Saved");
+    loadConfig({ preserveForms: true });
+  } else {
+    if (msgEl) msgEl.textContent = "✖ " + (d.detail || "Error");
+  }
+}
+
+async function clearYtdlpCookies(service = "all") {
+  const res = await apiFetch(`./api/providers/ytdlp/cookies?service=${encodeURIComponent(service)}`, { method: "DELETE" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  const msgEl = document.getElementById("ytdlp-cookies-msg");
+  if (res.ok && d.ok) {
+    renderYtdlpCookiesSummary(d.cookies_summary || {});
+    if (msgEl) msgEl.textContent = `${t("ytdlp_cookies_cleared")} (${service})`;
+    loadConfig({ preserveForms: true });
+  }
+}
+
+function renderYtdlpProxyStatus(info) {
+  const el = document.getElementById("ytdlp-proxy-status");
+  if (!el) return;
+  if (info && info.proxy_blocked_by_policy) {
+    el.textContent = ((info.has_proxy && info.proxy_masked) ? `${t("yamdl_proxy_saved")} ${info.proxy_masked} • ` : "") + t("yamdl_proxy_blocked_policy");
+    return;
+  }
+  if (info && info.has_proxy && info.proxy_masked) {
+    el.textContent = `${t("yamdl_proxy_saved")} ${info.proxy_masked}`;
+  } else {
+    el.textContent = t("yamdl_proxy_none");
+  }
+}
+
+document.getElementById("ytdlpProxyForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("ytdlp-proxy-input");
+  const fd = new FormData();
+  fd.append("proxy_url", (inp?.value || "").trim());
+  const res = await apiFetch("./api/providers/ytdlp/proxy", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || "Error", "err");
+    return;
+  }
+  if (inp) inp.value = "";
+  renderYtdlpProxyStatus(d);
+  showToast(d.has_proxy ? `${t("yamdl_proxy_saved")} ${d.proxy_masked}` : t("yamdl_proxy_cleared"), "ok");
+  loadConfig({ preserveForms: true });
+});
+
+async function clearYtdlpProxy() {
+  const fd = new FormData();
+  fd.append("proxy_url", "");
+  const res = await apiFetch("./api/providers/ytdlp/proxy", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || "Error", "err");
+    return;
+  }
+  const inp = document.getElementById("ytdlp-proxy-input");
+  if (inp) inp.value = "";
+  renderYtdlpProxyStatus(d);
+  showToast(t("yamdl_proxy_cleared"), "info");
+  loadConfig({ preserveForms: true });
+}
 
 async function clearYamdlProxy() {
   const fd = new FormData();
@@ -4091,6 +4633,10 @@ const ALLOWED_LOCAL_DOCS = new Set([
   "SECURITY.md",
   "docs/DOCUMENTATION_EN.md",
   "docs/DOCUMENTATION_RU.md",
+  "docs/COOKIES_GUIDE_EN.md",
+  "docs/COOKIES_GUIDE_RU.md",
+  "docs/DEEZER_ARL_EN.md",
+  "docs/DEEZER_ARL_RU.md",
   "LICENSE",
   "licenses/yadal.txt",
   "LICENSE-yadal-GPL3.txt",
@@ -4441,14 +4987,15 @@ async function goDocsBack() {
   });
 }
 
-async function openDocsModal() {
+async function openDocsModal(initialPath = "README.md") {
   const modal = document.getElementById("docs-modal");
   const back = document.getElementById("docs-modal-backdrop");
   if (!modal || !back) return;
+  const targetDoc = ALLOWED_LOCAL_DOCS.has(initialPath) ? initialPath : "README.md";
   hideHelpPopover();
   toggleMobileDrawer(false);
   docsHistory = [];
-  currentDocPath = "README.md";
+  currentDocPath = targetDoc;
   currentDocLang = currentLang;
   updateDocsBackButton();
   modal.classList.add("open");
@@ -4456,7 +5003,7 @@ async function openDocsModal() {
   modal.setAttribute("aria-hidden", "false");
   back.setAttribute("aria-hidden", "false");
   document.body.classList.add("docs-open");
-  await loadDocIntoModal("README.md", { pushHistory: false, langOverride: currentLang });
+  await loadDocIntoModal(targetDoc, { pushHistory: false, langOverride: currentLang });
 }
 
 function closeDocsModal() {
@@ -4510,7 +5057,12 @@ document.addEventListener("click", (e) => {
     case "drawer-open": toggleMobileDrawer(true); break;
     case "drawer-close": toggleMobileDrawer(false); break;
     case "logout": logoutUser(); break;
-    case "open-docs": openDocsModal(); break;
+    case "open-docs": openDocsModal("README.md"); break;
+    case "open-doc-file": {
+      const targetDoc = (currentLang === "ru" ? el.getAttribute("data-doc-ru") : el.getAttribute("data-doc-en")) || "README.md";
+      openDocsModal(targetDoc);
+      break;
+    }
     case "close-docs": closeDocsModal(); break;
     case "docs-back": goDocsBack(); break;
     case "close-policy": closeLosslessPolicyModal(); break;
@@ -4547,6 +5099,12 @@ document.addEventListener("click", (e) => {
     case "run-diag": runDiagnostics(); break;
     case "prefetch-run": triggerAdminPrefetchRun(); break;
     case "dedup-probe-fs": triggerAdminDedupProbe(); break;
+    case "ytdlp-update": triggerAdminYtdlpUpdate(); break;
+    case "ytdlp-refresh": refreshAdminYtdlpStatus(); break;
+    case "deezer-verify": verifyDeezerSession(); break;
+    case "deezer-clear": clearDeezerArl(); break;
+    case "ytdlp-cookies-upload": uploadYtdlpCookies(); break;
+    case "ytdlp-proxy-clear": clearYtdlpProxy(); break;
     case "adm-bind-nd": adminBindNavidromeId(); break;
     case "copy-logs": copyLogs(); break;
     case "dl-logs": downloadLogs(); break;
