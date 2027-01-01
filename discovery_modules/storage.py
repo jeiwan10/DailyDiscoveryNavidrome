@@ -500,22 +500,68 @@ _FORBIDDEN_SYMLINK_SUBTREES = (
 )
 
 
-def _is_php_occ_tail(tokens: list[str]) -> bool:
-    if not tokens:
+def _is_forbidden_exec_path(raw_path: str) -> bool:
+    p = Path(raw_path)
+    if not p.is_absolute():
         return False
+    res = p.resolve() if p.exists() else Path(os.path.abspath(raw_path))
+    for bad in (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"), STATE_DIR.resolve(), LOGS_DIR.resolve(), SCRIPT_DIR.resolve()):
+        if res == bad or res.is_relative_to(bad):
+            return True
+    return False
+
+
+def _verify_host_nextcloud_occ(occ_raw: str, *, require_accessible: bool) -> tuple[bool, str]:
+    occ_p = Path(occ_raw)
+    if not occ_p.is_absolute() or _is_forbidden_exec_path(occ_raw):
+        return False, "Host occ path must be an absolute path outside temporary/app directories."
+    nc_dir = occ_p.parent
+    if not os.access(nc_dir, os.R_OK | os.X_OK):
+        if require_accessible:
+            return False, f"Nextcloud directory is not accessible or missing: {nc_dir}"
+        return True, ""
+    if occ_p.is_symlink() or not occ_p.is_file():
+        return False, f"occ must be a regular non-symlink file: {occ_raw}"
+    missing = [req for req in ("console.php", "version.php") if not (nc_dir / req).is_file()]
+    if not (nc_dir / "core").is_dir():
+        missing.append("core/")
+    if not (nc_dir / "config" / "config.php").is_file():
+        missing.append("config/config.php")
+    if missing:
+        return False, f"Directory '{nc_dir}' does not look like a Nextcloud root (missing: {', '.join(missing)})."
+    return True, ""
+
+
+def _is_php_occ_tail(tokens: list[str], *, verify_host: bool = False, require_accessible: bool = True) -> tuple[bool, str]:
+    if not tokens:
+        return False, "Empty occ command."
     if len(tokens) == 1:
         p = tokens[0]
-        return p.endswith("/occ") and ".." not in p.split("/") and not p.startswith("-")
-    exe = Path(tokens[0]).name
+        if not (p.endswith("/occ") and ".." not in p.split("/") and not p.startswith("-")):
+            return False, "occ path must end with '/occ'."
+        if verify_host:
+            return _verify_host_nextcloud_occ(p, require_accessible=require_accessible)
+        return True, ""
+    php_bin = tokens[0]
+    exe = Path(php_bin).name
     if not re.fullmatch(r"php(?:\d+(?:\.\d+)?)?", exe):
-        return False
+        return False, "Executable must be php."
+    if verify_host and Path(php_bin).is_absolute():
+        if _is_forbidden_exec_path(php_bin):
+            return False, "php binary path is in a forbidden directory."
+        if os.access(Path(php_bin).parent, os.X_OK) and not Path(php_bin).is_file():
+            return False, f"php binary not found: {php_bin}"
     rest = tokens[1:]
     if rest and rest[0] == "-f":
         rest = rest[1:]
     if len(rest) != 1:
-        return False
+        return False, "Unexpected arguments after occ."
     p = rest[0]
-    return (p == "occ" or p.endswith("/occ")) and ".." not in p.split("/") and not p.startswith("-")
+    if not ((p == "occ" or p.endswith("/occ")) and ".." not in p.split("/") and not p.startswith("-")):
+        return False, "Target script must be occ."
+    if verify_host:
+        return _verify_host_nextcloud_occ(p, require_accessible=require_accessible)
+    return True, ""
 
 
 def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
@@ -530,8 +576,6 @@ def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
         return False, "Invalid quoting in occ command."
     if not tokens:
         return True, ""
-    if _is_php_occ_tail(tokens):
-        return True, ""
     head = Path(tokens[0]).name
     if head == "sudo" and len(tokens) >= 4 and tokens[1] == "-u":
         sudo_user = tokens[2]
@@ -539,9 +583,8 @@ def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
             return False, "sudo -u root is not allowed for occ."
         if not (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", sudo_user) or re.fullmatch(r"#[1-9][0-9]*", sudo_user)):
             return False, "Invalid sudo user in occ command."
-        if _is_php_occ_tail(tokens[3:]):
-            return True, ""
-        return False, "sudo occ command must invoke php .../occ."
+        ok_t, err_t = _is_php_occ_tail(tokens[3:], verify_host=True, require_accessible=False)
+        return (True, "") if ok_t else (False, f"sudo occ command rejected: {err_t}")
     if head in ("docker", "podman") and len(tokens) >= 4 and tokens[1] == "exec":
         idx = 2
         while idx < len(tokens) and tokens[idx].startswith("-"):
@@ -568,10 +611,12 @@ def validate_occ_command(occ_cmd: str) -> tuple[bool, str]:
         container = tokens[idx]
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container):
             return False, "Invalid container name in occ command."
-        if _is_php_occ_tail(tokens[idx + 1:]):
-            return True, ""
-        return False, "docker/podman exec must invoke php .../occ."
-    return False, "occ command must be 'php .../occ', 'sudo -u <user> php .../occ', 'docker|podman exec ... php .../occ', or '.../occ'."
+        ok_t, err_t = _is_php_occ_tail(tokens[idx + 1:], verify_host=False)
+        return (True, "") if ok_t else (False, f"docker/podman exec rejected: {err_t}")
+    ok_t, err_t = _is_php_occ_tail(tokens, verify_host=True, require_accessible=True)
+    if ok_t:
+        return True, ""
+    return False, f"occ command rejected: {err_t}"
 
 
 def is_no_new_privs_active() -> bool:
@@ -993,8 +1038,14 @@ def confirm_and_setup_user_storage(
         return True, ok_msg
     except Exception as exc:
         hint = ""
-        if isinstance(exc, OSError) and exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
-            hint = " (Check systemd ReadWritePaths= in discovery-web.service and directory ownership/permissions.)"
+        if isinstance(exc, OSError) and exc.errno == errno.EROFS:
+            hint = (
+                f" (systemd ProtectSystem=strict blocked write; run as root: "
+                f"systemctl edit discovery-web.service -> [Service]\\nReadWritePaths={root_p} "
+                f"&& systemctl daemon-reload && systemctl restart discovery-web.service)"
+            )
+        elif isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM):
+            hint = " (Check directory ownership/permissions for the service user.)"
         log_msg(f"Storage setup error: {exc}{hint}", level="ERROR", user=username, exc=exc)
         note = rollback()
         err_msg = f"{exc}{hint}. {note}"
@@ -1226,9 +1277,10 @@ def index_library_songs(songs: list[dict], music_root: Path, username: str = "")
             rows,
         )
         conn.execute("COMMIT;")
-    except Exception:
+    except Exception as exc:
         with contextlib.suppress(Exception):
             conn.execute("ROLLBACK;")
+        log_debug(f"index_library_songs failed: {exc}", user=username)
     finally:
         conn.close()
 

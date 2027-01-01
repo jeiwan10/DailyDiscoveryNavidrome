@@ -153,7 +153,7 @@ def _patch_toml_section_keys(toml_text: str, updates: dict[str, dict[str, str]])
 
     def _flush_missing(sec_name: str) -> None:
         if sec_name in pending and pending[sec_name]:
-            if sec_name in ("downloads", "deezer"):
+            if sec_name in ("downloads", "deezer", "qobuz"):
                 for k, v in pending[sec_name].items():
                     out.append(f"{k} = {v}")
             pending[sec_name].clear()
@@ -169,6 +169,10 @@ def _patch_toml_section_keys(toml_text: str, updates: dict[str, dict[str, str]])
         if cur_sec == "deezer" and "=" in st and not st.startswith("#"):
             k_chk = st.split("=", 1)[0].strip()
             if k_chk not in ("quality", "arl", "use_deezloader", "deezloader_warnings"):
+                continue
+        if cur_sec == "qobuz" and "=" in st and not st.startswith("#"):
+            k_chk = st.split("=", 1)[0].strip()
+            if k_chk not in ("quality", "download_booklets", "use_auth_token", "email_or_userid", "password_or_token", "app_id", "secrets"):
                 continue
         if cur_sec in pending and "=" in st and not st.startswith("#"):
             key_name = st.split("=", 1)[0].strip()
@@ -203,6 +207,15 @@ quality = 2
 arl = ""
 use_deezloader = false
 deezloader_warnings = false
+
+[qobuz]
+quality = 3
+download_booklets = false
+use_auth_token = true
+email_or_userid = ""
+password_or_token = ""
+app_id = ""
+secrets = []
 
 [database]
 downloads_enabled = false
@@ -319,6 +332,9 @@ def _probe_tags(fp: Path, cancel_event: threading.Event | None = None) -> dict:
     return {}
 
 
+_LOSSLESS_CODECS = {"flac", "alac", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "wavpack", "ape", "tta"}
+
+
 def _organize_deezer_stage(
     stage_dir: Path,
     outdir: Path,
@@ -327,6 +343,7 @@ def _organize_deezer_stage(
     *,
     cancel_event: threading.Event | None = None,
     username: str = "",
+    require_lossless: bool = False,
     rejected_out: list[str] | None = None,
     moved_out: list[Path] | None = None,
 ) -> list[Path]:
@@ -345,6 +362,11 @@ def _organize_deezer_stage(
             if rejected_out is not None:
                 rejected_out.append(f"{v_info}:{src.name}")
             log_msg(f"[deezer] Rejected invalid/corrupt audio '{src.name}' ({v_info})", level="WARN", user=username)
+            continue
+        if require_lossless and str(v_info).strip().lower() not in _LOSSLESS_CODECS:
+            if rejected_out is not None:
+                rejected_out.append(f"lossy_rejected:{src.name}")
+            log_msg(f"[deezer] Skipped lossy track '{src.name}' (codec={v_info}, strict lossless policy)", level="WARN", user=username)
             continue
         entries.append((src, _probe_tags(src, cancel_event=cancel_event)))
 
@@ -551,6 +573,16 @@ class DeezerProvider(BaseProvider):
             return DownloadResult(ok=False, provider=self.name)
 
         ok_acc, acc_info = verify_arl(arl)
+        if not ok_acc:
+            err_s = str(acc_info or "Deezer verification failed")
+            is_auth = ("rejected ARL" in err_s) or ("not configured" in err_s)
+            return DownloadResult(
+                ok=False,
+                failed=True,
+                provider=self.name,
+                error=err_s[:160],
+                reason="auth_error" if is_auth else "temp_error",
+            )
         has_lossless = bool(isinstance(acc_info, dict) and acc_info.get("lossless"))
         allow_lossy = (get_user_lossy_policy(username) == "yes")
         if not has_lossless and not allow_lossy:
@@ -576,17 +608,29 @@ class DeezerProvider(BaseProvider):
                 return DownloadResult(ok=False, failed=True, provider=self.name, error=f"rc={rc}")
 
             rejected: list[str] = []
-            moved = _organize_deezer_stage(stage, outdir, "various", username=username, rejected_out=rejected)
+            moved = _organize_deezer_stage(
+                stage, outdir, "various",
+                username=username, require_lossless=(not allow_lossy), rejected_out=rejected,
+            )
             if not moved:
                 if any(r.startswith("ffprobe_missing:") for r in rejected):
                     return DownloadResult(ok=False, failed=True, provider=self.name, error="ffprobe binary missing")
+                if rejected and all(r.startswith("lossy_rejected:") for r in rejected):
+                    return DownloadResult(
+                        ok=False,
+                        failed=False,
+                        not_found=False,
+                        provider=self.name,
+                        error="lossless_unavailable (Deezer returned lossy stream only)",
+                        reason="policy_rejected",
+                    )
                 return DownloadResult(
                     ok=False,
-                    failed=True if allow_lossy else False,
+                    failed=True,
                     not_found=False,
                     provider=self.name,
                     error="Audio verification failed" if rejected else "No audio file produced",
-                    reason="temp_error" if allow_lossy else "policy_rejected",
+                    reason="temp_error",
                 )
             return DownloadResult(ok=True, provider=self.name, downloaded_files=moved)
         finally:
@@ -614,6 +658,8 @@ class DeezerProvider(BaseProvider):
             return False, "Deezer ARL is not configured for this user"
 
         ok_acc, acc_info = verify_arl(arl)
+        if not ok_acc:
+            return False, str(acc_info or "Deezer ARL verification failed")[:160]
         has_lossless = bool(isinstance(acc_info, dict) and acc_info.get("lossless"))
         pol_yes = (get_user_lossy_policy(username) == "yes")
         eff_allow_lossy = False if skip_non_lossless else (allow_lossy or pol_yes)
@@ -642,6 +688,7 @@ class DeezerProvider(BaseProvider):
             moved = _organize_deezer_stage(
                 stage, outdir, target_mode, folder_name=folder_name,
                 cancel_event=cancel_event, username=username,
+                require_lossless=(not eff_allow_lossy),
                 rejected_out=rejected, moved_out=created_files_out,
             )
             if cancel_event is not None and cancel_event.is_set():
@@ -649,6 +696,8 @@ class DeezerProvider(BaseProvider):
             if not moved:
                 if any(r.startswith("ffprobe_missing:") for r in rejected):
                     return False, "ffprobe binary missing"
+                if rejected and all(r.startswith("lossy_rejected:") for r in rejected):
+                    return False, "lossless_unavailable (only lossy tracks available)"
                 return False, ("Downloaded files failed audio verification" if rejected else "No audio files were downloaded")
             if rejected:
                 return True, f"partial:{len(moved)}/{len(moved) + len(rejected)}"

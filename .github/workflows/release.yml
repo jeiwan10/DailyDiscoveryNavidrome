@@ -38,7 +38,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
-            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v3.0.0")"
+            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "dev-${GITHUB_SHA::7}")"
           fi
           ARCHIVE_BASE="DailyDiscoveryNavidrome-${TAG_NAME}"
 
@@ -59,7 +59,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
-            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "v3.0.0")"
+            TAG_NAME="$(head -n 1 version.txt 2>/dev/null | awk '{print $1}' || echo "dev-${GITHUB_SHA::7}")"
           fi
           ARCHIVE_BASE="DailyDiscoveryNavidrome-${TAG_NAME}"
           gh release create "$TAG_NAME" \

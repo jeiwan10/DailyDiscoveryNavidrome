@@ -32,6 +32,7 @@ PROVIDER_ALLOWED_HOSTS: dict[str, set[str]] = {
         "bandcamp.com",
     },
     "deezer": {"deezer.com", "www.deezer.com"},
+    "qobuz": {"qobuz.com", "www.qobuz.com", "play.qobuz.com", "open.qobuz.com"},
 }
 
 _SAFE_SUBPROCESS_ENV_KEYS = (
@@ -266,10 +267,11 @@ _MASK_RE = re.compile(
     re.IGNORECASE,
 )
 _REDACT_PATTERNS = (
-    (re.compile(r"([?&](?:t|s|token|access_token|refresh_token|password|pass|secret|lb_token|nd_token|csrf_token|api_key)=)[^&\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"([?&](?:t|s|token|access_token|refresh_token|password|pass|secret|lb_token|nd_token|csrf_token|api_key|arl|user_auth_token|password_or_token|app_secret)=)[^&\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"((?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|token|oauth|basic)\s+)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
-    (re.compile(r"((?:x-pairing-token|x-csrf-token)\s*[:=]\s*)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"((?:x-pairing-token|x-csrf-token|x-user-auth-token|x-app-id)\s*[:=]\s*)[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"\b(dd_session|dd_csrf|dd_zip_\d+)=[^;\s\"'<>]+", re.I), r"\1=<REDACTED>"),
+    (re.compile(r"\b(arl|password_or_token|user_auth_token|app_secret)\s*=\s*\"?[^\"\s;\r\n]+\"?", re.I), r"\1=<REDACTED>"),
     (re.compile(r"((?:set-)?cookie\s*[:=]\s*)[^\r\n]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"(--token(?:=|\s+))[^\s\"'<>]+", re.I), r"\1<REDACTED>"),
     (re.compile(r"(media-user-token=)[^;\s\"'<>]+", re.I), r"\1<REDACTED>"),

@@ -64,7 +64,7 @@ from discovery_modules.storage import AUDIO_EXTS, is_path_inside, run_nextcloud_
 
 ZIP_ROOT = Path(env_str("YADAL_TMP_DIR", str(STATE_DIR / "dailydiscoveryjobs")))
 ZIP_ROOT.mkdir(parents=True, exist_ok=True)
-_KNOWN_JOB_PROVIDERS = {"yadal", "yamdl", "gamdl", "ytdlp", "deezer"}
+_KNOWN_JOB_PROVIDERS = {"yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz"}
 
 
 def _provider_job_dir(provider_name: str, job_id: str) -> Path:
@@ -97,6 +97,8 @@ def _is_single_item_url(url: str) -> bool:
         return "/song/" in path_low
     if host in ("deezer.com", "www.deezer.com"):
         return "/track/" in path_low
+    if host in ("qobuz.com", "www.qobuz.com", "play.qobuz.com", "open.qobuz.com"):
+        return "/track/" in path_low and "/album/" not in path_low and "/playlist/" not in path_low
     if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"):
         if "list" in qs:
             return False
@@ -826,13 +828,15 @@ def _exec_provider_download(job: dict, payload: dict) -> dict:
                 raise RuntimeError(tr("web_yadal_nofiles", job=job_id))
 
             media_only = [f for f in files if f.suffix.lower() in (VIDEO_EXTS | AUDIO_EXTS)]
+            is_single_url = _is_single_item_url(url)
             auto_single_direct = (
                 target == "zip"
                 and media_mode != "video_separate"
                 and len(media_only) == 1
-                and _is_single_item_url(url)
+                and is_single_url
             )
-            if (target == "direct" or auto_single_direct) and media_only:
+            is_direct_single = (target == "direct" and (is_single_url or (media_mode == "video_remux" and len(media_only) == 1)))
+            if (is_direct_single or auto_single_direct) and media_only:
                 ordered_media = sorted(media_only, key=lambda f: (0 if f.suffix.lower() in VIDEO_EXTS else 1, f.name))
                 raw_bytes = sum(int(f.stat().st_size) for f in ordered_media)
                 if max_job_bytes > 0 and raw_bytes > max_job_bytes:

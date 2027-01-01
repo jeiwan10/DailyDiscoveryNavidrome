@@ -1563,6 +1563,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
 
         pl_eff_pre = resolve_effective_playlist_params(user_obj)["effective"]
         need_lb_check = bool(weekly_only or user_obj.get("weekly_playlists_enabled") or pl_eff_pre["rec_count"] > 0)
+        skip_weekly_lb_err = False
         if need_lb_check and (user_obj.get("lb_user") or "").strip():
             lb_chk = validate_listenbrainz_token(
                 user_obj.get("lb_token") or "",
@@ -1571,11 +1572,15 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
                 decrypt_status=str(user_obj.get("lb_token_decrypt_status") or "empty"),
             )
             if lb_chk["status"] in ("decrypt_error", "invalid", "user_mismatch"):
-                log_msg(f"[LB] {lb_chk['detail']}", level="ERROR", user=username)
-                if not dry_run:
-                    update_user_profile(uid, last_run_at=time.time(), last_run_status="lb_token_error")
-                return "error"
-            if lb_chk["status"] == "missing":
+                if not weekly_only and pl_eff_pre["rec_count"] == 0:
+                    skip_weekly_lb_err = True
+                    log_msg(f"[LB] {lb_chk['detail']} (skipping weekly sync; continuing 100% local Daily Discovery)", level="WARN", user=username)
+                else:
+                    log_msg(f"[LB] {lb_chk['detail']}", level="ERROR", user=username)
+                    if not dry_run:
+                        update_user_profile(uid, last_run_at=time.time(), last_run_status="lb_token_error")
+                    return "error"
+            elif lb_chk["status"] == "missing":
                 log_msg("[LB] ListenBrainz token is missing; using unauthenticated public requests", level="WARN", user=username)
             elif lb_chk["status"] == "unreachable":
                 log_msg(f"[LB] {lb_chk['detail']}", level="WARN", user=username)
@@ -1611,7 +1616,7 @@ def run_for_user(username: str, *, force_init: bool = False, dry_run: bool = Fal
         dl_counter = {"count": 0, "consecutive_failures": 0}
 
         weekly_partial_error = False
-        if weekly_only or user_obj.get("weekly_playlists_enabled"):
+        if weekly_only or (user_obj.get("weekly_playlists_enabled") and not skip_weekly_lb_err):
             _report_progress(job_id, 45.0, "weekly", "Syncing ListenBrainz weekly playlists")
             w_status: dict = {}
             w_updated = sync_listenbrainz_weekly(

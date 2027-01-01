@@ -71,9 +71,9 @@ def _load_navidrome_user_ids(nd_db_path: str = "") -> dict[str, str]:
     ]
     out: dict[str, str] = {}
     for p in candidates:
-        if not p.is_file():
-            continue
         try:
+            if not p.is_file():
+                continue
             conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
             try:
                 tables = {
@@ -180,8 +180,11 @@ def check_migration_status(
                 if p.is_file() and not p.is_symlink():
                     enc_files += 1
 
-    nd_map = _load_navidrome_user_ids(navidrome_db)
-    nd_matches = sum(1 for u in usernames if u.casefold() in nd_map)
+    if 0 < ver < SCHEMA_VERSION and users_count > 0:
+        nd_map = _load_navidrome_user_ids(navidrome_db)
+        nd_matches = sum(1 for u in usernames if u.casefold() in nd_map)
+    else:
+        nd_matches = 0
 
     return {
         "needs_migration": (0 < ver < SCHEMA_VERSION) and users_count > 0,

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-i18n="title">Daily Discovery – Web Portal</title>
 <link rel="icon" type="image/svg+xml" href="./static/favicon.svg">
-<link rel="stylesheet" href="./static/styles.css?v=w6">
+<link rel="stylesheet" href="./static/styles.css?v=w7">
 </head>
 <body class="theme-retro">
   <div id="login-overlay">
@@ -109,7 +109,7 @@
           <svg class="banner-icon" viewBox="0 0 24 24"><path d="M4 4h16v12H4zM2 18h20v2H2zM8 8h8v2H8zM6 14h2v2H6z"/></svg>
           <div class="banner-text">
             <h1 data-i18n="banner_title">Daily Discovery &amp; Lossless Manager</h1>
-            <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal / yamdl / gamdl / deezer / yt-dlp</p>
+            <p id="banner-subtitle" data-i18n="banner_sub_full">Navidrome • ListenBrainz • yadal / yamdl / gamdl / ytdlp / deezer / qobuz</p>
           </div>
           <span id="app-mode-badge" class="mode-badge" style="display:none;"></span>
         </div>
@@ -223,6 +223,7 @@
               <div class="form-row" id="prio-row-3"><label for="prio-slot-3" data-i18n="lbl_prio_3">3rd priority:</label><select id="prio-slot-3" class="select-retro" data-change="prio-slot" data-slot="3"></select></div>
               <div class="form-row" id="prio-row-4" style="display:none;"><label for="prio-slot-4" data-i18n="lbl_prio_4">4th priority:</label><select id="prio-slot-4" class="select-retro" data-change="prio-slot" data-slot="4"></select></div>
               <div class="form-row" id="prio-row-5" style="display:none;"><label for="prio-slot-5" data-i18n="lbl_prio_5">5th priority:</label><select id="prio-slot-5" class="select-retro" data-change="prio-slot" data-slot="5"></select></div>
+              <div class="form-row" id="prio-row-6" style="display:none;"><label for="prio-slot-6" data-i18n="lbl_prio_6">6th priority:</label><select id="prio-slot-6" class="select-retro" data-change="prio-slot" data-slot="6"></select></div>
               <div class="form-row"><label data-i18n="lbl_weekly">Sync Weekly Exploration/Jams:</label><input type="checkbox" id="prof-weekly" name="weekly_playlists_enabled" value="1" class="switch-input" checked></div>
               <div class="form-row"><label data-i18n="lbl_weekly_dl">Download missing Weekly tracks:</label><input type="checkbox" id="prof-weekly-dl" name="weekly_download_missing" value="1" class="switch-input" checked></div>
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_profile">Save profile</button></div>
@@ -323,7 +324,7 @@
             <div class="btn-row"><button type="button" class="btn-retro btn-primary" data-action="yadal-auth" data-i18n="btn_start_yadal">Start TIDAL PKCE Auth</button></div>
             <div id="yadal-auth-box" style="display:none; margin-top:6px;">
               <div id="yadal-auth-link" style="margin-bottom:4px; word-break:break-all;"></div>
-              <div class="form-row"><input type="text" id="yadal-redirect-input" class="input-retro" autocomplete="off" placeholder="Paste redirect URL (https://tidal.com/android/login/auth?code=...)"><button type="button" class="btn-retro btn-tonal" data-action="yadal-send">Submit</button></div>
+              <div class="form-row"><input type="text" id="yadal-redirect-input" class="input-retro" autocomplete="off" data-i18n-placeholder="ph_yadal_redirect" placeholder="Paste redirect URL (https://tidal.com/android/login/auth?code=...)"><button type="button" class="btn-retro btn-tonal" data-action="yadal-send" data-i18n="btn_submit">Submit</button></div>
               <pre id="yadal-pty-out" class="log-box" style="height:80px;"></pre>
             </div>
           </fieldset>
@@ -415,7 +416,7 @@
               <div class="btn-row" style="margin-top:6px;"><button type="button" class="btn-retro btn-tonal" data-action="gamdl-pty-start" data-i18n="btn_start_gamdl_pty">Start legacy PTY auth</button></div>
               <div id="gamdl-pty-box-wrap">
                 <div id="gamdl-auth-box" style="display:none; margin-top:6px;">
-                  <div class="form-row"><input type="password" id="gamdl-pty-input" class="input-retro" autocomplete="off" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro btn-tonal" data-action="gamdl-pty-send">Send</button></div>
+                  <div class="form-row"><input type="password" id="gamdl-pty-input" class="input-retro" autocomplete="off" data-i18n-placeholder="ph_gamdl_pty" placeholder="Enter Apple ID / Password / 2FA code as prompted"><button type="button" class="btn-retro btn-tonal" data-action="gamdl-pty-send" data-i18n="btn_send">Send</button></div>
                   <pre id="gamdl-pty-out" class="log-box" style="height:90px;"></pre>
                 </div>
               </div>
@@ -452,6 +453,64 @@
                 <button type="submit" class="btn-retro btn-tonal" data-i18n="btn_save_yamdl_policy">Save</button>
               </div>
               <div id="deezer-lossy-status" class="status-meta"></div>
+            </form>
+          </fieldset>
+
+          <fieldset data-provider="qobuz">
+            <legend>Qobuz (streamrip) — <a href="https://github.com/nathom/streamrip" target="_blank" rel="noopener noreferrer">nathom/streamrip</a></legend>
+            <p id="qobuz-status-line" style="margin-bottom:6px;"></p>
+            <p class="status-meta" style="margin-bottom:6px;">
+              <span data-i18n="qobuz_auth_desc">Uses Qobuz user_id + user_auth_token encrypted per user (passed via ephemeral /dev/shm config.toml).</span>
+              <button type="button" class="help-tip" data-tip="tip_qobuz_auth" aria-label="?">?</button>
+              <button type="button" class="btn-retro btn-tonal" style="margin-left:6px;padding:2px 8px;font-size:10px;" data-action="open-doc-file" data-doc-en="docs/QOBUZ_AUTH_EN.md" data-doc-ru="docs/QOBUZ_AUTH_RU.md" data-i18n="btn_how_get_qobuz">How to get token</button>
+            </p>
+            <form id="qobuzAuthForm" method="post" autocomplete="off">
+              <div class="form-row">
+                <label for="qobuz-uid-input" data-i18n="qobuz_lbl_uid">Qobuz ID (X-App-Id / user.id):</label>
+                <input type="text" id="qobuz-uid-input" name="qobuz_user_id" class="input-retro" autocomplete="off" data-i18n-placeholder="qobuz_ph_uid" placeholder="X-App-Id or user.id from DevTools">
+              </div>
+              <div class="form-row">
+                <label for="qobuz-token-input" data-i18n="qobuz_lbl_token">user_auth_token:</label>
+                <input type="password" id="qobuz-token-input" name="user_auth_token" class="input-retro" autocomplete="new-password" data-i18n-placeholder="qobuz_ph_token" placeholder="X-User-Auth-Token header value">
+              </div>
+              <details class="gamdl-alt-details" style="margin-bottom:6px;">
+                <summary data-i18n="qobuz_opt_app_title">Optional: custom app_id / secrets</summary>
+                <div class="form-row" style="margin-top:6px;">
+                  <label for="qobuz-appid-input">app_id:</label>
+                  <input type="text" id="qobuz-appid-input" name="app_id" class="input-retro" autocomplete="off" data-i18n-placeholder="qobuz_ph_appid" placeholder="Optional numeric app_id">
+                </div>
+                <div class="form-row">
+                  <label for="qobuz-secrets-input">secrets:</label>
+                  <input type="password" id="qobuz-secrets-input" name="secrets_str" class="input-retro" autocomplete="new-password" data-i18n-placeholder="qobuz_ph_secrets" placeholder="Optional comma-separated secrets">
+                </div>
+              </details>
+              <div class="btn-row">
+                <button type="submit" class="btn-retro btn-primary" data-i18n="btn_deezer_save">Save &amp; Verify</button>
+                <button type="button" class="btn-retro btn-tonal" data-action="qobuz-verify" data-i18n="btn_gamdl_verify">Verify session</button>
+                <button type="button" class="btn-retro btn-danger" data-action="qobuz-clear" data-i18n="btn_qobuz_clear">Clear auth</button>
+              </div>
+            </form>
+            <div id="qobuz-auth-status" class="status-meta" style="margin-top:6px;"></div>
+            <form id="qobuzSettingsForm" method="post" style="margin-top:8px;">
+              <div class="form-row">
+                <label for="qobuz-quality" data-i18n="qobuz_lbl_quality">Max audio quality:</label>
+                <select id="qobuz-quality" name="quality" class="select-retro">
+                  <option value="4" data-i18n="opt_qobuz_q4">Hi-Res FLAC (24-bit / up to 192 kHz)</option>
+                  <option value="3" data-i18n="opt_qobuz_q3">Hi-Res FLAC (24-bit / up to 96 kHz)</option>
+                  <option value="2" data-i18n="opt_qobuz_q2">CD Lossless FLAC (16-bit / 44.1 kHz)</option>
+                  <option value="1" data-i18n="opt_qobuz_q1">MP3 320 kbps</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="qobuz-lossy-policy"><span data-i18n="yamdl_lossy_lbl">Download lossy if no lossless:</span> <button type="button" class="help-tip" data-tip="tip_qobuz_lossy" aria-label="?">?</button></label>
+                <select id="qobuz-lossy-policy" name="lossy_policy" class="select-retro">
+                  <option value="auto" data-i18n="opt_yamdl_lossy_auto">Automatically (default)</option>
+                  <option value="yes" data-i18n="opt_yamdl_lossy_yes">Yes</option>
+                  <option value="no" data-i18n="opt_yamdl_lossy_no">No (strict lossless)</option>
+                </select>
+                <button type="submit" class="btn-retro btn-tonal" data-i18n="btn_save_yamdl_policy">Save</button>
+              </div>
+              <div id="qobuz-settings-status" class="status-meta"></div>
             </form>
           </fieldset>
 
@@ -713,6 +772,7 @@
               <div class="form-row"><label data-i18n="lbl_nc_path_disc">NC discovery path:</label><input type="text" id="adm-nc-d" name="nc_path_discovery" class="input-retro"></div>
               <div class="form-row"><label data-i18n="lbl_nc_path_var">NC various path:</label><input type="text" id="adm-nc-v" name="nc_path_various" class="input-retro"></div>
               <div class="form-row"><label data-i18n="lbl_nc_path_varalb">NC various albums:</label><input type="text" id="adm-nc-va" name="nc_path_various_albums" class="input-retro"></div>
+              <div class="form-row"><label for="adm-force-st"><span data-i18n="lbl_adm_force_st">Apply/re-apply 1775 folder permissions:</span> <button type="button" class="help-tip" data-tip="tip_adm_force_st" aria-label="?">?</button></label><input type="checkbox" id="adm-force-st" name="force_setup_storage" value="1" class="switch-input"></div>
               <div class="btn-row"><button type="submit" class="btn-retro btn-primary" data-i18n="btn_save_user_settings">Save User Settings</button></div>
             </form>
           </fieldset>
@@ -809,6 +869,7 @@
                 <option value="yamdl">Yandex Music (yamdl)</option>
                 <option value="gamdl">Apple Music (gamdl)</option>
                 <option value="deezer">Deezer (streamrip)</option>
+                <option value="qobuz">Qobuz (streamrip)</option>
                 <option value="ytdlp">YT Music / SoundCloud / Bandcamp (yt-dlp)</option>
               </select>
             </div>
@@ -887,7 +948,7 @@
         </details>
 
         <fieldset class="tile-card tile-dl">
-          <legend data-i18n="sec_dl">Media Download (TIDAL / Yandex / Apple Music)</legend>
+          <legend data-i18n="sec_dl">Media Download (TIDAL / Yandex / Apple Music / Deezer / Qobuz / yt-dlp)</legend>
           <form id="dlForm" method="post">
             <input type="hidden" id="dl-lossless-policy" name="lossless_policy" value="ask">
             <div class="form-row">
@@ -898,6 +959,7 @@
                 <option value="yamdl">Yandex Music (yamdl)</option>
                 <option value="gamdl">Apple Music (gamdl)</option>
                 <option value="deezer">Deezer (streamrip)</option>
+                <option value="qobuz">Qobuz (streamrip)</option>
                 <option value="ytdlp">yt-dlp (YT / SoundCloud / Bandcamp)</option>
               </select>
             </div>
@@ -920,7 +982,7 @@
             </div>
             <div class="form-row">
               <label for="tidal-url" data-i18n="lbl_url">URL or ID:</label>
-              <input type="text" id="tidal-url" name="url" class="input-retro" data-i18n-placeholder="ph_url" placeholder="https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | https://www.deezer.com/... | https://youtube.com/... | isrc:..." required>
+              <input type="text" id="tidal-url" name="url" class="input-retro" data-i18n-placeholder="ph_url" placeholder="https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | https://www.deezer.com/... | https://play.qobuz.com/... | https://youtube.com/... | isrc:..." required>
             </div>
             <div class="form-row">
               <label for="dl-folder" data-i18n="lbl_folder">Folder (optional):</label>
@@ -1046,6 +1108,6 @@
 
   <div id="dd-toast-container" class="dd-toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
   <span id="dd-footer-link" style="display:none;"></span>
-  <script src="./static/app.js?v=y24"></script>
+  <script src="./static/app.js?v=y27"></script>
 </body>
 </html>

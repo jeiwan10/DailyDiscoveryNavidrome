@@ -11,9 +11,10 @@ import math
 import os
 import re
 import secrets
-import sys
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -120,6 +121,7 @@ from discovery_modules.providers import gamdl as gamdl_mod
 from discovery_modules.providers import yadal as yadal_mod
 from discovery_modules.providers import yamdl as yamdl_mod
 from discovery_modules.providers import deezer as deezer_mod
+from discovery_modules.providers import qobuz as qobuz_mod
 from discovery_modules.providers import ytdlp as ytdlp_mod
 from discovery_modules.storage import (
     confirm_and_setup_user_storage,
@@ -153,7 +155,11 @@ from discovery_modules.worker import (
 
 INDEX_HTML_PATH = SCRIPT_DIR / "index.html"
 STATIC_DIR = (SCRIPT_DIR / "static").resolve()
-FORBIDDEN_QUERY_SECRET_KEYS = {"password", "pass", "lb_token", "token", "nd_token", "secret", "csrf_token", "access_token", "refresh_token", "api_key"}
+FORBIDDEN_QUERY_SECRET_KEYS = {
+    "password", "pass", "lb_token", "token", "nd_token", "secret",
+    "csrf_token", "access_token", "refresh_token", "api_key",
+    "arl", "user_auth_token", "password_or_token", "app_secret",
+}
 SUPPORTED_THEMES = ("retro", "light", "dark", "metro", "y2k")
 _PREFIX_RE = re.compile(r"^/[A-Za-z0-9_/-]*$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -180,6 +186,14 @@ _PAIR_RATE_LOCK = threading.Lock()
 _PAIR_IP_HITS: dict[str, collections.deque[float]] = {}
 _SEARCH_RATE_LOCK = threading.Lock()
 _SEARCH_USER_HITS: dict[str, collections.deque[float]] = {}
+_VERIFY_RATE_LOCK = threading.Lock()
+_VERIFY_USER_HITS: dict[str, collections.deque[float]] = {}
+_LOGOUT_RATE_LOCK = threading.Lock()
+_LOGOUT_IP_HITS: dict[str, collections.deque[float]] = {}
+_DISK_USAGE_CACHE_LOCK = threading.Lock()
+_DISK_USAGE_CACHE: dict[tuple[str, str], tuple[float, int, int]] = {}
+_ZIP_CLEANUP_LOCK = threading.Lock()
+_ZIP_CLEANUP_LAST = 0.0
 _ALLOWED_SEARCH_HOSTS = PROVIDER_ALLOWED_HOSTS
 _LOG_TAIL_CACHE_LOCK = threading.Lock()
 _LOG_TAIL_CACHE: dict[tuple, tuple[float, str, bool]] = {}
@@ -826,6 +840,56 @@ def _check_pairing_rate_limit(ip: str) -> None:
         dq.append(now)
 
 
+def _check_verify_rate_limit(uid: str) -> None:
+    now = time.monotonic()
+    with _VERIFY_RATE_LOCK:
+        _prune_rate_map(_VERIFY_USER_HITS, now, 60.0)
+        dq = _VERIFY_USER_HITS.setdefault(uid, collections.deque())
+        while dq and now - dq[0] > 60.0:
+            dq.popleft()
+        if len(dq) >= 10:
+            raise HTTPException(status_code=429, detail="Too many verification requests. Please wait a moment.")
+        dq.append(now)
+
+
+def _check_logout_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    with _LOGOUT_RATE_LOCK:
+        _prune_rate_map(_LOGOUT_IP_HITS, now, 60.0)
+        dq = _LOGOUT_IP_HITS.setdefault(ip, collections.deque())
+        while dq and now - dq[0] > 60.0:
+            dq.popleft()
+        if len(dq) >= 20:
+            raise HTTPException(status_code=429, detail="Too many logout requests.")
+        dq.append(now)
+
+
+def _maybe_cleanup_expired_zip_jobs() -> None:
+    global _ZIP_CLEANUP_LAST
+    now_m = time.monotonic()
+    with _ZIP_CLEANUP_LOCK:
+        if (now_m - _ZIP_CLEANUP_LAST) < 15.0:
+            return
+        _ZIP_CLEANUP_LAST = now_m
+    cleanup_expired_zip_jobs(ZIP_ROOT)
+
+
+def _get_cached_discovery_usage(uid: str, disc_dir: Path) -> tuple[int, int]:
+    key = (uid, str(disc_dir))
+    now_m = time.monotonic()
+    with _DISK_USAGE_CACHE_LOCK:
+        hit = _DISK_USAGE_CACHE.get(key)
+        if hit is not None and (now_m - hit[0]) < 10.0:
+            return hit[1], hit[2]
+    used_b = get_managed_discovery_usage_bytes(uid, disc_dir)
+    total_b = get_dir_size_bytes(disc_dir)
+    with _DISK_USAGE_CACHE_LOCK:
+        if len(_DISK_USAGE_CACHE) > 256:
+            _DISK_USAGE_CACHE.clear()
+        _DISK_USAGE_CACHE[key] = (time.monotonic(), used_b, total_b)
+    return used_b, total_b
+
+
 def _record_login_failure(ip: str, username: str) -> None:
     now = time.monotonic()
     with _LOGIN_RATE_LOCK:
@@ -1436,6 +1500,7 @@ def auth_logout(request: Request) -> JSONResponse:
             _cancel_provider_auth_flows(verified_uid)
 
     if not cookie_handled and tok:
+        _check_logout_rate_limit(_client_ip(request))
         if is_downloaders_only():
             linfo = verify_local_session(tok)
             if linfo and linfo.get("user_id"):
@@ -1456,7 +1521,7 @@ def auth_logout(request: Request) -> JSONResponse:
             if v_info:
                 ver_exp = v_info.get("exp")
                 revoke_bearer_token(tok, float(ver_exp) if ver_exp else exp_val, verified=True)
-            else:
+            elif tok.count(".") == 2 and len(tok) <= 4096 and (payload.get("sub") or payload.get("uid")):
                 revoke_bearer_token(tok, exp_val, verified=False)
             _evict_auth_cache(tok)
             if v_info:
@@ -1621,24 +1686,28 @@ def set_ui_theme(theme: str = Form(...), user: dict = Depends(check_auth)) -> JS
 
 @router.get("/api/config")
 def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
+    uid = user["user_id"]
     uname = user["username"]
-    u = get_user(uname) or {}
-    storage = get_user_storage(uname)
+    u = get_user(uid) or {}
+    storage = get_user_storage(uid)
     standalone = is_downloaders_only()
     subsonic_ok = None if standalone else _ping_subsonic(uname, u.get("nd_token") or "", u.get("nd_salt") or "")
     quota_val = u.get("quota_gb")
     quota_gb = float(quota_val) if quota_val is not None else 5.0
 
     disc_dir = Path(storage.get("discovery_dir") or "") if storage.get("discovery_dir") else None
-    used_bytes = get_managed_discovery_usage_bytes(user["user_id"], disc_dir) if (disc_dir and disc_dir.exists()) else 0
-    total_dir_bytes = get_dir_size_bytes(disc_dir) if (disc_dir and disc_dir.exists()) else 0
+    if disc_dir and disc_dir.exists():
+        used_bytes, total_dir_bytes = _get_cached_discovery_usage(uid, disc_dir)
+    else:
+        used_bytes, total_dir_bytes = 0, 0
 
     providers_info = []
     for p in get_all_providers():
         try:
-            st = p.get_auth_status(uname)
+            st = p.get_auth_status(uid)
         except Exception as exc:
-            st = {"authenticated": False, "expired": False, "detail": f"err: {exc}"}
+            log_msg(f"Provider status check error ({p.name}): {exc}", level="WARN", user=uid)
+            st = {"authenticated": False, "expired": False, "detail": "status check error"}
         p_item = {
             "name": p.name,
             "display_name": p.display_name,
@@ -1651,14 +1720,15 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
         }
         if p.name == "gamdl":
             from discovery_modules.providers.gamdl import get_user_gamdl_storefront
-            p_item["storefront"] = get_user_gamdl_storefront(uname)
+            p_item["storefront"] = get_user_gamdl_storefront(uid)
         elif p.name == "yamdl":
-            eff_proxy = yamdl_mod.get_user_proxy(uname)
+            has_pers = yamdl_mod.has_personal_proxy(uid)
+            eff_proxy = yamdl_mod.get_user_proxy(uid)
             p_item["has_proxy"] = bool(eff_proxy)
-            p_item["has_personal_proxy"] = yamdl_mod.has_personal_proxy(uname)
-            p_item["proxy_blocked_by_policy"] = yamdl_mod.is_personal_proxy_blocked_by_policy(uname)
+            p_item["has_personal_proxy"] = has_pers
+            p_item["proxy_blocked_by_policy"] = (has_pers and not eff_proxy and yamdl_mod.is_personal_proxy_blocked_by_policy(uid))
             p_item["proxy_masked"] = yamdl_mod.mask_proxy_url(eff_proxy) if eff_proxy else ""
-            p_item["lossy_policy"] = yamdl_mod.get_user_lossy_policy(uname)
+            p_item["lossy_policy"] = yamdl_mod.get_user_lossy_policy(uid)
             backend_mode = env_str("YAMDL_BACKEND", "auto").strip().lower()
             plug = yamdl_mod.YamdlProvider()._load_native_plugin() if backend_mode in ("auto", "native") else None
             p_item["native_ready"] = bool(plug is not None)
@@ -1670,20 +1740,27 @@ def get_config(user: dict = Depends(check_auth)) -> JSONResponse:
                 p_item["probe_ready"] = shutil.which("ffprobe") is not None
                 p_item["tag_ready"] = shutil.which("ffmpeg") is not None
         elif p.name == "ytdlp":
-            eff_proxy = ytdlp_mod.get_user_proxy(uname)
+            has_pers = ytdlp_mod.has_personal_proxy(uid)
+            eff_proxy = ytdlp_mod.get_user_proxy(uid)
             js_rt, _ = ytdlp_mod.detect_js_runtime()
             p_item["has_proxy"] = bool(eff_proxy)
-            p_item["has_personal_proxy"] = ytdlp_mod.has_personal_proxy(uname)
-            p_item["proxy_blocked_by_policy"] = ytdlp_mod.is_personal_proxy_blocked_by_policy(uname)
+            p_item["has_personal_proxy"] = has_pers
+            p_item["proxy_blocked_by_policy"] = (has_pers and not eff_proxy and ytdlp_mod.is_personal_proxy_blocked_by_policy(uid))
             p_item["proxy_masked"] = ytdlp_mod.mask_proxy_url(eff_proxy) if eff_proxy else ""
-            ck_sum = ytdlp_mod.get_cookies_summary(uname)
+            ck_sum = ytdlp_mod.get_cookies_summary(uid)
             p_item["cookies_summary"] = ck_sum
             p_item["has_cookies"] = any(v["present"] for v in ck_sum.values())
             p_item["js_runtime"] = js_rt
             p_item["ytmusicapi_ready"] = ytdlp_mod._ytmusicapi_available()
         elif p.name == "deezer":
-            p_item["has_arl"] = bool(deezer_mod.get_user_arl(uname))
-            p_item["lossy_policy"] = deezer_mod.get_user_lossy_policy(uname)
+            p_item["has_arl"] = bool(deezer_mod.get_user_arl(uid))
+            p_item["lossy_policy"] = deezer_mod.get_user_lossy_policy(uid)
+        elif p.name == "qobuz":
+            q_creds = qobuz_mod.get_user_qobuz_creds(uid)
+            p_item["has_auth"] = bool(q_creds)
+            p_item["user_id_masked"] = qobuz_mod.mask_qobuz_user_id(q_creds.get("user_id") or "")
+            p_item["quality"] = qobuz_mod.get_user_qobuz_quality(uid)
+            p_item["lossy_policy"] = qobuz_mod.get_user_lossy_policy(uid)
 
         providers_info.append(p_item)
 
@@ -1813,7 +1890,7 @@ def save_user_profile(
             dedup_p: list[str] = []
             for raw_p in clean_raw.split(","):
                 cand_p = raw_p.strip().lower()
-                if cand_p in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer") and cand_p not in seen_p:
+                if cand_p in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz") and cand_p not in seen_p:
                     seen_p.add(cand_p)
                     dedup_p.append(cand_p)
             kwargs["provider_priority"] = dedup_p
@@ -1869,6 +1946,7 @@ def save_user_profile(
 def verify_user_listenbrainz(user: dict = Depends(check_auth)) -> JSONResponse:
     require_full_mode()
     uid = user["user_id"]
+    _check_verify_rate_limit(uid)
     u = get_user(uid) or {}
     res = validate_listenbrainz_token(
         u.get("lb_token") or "",
@@ -2223,7 +2301,7 @@ def provider_search(
     user: dict = Depends(check_auth),
 ) -> JSONResponse:
     pname = (provider or "").strip().lower()
-    if pname not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer"):
+    if pname not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz"):
         raise HTTPException(status_code=400, detail="Unknown provider")
     a_clean = (artist or "").strip()[:120]
     al_clean = (album or "").strip()[:120]
@@ -2268,7 +2346,7 @@ def provider_search(
         else:
             raw_results = prov.search(q_clean, user["username"], search_type=stype, limit=lim)
     except PermissionError as exc:
-        raise HTTPException(status_code=401, detail=str(exc))
+        raise HTTPException(status_code=424, detail=str(exc))
     except Exception as exc:
         log_msg(f"Search failed ({pname}): {exc}", level="WARN", user=user["username"])
         err_s = str(exc).strip()
@@ -2432,20 +2510,25 @@ def ytdlp_cookies_delete(service: str = "all", user: dict = Depends(check_auth))
 
 @router.post("/api/providers/deezer/auth")
 def deezer_auth_save(arl: str = Form(""), user: dict = Depends(check_auth)) -> JSONResponse:
-    ok, info_or_err = deezer_mod.save_user_arl(user["username"], arl)
+    uid = user["user_id"]
+    if arl.strip():
+        _check_verify_rate_limit(uid)
+    ok, info_or_err = deezer_mod.save_user_arl(uid, arl)
     if not ok:
         raise HTTPException(status_code=400, detail=str(info_or_err))
     if isinstance(info_or_err, dict) and info_or_err.get("cleared"):
-        log_msg("Cleared Deezer ARL cookie", user=user["username"])
+        log_msg("Cleared Deezer ARL cookie", user=uid)
         return JSONResponse({"ok": True, "authenticated": False})
     info = info_or_err if isinstance(info_or_err, dict) else {}
-    log_msg(f"Verified & saved Deezer ARL (country={info.get('country', '?')}, lossless={info.get('lossless')})", user=user["username"])
+    log_msg(f"Verified & saved Deezer ARL (country={info.get('country', '?')}, lossless={info.get('lossless')})", user=uid)
     return JSONResponse({"ok": True, "authenticated": True, **info})
 
 
 @router.post("/api/providers/deezer/auth/verify")
 def deezer_auth_verify(user: dict = Depends(check_auth)) -> JSONResponse:
-    arl = deezer_mod.get_user_arl(user["username"])
+    uid = user["user_id"]
+    _check_verify_rate_limit(uid)
+    arl = deezer_mod.get_user_arl(uid)
     ok, info_or_err = deezer_mod.verify_arl(arl)
     if not ok:
         return JSONResponse({"ok": False, "error": str(info_or_err)}, status_code=400)
@@ -2462,11 +2545,74 @@ def deezer_auth_delete(user: dict = Depends(check_auth)) -> JSONResponse:
 @router.post("/api/providers/deezer/lossy-policy")
 def deezer_lossy_policy_save(policy: str = Form("yes"), user: dict = Depends(check_auth)) -> JSONResponse:
     try:
-        saved = deezer_mod.set_user_lossy_policy(user["username"], policy)
+        saved = deezer_mod.set_user_lossy_policy(user["user_id"], policy)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    log_msg(f"Updated Deezer lossy policy: {saved}", user=user["username"])
+    log_msg(f"Updated Deezer lossy policy: {saved}", user=user["user_id"])
     return JSONResponse({"ok": True, "policy": saved})
+
+
+@router.post("/api/providers/qobuz/auth")
+def qobuz_auth_save(
+    qobuz_user_id: str = Form(""),
+    user_auth_token: str = Form(""),
+    app_id: str = Form(""),
+    secrets_str: str = Form(""),
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    uid = user["user_id"]
+    if qobuz_user_id.strip() or user_auth_token.strip():
+        _check_verify_rate_limit(uid)
+    ok, info_or_err = qobuz_mod.save_user_qobuz_creds(
+        uid,
+        qobuz_user_id,
+        user_auth_token,
+        raw_app_id=app_id,
+        raw_secrets=secrets_str,
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=str(info_or_err))
+    if isinstance(info_or_err, dict) and info_or_err.get("cleared"):
+        log_msg("Cleared Qobuz credentials", user=uid)
+        return JSONResponse({"ok": True, "authenticated": False})
+    info = info_or_err if isinstance(info_or_err, dict) else {}
+    log_msg(f"Verified & saved Qobuz auth (ID={info.get('user_id_masked', '?')})", user=uid)
+    return JSONResponse({"ok": True, "authenticated": True, **info})
+
+
+@router.post("/api/providers/qobuz/auth/verify")
+def qobuz_auth_verify(user: dict = Depends(check_auth)) -> JSONResponse:
+    uid = user["user_id"]
+    _check_verify_rate_limit(uid)
+    creds = qobuz_mod.get_user_qobuz_creds(uid)
+    ok, info_or_err = qobuz_mod.verify_qobuz_creds(creds)
+    if not ok:
+        return JSONResponse({"ok": False, "error": str(info_or_err)}, status_code=400)
+    return JSONResponse({"ok": True, **(info_or_err if isinstance(info_or_err, dict) else {})})
+
+
+@router.delete("/api/providers/qobuz/auth")
+def qobuz_auth_delete(user: dict = Depends(check_auth)) -> JSONResponse:
+    uid = user["user_id"]
+    qobuz_mod.clear_user_qobuz_creds(uid)
+    log_msg("Deleted Qobuz credentials", user=uid)
+    return JSONResponse({"ok": True, "authenticated": False})
+
+
+@router.post("/api/providers/qobuz/settings")
+def qobuz_settings_save(
+    quality: int = Form(4),
+    lossy_policy: str = Form("auto"),
+    user: dict = Depends(check_auth),
+) -> JSONResponse:
+    uid = user["user_id"]
+    try:
+        saved_q = qobuz_mod.set_user_qobuz_quality(uid, int(quality))
+        saved_p = qobuz_mod.set_user_lossy_policy(uid, lossy_policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log_msg(f"Updated Qobuz settings (quality={saved_q}, lossy_policy={saved_p})", user=uid)
+    return JSONResponse({"ok": True, "quality": saved_q, "lossy_policy": saved_p})
 
 
 @router.post("/api/providers/yamdl/lossy-policy")
@@ -2605,7 +2751,8 @@ async def gamdl_auth_import(request: Request, file: UploadFile = File(...)) -> J
 
 @router.post("/api/providers/gamdl/auth/verify")
 def gamdl_auth_verify(user: dict = Depends(check_auth)) -> JSONResponse:
-    res = gamdl_mod.verify_auth_snapshot(user["username"])
+    _check_verify_rate_limit(user["user_id"])
+    res = gamdl_mod.verify_auth_snapshot(user["user_id"])
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
 
@@ -2671,7 +2818,7 @@ def lb_warmup_preview_favorites(source: str, user: dict = Depends(check_auth)) -
     try:
         items = fetch_lb_favorites(source, user["username"])
     except PermissionError as exc:
-        raise HTTPException(status_code=401, detail=str(exc))
+        raise HTTPException(status_code=424, detail=str(exc))
     except NotImplementedError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except ValueError as exc:
@@ -2823,12 +2970,12 @@ def media_download(
 ) -> JSONResponse:
     normalized_url = normalize_media_input(url)
     if not normalized_url:
-        raise HTTPException(status_code=400, detail="Provide a valid TIDAL, Yandex Music, Apple Music, YouTube, SoundCloud, or Bandcamp URL, isrc:... or numeric TIDAL ID")
+        raise HTTPException(status_code=400, detail="Provide a valid TIDAL, Yandex Music, Apple Music, Deezer, Qobuz, YouTube, SoundCloud, or Bandcamp URL, isrc:... or numeric TIDAL ID")
     if target not in ("music", "various", "various_albums", "zip", "direct"):
         raise HTTPException(status_code=400, detail="Unknown destination.")
     detected_prov = detect_provider_from_url_shared(normalized_url)
     chosen_prov = provider.strip().lower()
-    if chosen_prov not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer"):
+    if chosen_prov not in ("yadal", "yamdl", "gamdl", "ytdlp", "deezer", "qobuz"):
         chosen_prov = detected_prov or detect_provider_from_url(normalized_url)
     elif detected_prov and chosen_prov != detected_prov:
         raise HTTPException(
@@ -2851,6 +2998,12 @@ def media_download(
         pol = "ask"
     if chosen_prov == "yamdl":
         user_pol = yamdl_mod.get_user_lossy_policy(user["user_id"])
+        if user_pol == "yes":
+            pol = "lossy"
+        elif user_pol == "no":
+            pol = "skip"
+    elif chosen_prov == "qobuz":
+        user_pol = qobuz_mod.get_user_lossy_policy(user["user_id"])
         if user_pol == "yes":
             pol = "lossy"
         elif user_pol == "no":
@@ -3082,9 +3235,20 @@ def cancel_any_job(job_id: str, delete_files: int = 0, remove: int = 0, user: di
         if st not in ("queued", "awaiting_lossy_confirm"):
             raise HTTPException(status_code=409, detail=f"Job is already '{st}'")
         if remove == 1 and st == "awaiting_lossy_confirm":
-            rm_job_dir = str(_safe_json_dict(row["result_json"]).get("job_dir") or "")
-            rm_prov = re.sub(r"[^a-z0-9_-]+", "", str(_safe_json_dict(row["payload_json"]).get("provider") or "").strip().lower())
-            conn.execute("DELETE FROM jobs_queue WHERE job_id=?", (jid,))
+            has_saved_files = conn.execute(
+                "SELECT 1 FROM job_files WHERE job_id=? AND status != 'deleted' LIMIT 1",
+                (jid,),
+            ).fetchone() is not None
+            if has_saved_files:
+                mark_job_cancel_requested(jid, conn=conn)
+                conn.execute(
+                    "UPDATE jobs_queue SET status='cancelled', progress_stage='cancelled', finished_at=? WHERE job_id=?",
+                    (time.time(), jid),
+                )
+            else:
+                rm_job_dir = str(_safe_json_dict(row["result_json"]).get("job_dir") or "")
+                rm_prov = re.sub(r"[^a-z0-9_-]+", "", str(_safe_json_dict(row["payload_json"]).get("provider") or "").strip().lower())
+                conn.execute("DELETE FROM jobs_queue WHERE job_id=?", (jid,))
         else:
             mark_job_cancel_requested(jid, conn=conn)
             conn.execute(
@@ -3322,7 +3486,7 @@ def tidal_zip_prepare_cookie(
 ) -> JSONResponse:
     if not _JOB_ID_RE.match(job_id):
         raise HTTPException(status_code=400, detail="Invalid job_id")
-    cleanup_expired_zip_jobs(ZIP_ROOT)
+    _maybe_cleanup_expired_zip_jobs()
     job = get_job(job_id)
     if not job or (str(job.get("user_id") or "") != str(user["user_id"]) and not user["is_admin"]):
         raise HTTPException(status_code=404, detail="Job not found")
@@ -3428,7 +3592,7 @@ def tidal_zip(job_id: str, part: int = 1, ticket: str = "", request: Request = N
     if not _JOB_ID_RE.match(job_id):
         raise HTTPException(status_code=400, detail="Invalid job_id")
     part_num = max(1, int(part))
-    cleanup_expired_zip_jobs(ZIP_ROOT)
+    _maybe_cleanup_expired_zip_jobs()
     cookie_ticket = (request.cookies.get(f"dd_zip_{part_num}") or "").strip() if request else ""
     allow_query_ticket = env_bool("ZIP_ALLOW_QUERY_TICKET", False)
     provided_ticket = cookie_ticket or ((ticket or "").strip() if allow_query_ticket else "")
@@ -3473,8 +3637,12 @@ def tidal_zip(job_id: str, part: int = 1, ticket: str = "", request: Request = N
     def _iter_zip():
         sent = 0
         completed = False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            with zip_path.open("rb") as fh:
+            fd = os.open(str(zip_path), flags)
+            with os.fdopen(fd, "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    raise HTTPException(status_code=404, detail="Invalid archive file")
                 while True:
                     chunk = fh.read(1024 * 1024)
                     if not chunk:
@@ -3876,6 +4044,7 @@ def admin_update_user(
     nc_path_discovery: str | None = Form(None),
     nc_path_various: str | None = Form(None),
     nc_path_various_albums: str | None = Form(None),
+    force_setup_storage: str | None = Form(None),
     admin: dict = Depends(check_admin),
 ) -> JSONResponse:
     target = username.strip()
@@ -3900,15 +4069,26 @@ def admin_update_user(
         raise HTTPException(status_code=400, detail=f"Unknown trusted OCC profile: {nc_occ_profile.strip()}")
 
     cur_st = get_user_storage(target)
+    mr = (music_root if music_root is not None else cur_st.get("music_root", "")).strip()
+    dd = (discovery_dir if discovery_dir is not None else cur_st.get("discovery_dir", "")).strip()
+    vd = (various_dir if various_dir is not None else cur_st.get("various_dir", "")).strip()
+    vad = (various_albums_dir if various_albums_dir is not None else cur_st.get("various_albums_dir", "")).strip()
+    paths_changed = (
+        mr != str(cur_st.get("music_root") or "").strip()
+        or dd != str(cur_st.get("discovery_dir") or "").strip()
+        or vd != str(cur_st.get("various_dir") or "").strip()
+        or vad != str(cur_st.get("various_albums_dir") or "").strip()
+    )
+    force_st = (force_setup_storage in ("1", "true", "on"))
     path_fields_given = any(x is not None and x.strip() != "" for x in (music_root, discovery_dir, various_dir, various_albums_dir))
+    should_setup_storage = bool(
+        (force_st and mr and dd and vd and vad)
+        or (path_fields_given and (paths_changed or not bool(cur_st.get("dirs_confirmed"))))
+    )
     nc_fields_given = any(x is not None for x in (nextcloud_enabled, nc_occ_profile, nc_path_music, nc_path_discovery, nc_path_various, nc_path_various_albums))
 
     validated_storage: dict | None = None
-    if path_fields_given:
-        mr = (music_root if music_root is not None else cur_st.get("music_root", "")).strip()
-        dd = (discovery_dir if discovery_dir is not None else cur_st.get("discovery_dir", "")).strip()
-        vd = (various_dir if various_dir is not None else cur_st.get("various_dir", "")).strip()
-        vad = (various_albums_dir if various_albums_dir is not None else cur_st.get("various_albums_dir", "")).strip()
+    if should_setup_storage:
         nc_en = (nextcloud_enabled in ("1", "true", "on")) if nextcloud_enabled is not None else bool(cur_st.get("nextcloud_enabled"))
         nc_prof = (nc_occ_profile if nc_occ_profile is not None else cur_st.get("nc_occ_profile", "")).strip()
         nc_m = (nc_path_music if nc_path_music is not None else cur_st.get("nc_path_music", "")).strip()
@@ -4149,12 +4329,19 @@ def debug_diagnostics(admin: dict = Depends(check_admin)) -> JSONResponse:
     ok_occ_rt, occ_rt_msg = check_occ_runtime_compatibility(glob_occ)
     if not ok_occ_rt:
         lines.append(f"[WARN O04] {occ_rt_msg}")
+    ro_roots: list[str] = []
     for u_d in list_users():
         st_d = get_user_storage(u_d["user_id"])
         mr_d = str(st_d.get("music_root") or "").strip()
         if mr_d:
             mr_p = Path(mr_d)
-            lines.append(f"Storage {u_d['username']}: root={mr_d} exists={mr_p.exists()} writable={os.access(mr_p, os.W_OK) if mr_p.exists() else False}")
+            ex = mr_p.exists()
+            wr = os.access(mr_p, os.W_OK) if ex else False
+            lines.append(f"Storage {u_d['username']}: root={mr_d} exists={ex} writable={wr}")
+            if ex and not wr:
+                ro_roots.append(mr_d)
+    if ro_roots:
+        lines.append(f"[HINT] Add missing music roots to systemd ReadWritePaths: {' '.join(sorted(set(ro_roots)))}")
     for p in get_all_providers():
         lines.append(f"Provider {p.name}: available={p.is_available()}")
     for unit in ("discovery-web.service", "discovery-mb-prefetch.timer"):
@@ -4178,6 +4365,7 @@ _README_PATH = SCRIPT_DIR / "README.md"
 _MAX_LOGIN_BODY_BYTES = 16 * 1024
 _MAX_WARMUP_UPLOAD_BYTES = 6 * 1024 * 1024
 _MAX_GAMDL_IMPORT_BYTES = max(1 * 1024 * 1024, gamdl_mod.MAX_AUTH_STATE_BYTES + 256 * 1024)
+_MAX_YTDLP_COOKIES_BODY_BYTES = 3 * 1024 * 1024
 _MAX_MULTIPART_BODY_BYTES = 20 * 1024 * 1024
 _MAX_REGULAR_BODY_BYTES = 2 * 1024 * 1024
 
@@ -4206,6 +4394,8 @@ def _max_body_bytes_for_route(norm_path: str, is_multipart: bool) -> int:
         return _MAX_WARMUP_UPLOAD_BYTES
     if norm_path == "/api/providers/gamdl/auth/import":
         return _MAX_GAMDL_IMPORT_BYTES
+    if norm_path == "/api/providers/ytdlp/cookies":
+        return _MAX_YTDLP_COOKIES_BODY_BYTES
     return _MAX_MULTIPART_BODY_BYTES if is_multipart else _MAX_REGULAR_BODY_BYTES
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -4249,7 +4439,13 @@ _ALLOWED_DOC_FILES: dict[str, dict] = {
     "docs/COOKIES_GUIDE_RU.md": {"candidates": ("docs/COOKIES_GUIDE_RU.md",), "kind": "md", "title_en": "How to Export cookies.txt (RU)", "title_ru": "Как получить cookies.txt"},
     "docs/DEEZER_ARL_EN.md": {"candidates": ("docs/DEEZER_ARL_EN.md",), "kind": "md", "title_en": "How to Get Deezer ARL", "title_ru": "Как получить Deezer ARL (EN)"},
     "docs/DEEZER_ARL_RU.md": {"candidates": ("docs/DEEZER_ARL_RU.md",), "kind": "md", "title_en": "How to Get Deezer ARL (RU)", "title_ru": "Как получить Deezer ARL"},
+    "docs/QOBUZ_AUTH_EN.md": {"candidates": ("docs/QOBUZ_AUTH_EN.md",), "kind": "md", "title_en": "How to Get Qobuz Token", "title_ru": "Как получить токен Qobuz (EN)"},
+    "docs/QOBUZ_AUTH_RU.md": {"candidates": ("docs/QOBUZ_AUTH_RU.md",), "kind": "md", "title_en": "How to Get Qobuz Token (RU)", "title_ru": "Как получить токен Qobuz"},
     "LICENSE": {"candidates": ("LICENSE",), "kind": "text", "title_en": "License (LICENSE)", "title_ru": "Лицензия (LICENSE)"},
+    "licenses/streamrip.txt": {"candidates": ("licenses/streamrip.txt",), "kind": "text", "title_en": "streamrip License (GPL-3.0)", "title_ru": "Лицензия streamrip (GPL-3.0)"},
+    "licenses/yt-dlp.txt": {"candidates": ("licenses/yt-dlp.txt",), "kind": "text", "title_en": "yt-dlp License (Unlicense)", "title_ru": "Лицензия yt-dlp (Unlicense)"},
+    "licenses/ytmusicapi.txt": {"candidates": ("licenses/ytmusicapi.txt",), "kind": "text", "title_en": "ytmusicapi License (MIT)", "title_ru": "Лицензия ytmusicapi (MIT)"},
+    "licenses/yamdl-native.txt": {"candidates": ("licenses/yamdl-native.txt",), "kind": "text", "title_en": "yamdl_native License (GPL-3.0)", "title_ru": "Лицензия yamdl_native (GPL-3.0)"},
     "licenses/yadal.txt": {"candidates": ("licenses/yadal.txt", "LICENSE-yadal-GPL3.txt"), "kind": "text", "title_en": "yadal License (GPL-3.0)", "title_ru": "Лицензия yadal (GPL-3.0)"},
     "LICENSE-yadal-GPL3.txt": {"candidates": ("LICENSE-yadal-GPL3.txt", "licenses/yadal.txt"), "kind": "text", "title_en": "yadal License (GPL-3.0)", "title_ru": "Лицензия yadal (GPL-3.0)"},
 }

@@ -10,8 +10,8 @@ const I18N = {
     win_logs: "📄 Execution Log (daily_discovery.log)",
     minimize: "Minimize",
     banner_title: "Daily Discovery & Lossless Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl / deezer / yt-dlp",
-    banner_sub_standalone: "Downloaders-Only Mode • yadal / yamdl / gamdl / deezer / yt-dlp",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl / ytdlp / deezer / qobuz",
+    banner_sub_standalone: "Downloaders-Only Mode • yadal / yamdl / gamdl / ytdlp / deezer / qobuz",
     mode_standalone: "Downloaders Only",
     lang_label: "Lang:",
     theme_label: "Theme:",
@@ -64,7 +64,7 @@ const I18N = {
     btn_local_only: "Rebuild (local only)",
     sec_nc: "Nextcloud Scan (occ files:scan)",
     btn_scan_all: "Scan Nextcloud (all)",
-    sec_dl: "Media Download (TIDAL / Yandex / Apple Music)",
+    sec_dl: "Media Download (TIDAL / Yandex / Apple Music / Deezer / Qobuz / yt-dlp)",
     dl_advanced_title: "Advanced: Search in service",
     lbl_search_provider: "Search service:",
     lbl_search_type: "Type:",
@@ -88,7 +88,7 @@ const I18N = {
     lbl_url: "URL or ID:",
     lbl_folder: "Folder (optional):",
     ph_folder: "Folder name to save tracks from a playlist or compilation",
-    ph_url: "https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | isrc:...",
+    ph_url: "https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | https://www.deezer.com/... | https://play.qobuz.com/... | https://youtube.com/... | isrc:...",
     lbl_target: "Destination:",
     opt_various: "Various",
     opt_various_albums: "Various Albums",
@@ -280,6 +280,7 @@ const I18N = {
     login_pass: "Password:",
     login_btn: "Sign in »",
     login_failed: "Authentication failed",
+    login_empty_fields: "Enter username and password.",
     reauth_title: "⚠ Navidrome Subsonic API",
     reauth_hint: "Your Navidrome Subsonic token is missing or invalid. Enter your password to generate a new encrypted token+salt.",
     reauth_pass_ph: "Password",
@@ -465,6 +466,57 @@ const I18N = {
     adm_nd_id_missing: "Enter Navidrome external user ID first.",
     confirm_deactivate_svc: "Stop recommendations for your account? Music files will NOT be deleted.",
     confirm_setup_storage: "Confirm creating/configuring DailyDiscovery, Various, Various Albums (1775)?",
+    lbl_prio_6: "6th priority:",
+    btn_submit: "Submit",
+    ph_yadal_redirect: "Paste redirect URL (https://tidal.com/android/login/auth?code=...)",
+    btn_send: "Send",
+    ph_gamdl_pty: "Enter Apple ID / Password / 2FA code as prompted",
+    qobuz_auth_desc: "Uses Qobuz user_id + user_auth_token encrypted per user (passed via ephemeral /dev/shm config.toml).",
+    tip_qobuz_auth: "In play.qobuz.com DevTools (Network → Fetch/XHR → Request Headers), copy X-App-Id into Qobuz ID and X-User-Auth-Token into user_auth_token. (Alternatively, user.id from user/login Response also works.) Encrypted per user via HKDF-SHA256. Prefer a secondary account.",
+    btn_how_get_qobuz: "How to get token",
+    qobuz_lbl_uid: "Qobuz ID (X-App-Id / user.id):",
+    qobuz_ph_uid: "X-App-Id or user.id from DevTools",
+    qobuz_lbl_token: "user_auth_token:",
+    qobuz_ph_token: "X-User-Auth-Token header value",
+    qobuz_opt_app_title: "Optional: custom app_id / secrets",
+    qobuz_ph_appid: "Optional numeric app_id",
+    qobuz_ph_secrets: "Optional comma-separated secrets",
+    btn_qobuz_clear: "Clear auth",
+    qobuz_lbl_quality: "Max audio quality:",
+    opt_qobuz_q4: "Hi-Res FLAC (24-bit / up to 192 kHz)",
+    opt_qobuz_q3: "Hi-Res FLAC (24-bit / up to 96 kHz)",
+    opt_qobuz_q2: "CD Lossless FLAC (16-bit / 44.1 kHz)",
+    opt_qobuz_q1: "MP3 320 kbps",
+    tip_qobuz_lossy: "Max quality applies to both manual downloads and automated playlists. Fallback from Hi-Res down to CD Lossless (16/44.1) happens automatically without asking.\n\n• Automatically (default): scheduled runs use best available without asking; manual UI downloads ask before saving lossy (MP3 320).\n• Yes: never asks, allows MP3 320 fallback.\n• No: strictly skips tracks without lossless.",
+    qobuz_verifying: "Verifying Qobuz credentials...",
+    qobuz_auth_cleared: "Qobuz credentials cleared.",
+    qobuz_settings_saved: "Qobuz quality & policy saved.",
+    lbl_adm_force_st: "Apply/re-apply 1775 folder permissions:",
+    tip_adm_force_st: "Leave unchecked when editing only quota, SSO, or playlist limits. Check this only when you want to verify or re-apply 1775 sticky-bit folder permissions (requires the user's music_root in systemd ReadWritePaths).",
+    btn_copy_code: "Copy code",
+    msg_err_generic: "Error",
+    msg_yadal_auth_ok: "✔ TIDAL auth succeeded!",
+    msg_yamdl_auth_ok: "✔ Yandex Music token saved!",
+    msg_gamdl_session_ok: "✔ Session OK",
+    msg_search_failed: "Search failed",
+    msg_verif_failed: "Verification failed",
+    msg_import_failed: "Import failed",
+    msg_local_admin_saved: "Local admin updated",
+    msg_nd_db_libs: "Navidrome DB libraries: ",
+    msg_debug_on: "Debug: ON",
+    msg_debug_off: "Debug: OFF",
+    msg_queue_lbl: "Queue:",
+    msg_ui_error: "UI Error: ",
+    ytl_st_binary: "Binary",
+    ytl_st_installed: "installed",
+    ytl_st_not_installed: "not installed",
+    ytl_st_latest: "latest",
+    ytl_st_status: "Status",
+    ytl_st_pending: "[pending]",
+    ytl_st_checked: "Checked",
+    ytl_st_gpg_ok: "GPG ✔",
+    ytl_st_gpg_lbl: "GPG",
+    ytl_st_not_verified: "not verified",
     tip_dedup_settings: "• OFF (default): strictly isolated per user (user_id + music_root).\n• ON + links OFF → copy: finds matching tracks in other libraries and makes an independent copy.\n• ON + hardlink: 0 extra space on same FS; deleting/moving one copy never deletes the other, but in-place tag edits affect both users.\n• ON + reflink: 0 extra space via CoW (Btrfs / XFS with reflink=1 / bcachefs). Safe for Nextcloud and fully isolates in-place edits. Automatically disabled if FS lacks FICLONE."
   },
   ru: {
@@ -474,8 +526,8 @@ const I18N = {
     win_logs: "📄 Журнал выполнения (daily_discovery.log)",
     minimize: "Свернуть",
     banner_title: "Daily Discovery & Lossless Manager",
-    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl / deezer / yt-dlp",
-    banner_sub_standalone: "Режим «только загрузчики» • yadal / yamdl / gamdl / deezer / yt-dlp",
+    banner_sub_full: "Navidrome • ListenBrainz • yadal / yamdl / gamdl / ytdlp / deezer / qobuz",
+    banner_sub_standalone: "Режим «только загрузчики» • yadal / yamdl / gamdl / ytdlp / deezer / qobuz",
     mode_standalone: "Только загрузчики",
     lang_label: "Язык:",
     theme_label: "Тема:",
@@ -528,7 +580,7 @@ const I18N = {
     btn_local_only: "Обновить только из локальных файлов",
     sec_nc: "Сканирование Nextcloud (occ files:scan)",
     btn_scan_all: "Сканировать Nextcloud (всё)",
-    sec_dl: "Загрузка (TIDAL / Яндекс.Музыка / Apple Music)",
+    sec_dl: "Загрузка (TIDAL / Яндекс.Музыка / Apple Music / Deezer / Qobuz / yt-dlp)",
     dl_advanced_title: "Дополнительно: поиск по сервису",
     lbl_search_provider: "Сервис поиска:",
     lbl_search_type: "Тип:",
@@ -552,7 +604,7 @@ const I18N = {
     lbl_url: "Ссылка или ID:",
     lbl_folder: "Папка (опционально):",
     ph_folder: "В какую папку добавить песни из плейлиста или сборника",
-    ph_url: "https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | isrc:...",
+    ph_url: "https://tidal.com/... | https://music.yandex.ru/... | https://music.apple.com/... | https://www.deezer.com/... | https://play.qobuz.com/... | https://youtube.com/... | isrc:...",
     lbl_target: "Назначение:",
     opt_various: "Various",
     opt_various_albums: "Various Albums",
@@ -744,6 +796,7 @@ const I18N = {
     login_pass: "Пароль:",
     login_btn: "Войти »",
     login_failed: "Ошибка авторизации",
+    login_empty_fields: "Введите логин и пароль.",
     reauth_title: "⚠ Navidrome Subsonic API",
     reauth_hint: "Токен Navidrome отсутствует или устарел. Введите пароль для генерации нового зашифрованного токена+соли.",
     reauth_pass_ph: "Пароль",
@@ -929,6 +982,57 @@ const I18N = {
     adm_nd_id_missing: "Сначала введите внешний ID пользователя Navidrome.",
     confirm_deactivate_svc: "Остановить рекомендации для вашего аккаунта? Музыкальные файлы НЕ будут удалены.",
     confirm_setup_storage: "Подтвердить создание и настройку папок DailyDiscovery, Various, Various Albums (1775)?",
+    lbl_prio_6: "6-й приоритет:",
+    btn_submit: "Отправить",
+    ph_yadal_redirect: "Вставьте URL перенаправления (https://tidal.com/android/login/auth?code=...)",
+    btn_send: "Отправить",
+    ph_gamdl_pty: "Введите Apple ID / Пароль / код 2FA по запросу",
+    qobuz_auth_desc: "Использует Qobuz user_id + user_auth_token, зашифрованные для каждого пользователя (через временный config.toml в /dev/shm).",
+    tip_qobuz_auth: "В DevTools на play.qobuz.com (Сеть → Fetch/XHR → Заголовки запроса) скопируйте X-App-Id в поле Qobuz ID и X-User-Auth-Token в поле user_auth_token. (Также подходит user.id из ответа user/login.) Шифруется ключом HKDF-SHA256. Рекомендуется отдельный аккаунт.",
+    btn_how_get_qobuz: "Как получить токен",
+    qobuz_lbl_uid: "Qobuz ID (X-App-Id / user.id):",
+    qobuz_ph_uid: "X-App-Id или user.id из DevTools",
+    qobuz_lbl_token: "user_auth_token:",
+    qobuz_ph_token: "Значение заголовка X-User-Auth-Token",
+    qobuz_opt_app_title: "Опционально: свой app_id / secrets",
+    qobuz_ph_appid: "Опциональный числовой app_id",
+    qobuz_ph_secrets: "Опциональные secrets через запятую",
+    btn_qobuz_clear: "Очистить вход",
+    qobuz_lbl_quality: "Макс. качество звука:",
+    opt_qobuz_q4: "Hi-Res FLAC (24-bit / до 192 кГц)",
+    opt_qobuz_q3: "Hi-Res FLAC (24-bit / до 96 кГц)",
+    opt_qobuz_q2: "CD Lossless FLAC (16-bit / 44.1 кГц)",
+    opt_qobuz_q1: "MP3 320 kbps",
+    tip_qobuz_lossy: "Максимальное качество действует и для ручной загрузки, и для автосборки плейлистов. Откат от Hi-Res до CD Lossless (16/44.1) происходит автоматически без вопросов.\n\n• Автоматически (по умолчанию): автосборка качает лучшее доступное без вопросов; ручная загрузка спрашивает перед сохранением lossy (MP3 320).\n• Да: никогда не спрашивает, разрешает откат на MP3 320.\n• Нет: строго пропускает треки без lossless.",
+    qobuz_verifying: "Проверка данных Qobuz...",
+    qobuz_auth_cleared: "Данные Qobuz удалены.",
+    qobuz_settings_saved: "Настройки качества и политики Qobuz сохранены.",
+    lbl_adm_force_st: "Применить/обновить права 1775 на папки:",
+    tip_adm_force_st: "Оставьте выключенным при изменении только квоты, SSO или лимитов. Включайте только когда нужно заново выставить права 1775 (требует наличия music_root пользователя в systemd ReadWritePaths).",
+    btn_copy_code: "Копировать код",
+    msg_err_generic: "Ошибка",
+    msg_yadal_auth_ok: "✔ Авторизация TIDAL прошла успешно!",
+    msg_yamdl_auth_ok: "✔ Токен Яндекс.Музыки сохранён!",
+    msg_gamdl_session_ok: "✔ Сессия OK",
+    msg_search_failed: "Ошибка поиска",
+    msg_verif_failed: "Проверка не пройдена",
+    msg_import_failed: "Ошибка импорта",
+    msg_local_admin_saved: "Локальный администратор обновлён",
+    msg_nd_db_libs: "Библиотеки в Navidrome DB: ",
+    msg_debug_on: "Отладка: ВКЛ",
+    msg_debug_off: "Отладка: ВЫКЛ",
+    msg_queue_lbl: "Очередь:",
+    msg_ui_error: "Ошибка интерфейса: ",
+    ytl_st_binary: "Бинарник",
+    ytl_st_installed: "установлен",
+    ytl_st_not_installed: "не установлен",
+    ytl_st_latest: "последняя",
+    ytl_st_status: "Статус",
+    ytl_st_pending: "[ожидает]",
+    ytl_st_checked: "Проверено",
+    ytl_st_gpg_ok: "GPG ✔",
+    ytl_st_gpg_lbl: "GPG",
+    ytl_st_not_verified: "не проверен",
     tip_dedup_settings: "• ВЫКЛ (по умолчанию): строгая изоляция (user_id + music_root).\n• ВКЛ + ссылки ВЫКЛ → copy: ищет трек в чужих библиотеках и делает независимую копию.\n• ВКЛ + hardlink: 0 доп. места на одной ФС; удаление/перенос одной ссылки не трогает оригинал, но правка тегов «на месте» затронет оба файла.\n• ВКЛ + reflink: 0 доп. места через CoW (Btrfs / XFS с reflink=1 / bcachefs). Безопасен для Nextcloud и изолирует любые правки. Автоматически блокируется на неподходящих ФС."
   }
 };
@@ -980,6 +1084,7 @@ const PROVIDER_LABELS = {
   yamdl: "Yandex Music (yamdl)",
   gamdl: "Apple Music (gamdl)",
   deezer: "Deezer (streamrip)",
+  qobuz: "Qobuz (streamrip)",
   ytdlp: "yt-dlp (YT Music / SoundCloud / Bandcamp)",
 };
 let lastPlaylistParams = null;
@@ -1088,6 +1193,28 @@ function showToast(message, kind = "info", timeoutMs = 0) {
   arm();
 }
 
+function formatApiError(detail, fallback = "") {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail.map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") {
+        const msg = item.msg || item.detail || "";
+        const loc = Array.isArray(item.loc) ? item.loc.filter((x) => x !== "body").join(".") : "";
+        return loc ? `${loc}: ${msg}` : String(msg || "");
+      }
+      return "";
+    }).filter(Boolean);
+    if (parts.length) return parts.join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    if (typeof detail.msg === "string" && detail.msg.trim()) return detail.msg;
+    if (typeof detail.error === "string" && detail.error.trim()) return detail.error;
+    try { return JSON.stringify(detail); } catch (_) {}
+  }
+  return fallback || t("msg_err_generic");
+}
+
 function showLogin(show) {
   document.body.classList.toggle("authed", !show);
   document.getElementById("login-overlay").style.display = show ? "flex" : "none";
@@ -1124,14 +1251,7 @@ function applyAppModeVisibility() {
   }
   const sub = document.getElementById("banner-subtitle");
   if (sub) {
-    if (isAuthed && Array.isArray(installedProviders)) {
-      const provTxt = installedProviders.length ? installedProviders.join(" / ") : "—";
-      sub.textContent = standalone
-        ? `${t("mode_standalone")} • ${provTxt}`
-        : `Navidrome • ListenBrainz • ${provTxt}`;
-    } else {
-      sub.textContent = standalone ? t("banner_sub_standalone") : t("banner_sub_full");
-    }
+    sub.textContent = standalone ? t("banner_sub_standalone") : t("banner_sub_full");
   }
   const loginHint = document.getElementById("login-hint-text");
   if (loginHint) {
@@ -1331,7 +1451,7 @@ function updateLiveStatus() {
     parts.push(t("status_running") + lastTask + " (" + formatDuration(elapsed) + ")");
   }
   if (lastQueueLen > 0) {
-    parts.push("Queue: " + lastQueueLen);
+    parts.push(t("msg_queue_lbl") + " " + lastQueueLen);
   }
   el.textContent = parts.length ? parts.join(" • ") : t("status_ready");
 }
@@ -1452,11 +1572,29 @@ async function logoutUser() {
   savedStorageState = {};
   lastDedupProbe = null;
   dismissedJobIds.clear();
+  try { localStorage.removeItem(DISMISSED_JOBS_KEY); } catch (_) {}
   lastLogText = null;
   document.getElementById("logs").textContent = "";
   const _lbS = document.getElementById("lb-token-status"); if (_lbS) { _lbS.removeAttribute("data-verified"); _lbS.textContent = ""; }
-  ["prof-lb-user", "prof-lb-token", "warmup-text"].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
-  ["search-results-body", "admin-users-wrap", "admin-jobs-all-body", "yadal-pty-out", "yamdl-auth-box", "gamdl-api-status", "diag-out", "gamdl-pair-cmd"].forEach((id) => { const el = document.getElementById(id); if (el) el.replaceChildren(); });
+  [
+    "prof-lb-user", "prof-lb-token", "warmup-text",
+    "deezer-arl-input", "qobuz-uid-input", "qobuz-token-input", "qobuz-appid-input", "qobuz-secrets-input",
+    "ytdlp-proxy-input", "yamdl-proxy-input", "yadal-redirect-input",
+    "gamdl-email", "gamdl-password", "gamdl-2fa-code", "reauth-user", "reauth-pass",
+    "adm-u", "adm-nd-id", "adm-mr", "adm-dd", "adm-vd", "adm-vad",
+    "st-music", "st-disc", "st-var", "st-varalb", "glob-nc-cmd", "glob-nc-profiles",
+    "tidal-url", "dl-folder", "search-query", "search-artist", "search-album", "search-title",
+  ].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
+  [
+    "search-results-body", "admin-users-wrap", "admin-jobs-all-body", "yadal-pty-out",
+    "yamdl-auth-box", "gamdl-api-status", "gamdl-import-status", "deezer-auth-status",
+    "qobuz-auth-status", "ytdlp-cookies-summary", "ytdlp-cookies-msg",
+    "ytdlp-proxy-status", "yamdl-proxy-status", "diag-out", "gamdl-pair-cmd",
+  ].forEach((id) => { const el = document.getElementById(id); if (el) el.replaceChildren(); });
+  ["yadal-auth-box", "gamdl-2fa-box", "gamdl-pair-cmd", "gamdl-pair-copy", "diag-out", "search-results-wrap", "storage-progress-box"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = "none";
+  });
   renderAllJobsViews();
   toggleMobileDrawer(false);
   showLogin(true);
@@ -1663,7 +1801,7 @@ async function loadConfig(opts = {}) {
     debugMode = Boolean(cfg.debug_logging);
     const dbgBtn = document.getElementById("btn-debug-toggle");
     if (dbgBtn) {
-      dbgBtn.textContent = "Debug: " + (debugMode ? "ON" : "OFF");
+      dbgBtn.textContent = debugMode ? t("msg_debug_on") : t("msg_debug_off");
     }
 
     const prof = cfg.user_profile || {};
@@ -1720,7 +1858,7 @@ async function loadConfig(opts = {}) {
       }
       const libs = cfg.suggested_libraries || [];
       document.getElementById("suggested-libs").textContent = libs.length
-        ? "Navidrome DB libraries: " + libs.map((l) => `${l.name} (${l.path})`).join(", ")
+        ? t("msg_nd_db_libs") + libs.map((l) => `${l.name} (${l.path})`).join(", ")
         : "";
     }
 
@@ -1787,6 +1925,13 @@ async function loadConfig(opts = {}) {
         if (dlpSel && !preserveForms) dlpSel.value = (p.lossy_policy === "no" ? "no" : "yes");
         renderDeezerLossyStatus(p.lossy_policy || "yes");
       }
+      if (p.name === "qobuz") {
+        const qQual = document.getElementById("qobuz-quality");
+        const qPol = document.getElementById("qobuz-lossy-policy");
+        if (qQual && !preserveForms) qQual.value = String(p.quality || 4);
+        if (qPol && !preserveForms) qPol.value = ["auto", "yes", "no"].includes(p.lossy_policy) ? p.lossy_policy : "auto";
+        renderQobuzSettingsStatus(p.quality || 4, p.lossy_policy || "auto");
+      }
 
       const lineEl = document.getElementById(p.name + "-status-line");
       if (lineEl) {
@@ -1851,7 +1996,7 @@ async function loadConfig(opts = {}) {
       } catch (e) {}
     }
   } catch (e) {
-    document.getElementById("status-summary").textContent = "UI Error: " + e;
+    document.getElementById("status-summary").textContent = t("msg_ui_error") + e;
   }
 }
 
@@ -2319,7 +2464,7 @@ document.getElementById("searchForm").addEventListener("submit", async (e) => {
     if (handleUnauthorized(res)) return;
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.ok) {
-      statusEl.textContent = "✖ " + (d.detail || "Search failed");
+      statusEl.textContent = "✖ " + formatApiError(d.detail, t("msg_search_failed"));
       return;
     }
     const items = d.results || [];
@@ -2392,7 +2537,7 @@ document.getElementById("warmupTextForm")?.addEventListener("submit", async (e) 
   if (msgEl) {
     msgEl.textContent = res.ok && d.ok
       ? `✔ ${t("warmup_started")} ${d.job.job_id} (${d.job.total_items})`
-      : `✖ ${d.detail || "Error"}`;
+      : `✖ ${d.detail || t("msg_err_generic")}`;
   }
   await pollUnifiedJobs();
 });
@@ -2413,7 +2558,7 @@ async function uploadWarmupFile() {
   if (msgEl) {
     msgEl.textContent = res.ok && d.ok
       ? `✔ ${t("warmup_started")} ${d.job.job_id} (${d.job.total_items})`
-      : `✖ ${d.detail || "Error"}`;
+      : `✖ ${d.detail || t("msg_err_generic")}`;
   }
   await pollUnifiedJobs();
 }
@@ -2431,7 +2576,7 @@ async function startWarmupFavorites(source) {
   if (msgEl) {
     msgEl.textContent = res.ok && d.ok
       ? `✔ ${t("warmup_started")} ${d.job.job_id} (${d.job.total_items})`
-      : `✖ ${d.detail || "Error"}`;
+      : `✖ ${d.detail || t("msg_err_generic")}`;
   }
   await pollUnifiedJobs();
 }
@@ -2571,7 +2716,7 @@ function updateYadalBox(d) {
   const linkBox = document.getElementById("yadal-auth-link");
   linkBox.replaceChildren();
   if (d.done && d.ok) {
-    linkBox.appendChild(makeBadge("✔ TIDAL auth succeeded!", true));
+    linkBox.appendChild(makeBadge(t("msg_yadal_auth_ok"), true));
   } else if (d.url && isSafeHttpUrl(d.url)) {
     const a = document.createElement("a");
     a.href = d.url;
@@ -2584,8 +2729,10 @@ function updateYadalBox(d) {
 }
 
 async function sendYadalInput() {
+  const inp = document.getElementById("yadal-redirect-input");
   const fd = new FormData();
-  fd.append("text", document.getElementById("yadal-redirect-input").value);
+  fd.append("text", inp ? inp.value : "");
+  if (inp) inp.value = "";
   const res = await apiFetch("./api/providers/yadal/auth/input", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   updateYadalBox(await res.json());
@@ -2615,7 +2762,7 @@ function updateYamdlBox(d) {
   const box = document.getElementById("yamdl-auth-box");
   box.replaceChildren();
   if (d.ok) {
-    box.appendChild(makeBadge("✔ Yandex Music token saved!", true));
+    box.appendChild(makeBadge(t("msg_yamdl_auth_ok"), true));
   } else if (d.user_code) {
     const card = document.createElement("div");
     card.style.cssText = "border:2px solid #0a246a; background:#fff; color:#000; padding:10px; text-align:center; margin-top:6px; border-radius:6px;";
@@ -2639,7 +2786,7 @@ function updateYamdlBox(d) {
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "btn-retro btn-primary";
-    copyBtn.textContent = "Copy code";
+    copyBtn.textContent = t("btn_copy_code");
     copyBtn.addEventListener("click", () => {
       if (navigator.clipboard) navigator.clipboard.writeText(String(d.user_code));
     });
@@ -2649,7 +2796,7 @@ function updateYamdlBox(d) {
     card.appendChild(copyBtn);
     box.appendChild(card);
   } else if (d.error) {
-    box.textContent = "Error: " + d.error;
+    box.textContent = t("msg_err_generic") + ": " + d.error;
   }
 }
 
@@ -2753,9 +2900,9 @@ async function verifyGamdlSession() {
     statusEl.replaceChildren();
     if (res.ok && d.ok) {
       const subTxt = d.active_subscription ? "active" : "not confirmed";
-      statusEl.appendChild(makeBadge(`✔ Session OK (storefront=${d.storefront || "?"}, subscription=${subTxt})`, true));
+      statusEl.appendChild(makeBadge(`${t("msg_gamdl_session_ok")} (storefront=${d.storefront || "?"}, subscription=${subTxt})`, true));
     } else {
-      statusEl.appendChild(makeBadge("✖ " + (d.error || d.detail || "Verification failed"), false));
+      statusEl.appendChild(makeBadge("✖ " + (d.error || d.detail || t("msg_verif_failed")), false));
     }
   }
 }
@@ -2779,7 +2926,7 @@ async function uploadGamdlAuthFile() {
       statusEl.appendChild(makeBadge("✔ " + (d.message || "Imported"), true));
       loadConfig({ preserveForms: true });
     } else {
-      statusEl.appendChild(makeBadge("✖ " + (d.error || d.detail || "Import failed"), false));
+      statusEl.appendChild(makeBadge("✖ " + (d.error || d.detail || t("msg_import_failed")), false));
     }
   }
 }
@@ -3416,6 +3563,8 @@ function fillAdminUser(u, st, occProfileNames = []) {
   document.getElementById("adm-nc-d").value = st.nc_path_discovery || "";
   document.getElementById("adm-nc-v").value = st.nc_path_various || "";
   document.getElementById("adm-nc-va").value = st.nc_path_various_albums || "";
+  const fSt = document.getElementById("adm-force-st");
+  if (fSt) fSt.checked = false;
 }
 
 async function toggleDebugMode() {
@@ -3424,7 +3573,7 @@ async function toggleDebugMode() {
   const res = await apiFetch("./api/debug/toggle", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   debugMode = Boolean((await res.json()).debug_logging);
-  document.getElementById("btn-debug-toggle").textContent = "Debug: " + (debugMode ? "ON" : "OFF");
+  document.getElementById("btn-debug-toggle").textContent = debugMode ? t("msg_debug_on") : t("msg_debug_off");
   refreshLogs(true);
 }
 
@@ -3443,11 +3592,17 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
   const passEl = document.getElementById("nd-pass");
   errEl.textContent = "";
   const fd = new FormData(e.target);
+  const uVal = String(fd.get("username") || "").trim();
+  const pVal = String(fd.get("password") || "");
+  if (!uVal || !pVal) {
+    errEl.textContent = t("login_empty_fields");
+    return;
+  }
   passEl.value = "";
   const res = await fetch("./api/auth/login", { method: "POST", body: fd, credentials: "same-origin" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    errEl.textContent = data.detail || t("login_failed");
+    errEl.textContent = formatApiError(data.detail, t("login_failed"));
     return;
   }
   cachedCsrfToken = data.csrf_token || "";
@@ -3506,7 +3661,7 @@ document.getElementById("localUserForm")?.addEventListener("submit", async (e) =
   const res = await apiFetch("./api/admin/local-users", { method: "POST", body: fd });
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
-  showToast(d.ok ? "Local admin updated" : (d.detail || "Error"), res.ok && d.ok ? "ok" : "err");
+  showToast(d.ok ? t("msg_local_admin_saved") : (d.detail || t("msg_err_generic")), res.ok && d.ok ? "ok" : "err");
   loadLocalUsersAdmin();
 });
 
@@ -3796,15 +3951,15 @@ document.getElementById("adminJobsRetentionForm")?.addEventListener("submit", as
 function renderAdminYtdlp(st, lim) {
   const stEl = document.getElementById("admin-ytdlp-status");
   if (stEl && st) {
-    const ver = st.current_version || (st.installed ? "installed" : "not installed");
-    const lat = st.latest_version ? ` → latest: ${st.latest_version}` : "";
+    const ver = st.current_version || (st.installed ? t("ytl_st_installed") : t("ytl_st_not_installed"));
+    const lat = st.latest_version ? ` → ${t("ytl_st_latest")}: ${st.latest_version}` : "";
     const chk = st.checked_at ? new Date(st.checked_at * 1000).toLocaleString() : t("sched_never");
-    const gpgTxt = st.gpg_verified ? "GPG ✔" : `GPG: ${st.gpg_note || "not verified"}`;
+    const gpgTxt = st.gpg_verified ? t("ytl_st_gpg_ok") : `${t("ytl_st_gpg_lbl")}: ${st.gpg_note || t("ytl_st_not_verified")}`;
     const jsTxt = st.js_runtime ? `JS: ${st.js_runtime}` : "JS: missing!";
     const ytmTxt = `ytmusicapi: ${st.ytmusicapi_ready ? "OK" : "missing"}`;
     const lines = [
-      `Binary: ${st.installed ? "OK" : "MISSING"} (${ver}${lat}) • Status: ${st.status || "idle"}${st.trigger_pending ? " [pending]" : ""}`,
-      `${gpgTxt} • ${jsTxt} • ${ytmTxt} • Checked: ${chk}`,
+      `${t("ytl_st_binary")}: ${st.installed ? "OK" : "MISSING"} (${ver}${lat}) • ${t("ytl_st_status")}: ${st.status || "idle"}${st.trigger_pending ? " " + t("ytl_st_pending") : ""}`,
+      `${gpgTxt} • ${jsTxt} • ${ytmTxt} • ${t("ytl_st_checked")}: ${chk}`,
     ];
     if (st.sha256) lines.push(`SHA-256: ${String(st.sha256).slice(0, 16)}...`);
     if (st.error) lines.push(`⚠ ${st.error}`);
@@ -3928,6 +4083,7 @@ document.getElementById("adminUserForm").addEventListener("submit", async (e) =>
   if (!ssoChecked) fd.set("sso_enabled", "0");
   if (!document.getElementById("adm-active").checked) fd.set("service_active", "0");
   if (!document.getElementById("adm-nc").checked) fd.set("nextcloud_enabled", "0");
+  fd.set("force_setup_storage", document.getElementById("adm-force-st")?.checked ? "1" : "0");
   ["music_root", "discovery_dir", "various_dir", "various_albums_dir"].forEach((k) => {
     if (!String(fd.get(k) || "").trim()) fd.delete(k);
   });
@@ -4197,14 +4353,14 @@ function renderProviderPrioritySlots(prioList, preserveInputs = false) {
   const hidden = document.getElementById("prof-prio");
   if (!hidden) return;
   const avail = installedProviders.length ? installedProviders : [];
-  const valid = ["yadal", "yamdl", "gamdl", "deezer", "ytdlp"];
+  const valid = ["yadal", "yamdl", "gamdl", "deezer", "qobuz", "ytdlp"];
   const clean = (prioList || []).filter((p) => valid.includes(p) && avail.includes(p));
   if (!preserveInputs) {
     hidden.value = clean.length ? clean.join(",") : "none";
   }
 
-  const slotCount = Math.max(1, Math.min(5, avail.length || 1));
-  for (let idx = 1; idx <= 5; idx++) {
+  const slotCount = Math.max(1, Math.min(6, avail.length || 1));
+  for (let idx = 1; idx <= 6; idx++) {
     const row = document.getElementById("prio-row-" + idx);
     const sel = document.getElementById("prio-slot-" + idx);
     if (!row || !sel) continue;
@@ -4241,7 +4397,7 @@ function onPrioritySlotChange(changedEl) {
   const hidden = document.getElementById("prof-prio");
   if (!hidden || !changedEl) return;
   const slots = [];
-  for (let idx = 1; idx <= 5; idx++) {
+  for (let idx = 1; idx <= 6; idx++) {
     const row = document.getElementById("prio-row-" + idx);
     const sel = document.getElementById("prio-slot-" + idx);
     if (row && sel && row.style.display !== "none") slots.push(sel);
@@ -4430,10 +4586,84 @@ document.getElementById("deezerLossyPolicyForm")?.addEventListener("submit", asy
   if (handleUnauthorized(res)) return;
   const d = await res.json().catch(() => ({}));
   if (!res.ok || !d.ok) {
-    showToast(d.detail || "Error", "err");
+    showToast(d.detail || t("msg_err_generic"), "err");
     return;
   }
   renderDeezerLossyStatus(d.policy || "yes");
+});
+
+function renderQobuzSettingsStatus(qual, pol) {
+  const el = document.getElementById("qobuz-settings-status");
+  if (!el) return;
+  const qKey = "opt_qobuz_q" + String([1, 2, 3, 4].includes(Number(qual)) ? Number(qual) : 4);
+  const pKey = pol === "yes" ? "opt_yamdl_lossy_yes" : (pol === "no" ? "opt_yamdl_lossy_no" : "opt_yamdl_lossy_auto");
+  el.textContent = `${t("qobuz_lbl_quality")} ${t(qKey)} • ${t("yamdl_lossy_lbl")} ${t(pKey)}`;
+}
+
+document.getElementById("qobuzAuthForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const stEl = document.getElementById("qobuz-auth-status");
+  const fd = new FormData(e.target);
+  if (stEl) stEl.textContent = t("qobuz_verifying");
+  const res = await apiFetch("./api/providers/qobuz/auth", { method: "POST", body: fd });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  ["qobuz-token-input", "qobuz-secrets-input"].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
+  if (stEl) {
+    stEl.replaceChildren();
+    if (res.ok && d.ok) {
+      if (d.authenticated) {
+        stEl.appendChild(makeBadge(`✔ OK (ID ${d.user_id_masked || "?"})`, true));
+      } else {
+        stEl.textContent = t("qobuz_auth_cleared");
+      }
+      loadConfig({ preserveForms: true });
+    } else {
+      stEl.appendChild(makeBadge("✖ " + (d.detail || t("msg_err_generic")), false));
+    }
+  }
+});
+
+async function verifyQobuzSession() {
+  const stEl = document.getElementById("qobuz-auth-status");
+  if (stEl) stEl.textContent = t("qobuz_verifying");
+  const res = await apiFetch("./api/providers/qobuz/auth/verify", { method: "POST" });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (stEl) {
+    stEl.replaceChildren();
+    if (res.ok && d.ok) {
+      stEl.appendChild(makeBadge(`✔ OK (ID ${d.user_id_masked || "?"})`, true));
+    } else {
+      stEl.appendChild(makeBadge("✖ " + (d.error || d.detail || t("msg_verif_failed")), false));
+    }
+  }
+}
+
+async function clearQobuzAuth() {
+  const res = await apiFetch("./api/providers/qobuz/auth", { method: "DELETE" });
+  if (handleUnauthorized(res)) return;
+  const stEl = document.getElementById("qobuz-auth-status");
+  if (stEl) stEl.textContent = t("qobuz_auth_cleared");
+  ["qobuz-uid-input", "qobuz-token-input", "qobuz-appid-input", "qobuz-secrets-input"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+  showToast(t("qobuz_auth_cleared"), "info");
+  loadConfig({ preserveForms: true });
+}
+
+document.getElementById("qobuzSettingsForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiFetch("./api/providers/qobuz/settings", { method: "POST", body: new FormData(e.target) });
+  if (handleUnauthorized(res)) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) {
+    showToast(d.detail || t("msg_err_generic"), "err");
+    return;
+  }
+  renderQobuzSettingsStatus(d.quality || 4, d.lossy_policy || "auto");
+  showToast(t("qobuz_settings_saved"), "ok");
 });
 
 function renderYtdlpCookiesSummary(summary) {
@@ -4637,8 +4867,14 @@ const ALLOWED_LOCAL_DOCS = new Set([
   "docs/COOKIES_GUIDE_RU.md",
   "docs/DEEZER_ARL_EN.md",
   "docs/DEEZER_ARL_RU.md",
+  "docs/QOBUZ_AUTH_EN.md",
+  "docs/QOBUZ_AUTH_RU.md",
   "LICENSE",
   "licenses/yadal.txt",
+  "licenses/streamrip.txt",
+  "licenses/yt-dlp.txt",
+  "licenses/ytmusicapi.txt",
+  "licenses/yamdl-native.txt",
   "LICENSE-yadal-GPL3.txt",
 ]);
 
@@ -5103,6 +5339,8 @@ document.addEventListener("click", (e) => {
     case "ytdlp-refresh": refreshAdminYtdlpStatus(); break;
     case "deezer-verify": verifyDeezerSession(); break;
     case "deezer-clear": clearDeezerArl(); break;
+    case "qobuz-verify": verifyQobuzSession(); break;
+    case "qobuz-clear": clearQobuzAuth(); break;
     case "ytdlp-cookies-upload": uploadYtdlpCookies(); break;
     case "ytdlp-proxy-clear": clearYtdlpProxy(); break;
     case "adm-bind-nd": adminBindNavidromeId(); break;

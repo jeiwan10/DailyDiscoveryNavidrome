@@ -1,4 +1,4 @@
-# Daily Discovery для Navidrome — Полная техническая документация и архитектура системы (`v3.0.0`)
+# Daily Discovery для Navidrome — Полная техническая документация и архитектура системы (схема v3)
 
 > **🤖 Дисклеймер о разработке:** Проект изначально спроектирован при участии нейросетей, затем прошёл аудит безопасности, переработку схемы идентичности (`v3.0.0` UUID-first) и проверку в реальных Linux-окружениях. Встроен механизм шифрованных резервных копий и восстановления (`install.sh --restore`, AES-256-CBC PBKDF2 200k).
 
@@ -19,12 +19,12 @@ Daily Discovery — это self-hosted альтернатива Discover Weekly 
 ### 1.1 Два связанных репозитория
 | Репозиторий | Путь развёртывания | Версия | Назначение |
 |---|---|---|---|
-| `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | `v3.0.0` (`schema_version = 3`) | Веб-портал, SQLite, воркеры, ротатор, префетчер, провайдеры, `install.sh` |
-| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `releases/latest` (`v1.3.2` на момент `v3.0.0`, `PLUGIN_API_VERSION = 1`) | Опциональный нативный плагин загрузки Яндекс.Музыки в RAM без передачи `--token` в `/proc/<pid>/cmdline` |
-| `yadal` | `/opt/daily_discovery/plugins/yadal/yadal` | Закреплённый rev `683d16b6` | Автономный бинарник TIDAL |
-| `yamdl` | `/opt/daily_discovery/plugins/yamdl/yamdl` | Релизы GitHub | Автономный бинарник CLI Яндекс.Музыки |
-| `yt-dlp` | `/opt/daily_discovery/plugins/ytdlp/yt-dlp` | `plugins/ytdlp/update_ytdlp.sh` | Автономный бинарник с недельным root-таймером и проверкой GPG |
-| `streamrip` (Deezer) | `/opt/daily_discovery/plugins/streamrip/venv/` | Изолированный мини-venv | CLI-загрузчик для Python < 3.14 |
+| `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | Динамически (`version.txt` / GitHub Releases, `schema_version = 3`) | Веб-портал, SQLite, воркеры, ротатор, префетчер, провайдеры, `install.sh` |
+| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `releases/latest` (`PLUGIN_API_VERSION = 1`, GPL-3.0) | Опциональный нативный плагин загрузки Яндекс.Музыки в RAM без передачи `--token` в `/proc/<pid>/cmdline` |
+| `yadal` | `/opt/daily_discovery/plugins/yadal/yadal` | Закреплённый rev `683d16b6` (GPL-3.0) | Автономный бинарник TIDAL |
+| `yamdl` | `/opt/daily_discovery/plugins/yamdl/yamdl` | Релизы GitHub (MIT) | Автономный бинарник CLI Яндекс.Музыки |
+| `yt-dlp` | `/opt/daily_discovery/plugins/ytdlp/yt-dlp` | Генерируемый `plugins/ytdlp/update_ytdlp.sh` (Unlicense) | Автономный бинарник, устанавливается/обновляется локально (папка `plugins/` в git отсутствует) |
+| `streamrip` (Deezer и Qobuz) | `/opt/daily_discovery/plugins/streamrip/venv/` | Изолированный мини-venv `>=2.2,<3` (GPL-3.0-only) | Общий CLI/API-раннер для Python < 3.14 |
 
 ### 1.2 Используемые библиотеки и внешние бинарники
 - **Python `>= 3.10`** (`requirements.txt`):
@@ -32,13 +32,15 @@ Daily Discovery — это self-hosted альтернатива Discover Weekly 
   - `uvicorn>=0.34.0` — ASGI-сервер (строго **`--workers 1`**, чтобы не дублировать фоновые потоки).
   - `python-multipart>=0.0.21` — разбор форм и загрузки файлов (плейлисты до 5 МБ, `apple-auth.json` до 512 КБ по умолч. через `GAMDL_MAX_AUTH_STATE_KB`, макс. 4 МБ; лимит тела маршрута 1 МБ по умолч.).
   - `cryptography>=44.0.0` — `Fernet` + `HKDF-SHA256` для по-пользовательского шифрования токенов, прокси и сессий.
-  - `yandex-music[crypto]>=3.2.0` — API Яндекс.Музыки, Device Flow OAuth, поиск, лайки и расшифровка `encraw`-потоков в памяти.
+  - `yandex-music[crypto]>=3.2.0` — API Яндекс.Музыки, Device Flow OAuth, поиск, лайки и расшифровка `encraw`-потоков в памяти (LGPL-3.0).
+  - `ytmusicapi>=1.12.0` — клиент поиска YouTube Music (MIT; входит в основной `requirements.txt`).
   - Стандартная библиотека Python: `sqlite3` (WAL + Backup API), `hashlib.scrypt`, `fcntl.flock`, `pty`/`select`, `zipfile` (`ZIP_STORED`), `urllib.request`, `subprocess`.
-- **Опциональные пакеты:** `gamdl[widevine]>=5,<6` и `ytmusicapi>=1.12.0` в основном venv; `streamrip>=2.1,<3` в изолированном мини-venv `plugins/streamrip/venv/`.
+- **Опциональные пакеты:** `gamdl[widevine]>=5,<6` (MIT) в основном venv; `streamrip>=2.2,<3` (GPL-3.0-only) в изолированном мини-venv `plugins/streamrip/venv/` (общий для Deezer и Qobuz).
 - **Системные бинарники и службы:**
   - `ffprobe` и `ffmpeg` — обязательная верификация реального аудиопотока (плюс 0.25 с декодирования `ffmpeg -xerror`) и lossless-ремукс с тегами/обложками (`-c copy`).
-  - `yadal` (`/usr/local/bin/yadal`, Rust, закреплённый коммит `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`) — загрузчик TIDAL.
-  - `yamdl` (`/usr/local/bin/yamdl`, Go CLI) — резервный CLI-загрузчик Яндекс.Музыки при `YAMDL_BACKEND="auto"` или `"cli"`.
+  - `yadal` (`/opt/daily_discovery/plugins/yadal/yadal`, Rust, закреплённый коммит `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`, GPL-3.0) — загрузчик TIDAL.
+  - `yamdl` (`/opt/daily_discovery/plugins/yamdl/yamdl`, Go CLI, MIT) — резервный CLI-загрузчик Яндекс.Музыки при `YAMDL_BACKEND="auto"` или `"cli"`.
+  - `curl` — ставится через `ensure_curl_installed()` для `install.sh` и проксируемого поиска Bandcamp в `ytdlp.py`.
   - `nginx` — reverse proxy, TLS, rate limiting, строгий CSP, инъекция ссылки `footer_link.js` в Navidrome.
   - `openssl` — шифрование полных резервных копий (`AES-256-CBC`, `PBKDF2`, `200000` итераций).
   - `systemd` (песочница и таймер), `cron`, `logrotate`.
@@ -549,7 +551,7 @@ stateDiagram-v2
 - **Схема ключей `v3.0.0`:** `state/.master.key` (`0600`) → `HKDF-SHA256(salt=b"uid:<user_id>", info=b"daily-discovery-user-key-v1")` → `u3enc:` и `state/users/id_<user_id>/*.enc` (`0600`).
 - **Границы `/dev/shm` и диска:** расшифрованные сессии создаются с правами `0700`/`0600` в `/dev/shm`. При недоступности `/dev/shm` и `DD_REQUIRE_SHM=0` возможен fallback на диск с предупреждением в лог; при `DD_REQUIRE_SHM=1` операция отклоняется (fail-closed). Аудиофайлы во время скачивания временно лежат в `.yn_stage_*` / `.yadal_stage_*` / `.gamdl_stage_*` внутри `outdir`.
 - **Чистое окружение подпроцессов:** `build_sanitized_subprocess_env()` полностью вырезает `ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN` и ключи `.env`. Для `ffmpeg`/`ffprobe` используется ещё более узкий `build_sanitized_media_env()` (без прокси).
-- **Доверенные команды `occ`:** `resolve_occ_cmd()` полностью игнорирует старую колонку `user_storage.nc_occ_cmd` и берёт команды только из глобальных настроек/пресетов администратора (`app_settings`), валидируемых строгим allowlist (`php .../occ`, `docker|podman exec ... php .../occ`).
+- **Доверенные команды `occ`:** `resolve_occ_cmd()` полностью игнорирует старую колонку `user_storage.nc_occ_cmd` и берёт команды только из глобальных настроек/пресетов администратора (`app_settings`), проверяемых по реальным маркерам корня Nextcloud (`console.php`, `version.php`, `core/`, `config/config.php`) вне временных/системных папок приложения (работает для любого пути установки, например `/mnt/hdd/.../nextcloud/occ`).
 - **Systemd sandboxing:** `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `LockPersonality=true`, `NoNewPrivileges=true`, `CapabilityBoundingSet=`, `UMask=0027`, явный `ReadWritePaths=`.
 - **Фронтенд и CSP:** `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Ноль inline-обработчиков и ноль `innerHTML`. Браузерные сессии используют `HttpOnly; SameSite=Strict` cookie (`dd_session`) + `X-CSRF-Token` (в `localStorage` токены не хранятся); для публикации в интернет рекомендуется выделенный домен/поддомен.
 - **Читаемые и изолированные логи (`logger.py` + `web_panel.py`):** `log_msg()` кэширует таблицу `users` в RO-режиме (TTL 10 с) и автоматически форматирует тег `[user:<username> (<uid[:8]>)]` (и отдельные поля `"user"` + `"user_id"` в JSON), чтобы администратор сразу видел имя исполнителя даже в `[DL_RAW]`. `read_log_tail()` фильтрует по `(username_filter, user_id_filter)` во всех форматах (новом, raw UUID, legacy и JSON).
@@ -561,8 +563,9 @@ stateDiagram-v2
 
 Фронтенд (`index.html`, `static/app.js`, `static/styles.css`) реализует 5 адаптивных тем (**Retro XP**, **Material Light**, **Material Dark**, **Metro Light**, **Y2K / Aero**), сохраняемых в `users.ui_theme`.
 - Все действия привязаны делегированием событий (`data-action`, `data-tab`, `data-change`, `data-win-focus`).
-- Логи обновляются вручную (чекбокс «Авто (30 мин)» снят по умолчанию и сам отключается через 30 минут), а `/api/jobs` опрашивается адаптивно (`2с` при активной задаче / `10с` в простое) с паузой на скрытой вкладке (`document.hidden`). Метки времени UTC автоматически переводятся в часовой пояс браузера.
-- Приоритет загрузчиков настроен 3 выпадающими списками (1-й, 2-й, 3-й) с защитой от дублирования и опцией «Отключен» (если отключены все 3 — в API отправляется `provider_priority="none"` и в БД сохраняется `[]`, **W07**).
+- Логи обновляются вручную (чекбокс «Авто (30 мин)» снят по умолчанию и сам отключается через 30 минут), а `/api/jobs` опрашивается адаптивно (`5с` при активной задаче / `69с` в простое) с паузой на скрытой вкладке (`document.hidden`). Метки времени UTC автоматически переводятся в часовой пояс браузера.
+- **Фиксированная строка шапки:** всегда отображает `Navidrome • ListenBrainz • yadal / yamdl / gamdl / ytdlp / deezer / qobuz` (без динамической подмены).
+- Приоритет загрузчиков настроен динамическими выпадающими списками (до 6 слотов под установленные модули) с защитой от дублирования и опцией «Отключен» (если отключены все — в API отправляется `provider_priority="none"` и в БД сохраняется `[]`, **W07**).
 - В параметры сборки плейлистов добавлен переключатель **«Повысить уникальность плейлистов»** (`#pl-enhance-uniq`) с наглядным расчётом долей в реальном времени; кнопка `#btn-activate-svc` разблокируется автоматически при `100%` своей библиотеки (`rec_count === 0`); очистка персональных лимитов админом корректно отправляет `"default"`. Фронтенд никогда не читает и не удаляет `localStorage["token"]` (Navidrome).
 - Встроенное окно справки (`#docs-modal`) безопасно рендерит Markdown (`/api/docs/file`) через DOM API (`createElement`/`textContent`) со стеком истории («← Назад») и переходами между `README.md`, `SECURITY.md`, `docs/DOCUMENTATION_*.md` и лицензиями.
 - **Встроенные toast-уведомления и скрытие карточек:** все системные `alert()` заменены на стек `#dd-toast-container` / `showToast()` (`ok`, `info`, `warn`, `err`, до 4 тостов, автоскрытие с паузой по наведению, адаптация под все 5 тем и мобильные). Нажатие `✕` на карточке задачи (включая прогрев LB) сохраняет скрытие в `localStorage` (`dd_dismissed_jobs`, до 200 ID) без удаления записей из БД.
@@ -638,6 +641,8 @@ stateDiagram-v2
 | `YTDLP_MAX_PLAYLIST_ITEMS` | `50` | Макс. число треков в плейлисте yt-dlp |
 | `DEEZER_RIP_BIN` | `.../plugins/streamrip/venv/bin/rip` | Путь к бинарнику rip в мини-venv |
 | `DEEZER_TIMEOUT_SEC` / `URL_TIMEOUT_SEC` | `180` / `1800` | Таймауты для треков и коллекций Deezer |
+| `QOBUZ_TIMEOUT_SEC` / `URL_TIMEOUT_SEC` | `180` / `1800` | Таймауты для треков и коллекций Qobuz |
+| `APP_VERSION` | `""` | Опциональная строка версии при отсутствии `version.txt`/git |
 | `MAX_DOWNLOADS_PER_RUN` / `YADAL_MAX_FAILURES` | `20` / `3` | Лимит загрузок и circuit breaker за ротацию |
 
 </details>
@@ -674,7 +679,7 @@ stateDiagram-v2
 | `/api/user/storage/{progress,confirm}` | `GET/POST` | Админ | Настройка папок 1775 с прогрессом и подсказками `ReadWritePaths=` |
 | `/api/rebuild` | `POST` | Пользователь (`full`) | Постановка `discovery_run` (`init`, `dry_run`, `no_download`) |
 | `/api/weekly/sync` | `POST` | Пользователь (`full`) | Принудительный запуск `--weekly-only` |
-| `/api/providers/{p}/search` | `GET` | Авторизован | Поиск в одном сервисе (`yadal`/`yamdl`/`gamdl`, 30/мин) |
+| `/api/providers/{p}/search` | `GET` | Авторизован | Поиск в одном сервисе (`yadal`/`yamdl`/`gamdl`/`deezer`/`qobuz`/`ytdlp`, 30/мин) |
 | `/api/tidal/download` | `POST` | Авторизован | Постановка `provider_download` (с привязкой `grant_user_id`/`grant_auth_version`) |
 | `/api/tidal/status/{job_id}` | `GET` | Авторизован | строго read-only, проверяет все `parts`, без сырого `download_ticket` |
 | `/api/tidal/zip/{job_id}/prepare-cookie` | `POST` | Авторизован | свежий `ticket` в path-scoped `HttpOnly; SameSite=Strict` cookie |
@@ -695,6 +700,9 @@ stateDiagram-v2
 | `/api/providers/deezer/auth` | `POST/DELETE` | Авторизован | Сохранение, проверка или очистка ARL Deezer |
 | `/api/providers/deezer/auth/verify` | `POST` | Авторизован | Проверка сохранённой сессии Deezer |
 | `/api/providers/deezer/lossy-policy` | `POST` | Авторизован | Политика качества Deezer (`yes`/`no`) |
+| `/api/providers/qobuz/auth` | `POST/DELETE` | Авторизован | Сохранение, проверка или очистка Qobuz `user_id` + `user_auth_token` (+ опциональные `app_id`/`secrets`) |
+| `/api/providers/qobuz/auth/verify` | `POST` | Авторизован | Проверка сохранённой сессии Qobuz (с rate-limit) |
+| `/api/providers/qobuz/settings` | `POST` | Авторизован | Сохранение макс. качества (`4..1`) и политики lossy (`auto`/`yes`/`no`) Qobuz |
 | `/api/providers/ytdlp/cookies` | `POST/DELETE` | Авторизован | Загрузка или очистка cookies.txt (`auto`/`bandcamp`/`soundcloud`/`youtube`) |
 | `/api/providers/ytdlp/proxy` | `GET/POST` | Авторизован | Зашифрованный персональный прокси с защитой SSRF |
 | `/api/admin/ytdlp/status` | `GET` | Админ | Статус обновления, SHA-256, GPG, JS runtime, лимиты |
@@ -762,7 +770,12 @@ stateDiagram-v2
 
 ### 11.5 Обновления защиты, UI и производительности
 - **Устойчивость сессий и защита от Login CSRF:** при временной недоступности Navidrome (`HTTP 503`) активные `web_sessions` сохраняются; на `/api/auth/login` проверяются `Origin` (схема + хост/порт — шаблон Nginx использует `$http_host`) и `Sec-Fetch-Site`. Выход действует глобально на все сессии/устройства пользователя (`auth_version`, удаление `web_sessions` и всех `dd_zip_*` cookies, отмена активных OAuth/PTY/2FA потоков провайдеров).
-- **Политика приватных прокси (SSRF):** в `yamdl` приватные, loopback и link-local адреса запрещены по умолчанию (`YAMDL_ALLOW_PRIVATE_PROXY=0`); администратор может включать/выключать их в Админке (`POST /api/admin/proxy-policy`), а при блокировке старого личного прокси UI выводит предупреждение.
+- **Политика приватных прокси (SSRF):** в `yamdl` и `yt-dlp` приватные, loopback и link-local адреса запрещены по умолчанию (`YAMDL_ALLOW_PRIVATE_PROXY=0`); администратор может включать/выключать их в Админке (`POST /api/admin/proxy-policy`), а при блокировке старого личного прокси UI выводит предупреждение.
 - **Файловая изоляция и права:** в `copy` и `reflink` выставляется `os.fchmod(0o644)` (обход `UMask=0027` systemd), используется полная запись `memoryview`, передача проверенного `src_res`, fail-closed проверка `allowed_cross_roots`, фильтрация симлинков в `index_library_songs()`, очистка окружения `occ` через `build_sanitized_subprocess_env()`, а отключение SSO останавливает активные задачи и циклы скачивания `daily_discovery.py`.
 - **Улучшения UI и `install.sh`:** кнопка привязки `nd_external_id` в Админке, замена нативных `confirm()` на `openUiConfirm()`, фильтрация тегов `yadal-*` и сверка `manifest.json["plugin_version"]` с тегом GitHub в `install.sh`.
-- **Оптимизации:** логи в UI обновляются вручную (чекбокс «Авто (30 мин)» снят по умолчанию и сам выключается через 30 минут), поллинг `/api/jobs` адаптирован (`2с` при активной задаче / `10с` в простое) и ставится на паузу при скрытой вкладке (`document.hidden`), добавлены `count_job_files_bulk()`, `_LOG_TAIL_CACHE`, `_NATIVE_PLUGIN_CACHE` и лимит Nginx `v3` (`300r/m`, `burst=120`).
+- **Оптимизации:** логи в UI обновляются вручную (чекбокс «Авто (30 мин)» снят по умолчанию и сам выключается через 30 минут), поллинг `/api/jobs` адаптирован (`5с` при активной задаче / `69с` в простое) и ставится на паузу при скрытой вкладке (`document.hidden`), добавлены `count_job_files_bulk()`, `_LOG_TAIL_CACHE`, `_NATIVE_PLUGIN_CACHE` и лимит Nginx `v3` (`300r/m`, `burst=120`).
+
+### 11.6 Дополнительные исправления безопасности, Qobuz и прав ФС
+- **Права папок и systemd `ReadWritePaths=`:** `admin_update_user()` вызывает `confirm_and_setup_user_storage()` только при реальном изменении путей, `dirs_confirmed=0` или явном включении `force_setup_storage=1` — изменение квоты/SSO/лимитов не падает с `[Errno 30] Read-only file system`. При `EROFS` выводится готовая команда drop-in для `systemctl edit discovery-web.service`, а `install.sh` автоматически собирает все уникальные `user_storage.music_root` в `ReadWritePaths=`.
+- **Qobuz (`streamrip`):** добавлен адаптер `discovery_modules/providers/qobuz.py` (общий мини-venv с Deezer) с входом по `user_id` + `user_auth_token`, выбором макс. качества (`4..1`, по умолчанию `4` — 24/192), автооткатом вниз до CD (`16/44.1`) без подтверждения и политикой `auto`/`yes`/`no` для lossy (MP3 320).
+- **Исправления провайдеров и безопасности:** устранена рекурсия и потеря legacy cookies в `ytdlp.py` (добавлен `flock`), обеспечен fail-closed прокси и проверка редиректов в поиске Bandcamp, плейлисты `video_separate` пакуются в ZIP с `merge_instructions.txt`, исправлена проверка `verify_arl()` и строгий lossless-контроль кодека в `deezer.py`/`qobuz.py`, полная миграция всех `*.enc` и настроек в `local_auth.py:migrate_user_identity()`, локальная сборка `daily_discovery.py` при `rec_count==0` не блокируется битым токеном ListenBrainz, усилена защита `/api/auth/logout` (`revoked_tokens`), лимит `3 МБ` на `/api/providers/ytdlp/cookies`, rate-limit на верификаторах и редакция `arl`/`user_auth_token`/`password_or_token`/`app_secret`.

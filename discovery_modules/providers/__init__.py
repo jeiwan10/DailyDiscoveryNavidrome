@@ -7,6 +7,7 @@ from discovery_modules.providers.gamdl import GamdlProvider
 from discovery_modules.providers.yadal import YadalProvider
 from discovery_modules.providers.yamdl import YamdlProvider
 from discovery_modules.providers.deezer import DeezerProvider
+from discovery_modules.providers.qobuz import QobuzProvider
 from discovery_modules.providers.ytdlp import YtdlpProvider
 
 PROVIDERS: dict[str, BaseProvider] = {
@@ -15,6 +16,7 @@ PROVIDERS: dict[str, BaseProvider] = {
     "gamdl": GamdlProvider(),
     "ytdlp": YtdlpProvider(),
     "deezer": DeezerProvider(),
+    "qobuz": QobuzProvider(),
 }
 
 

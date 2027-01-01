@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 import contextlib
+import fcntl
+import html as _html
 from html.parser import HTMLParser
+import inspect
+import ipaddress
 import json
 import re
+import socket
 import shutil
 import subprocess
 import tempfile
@@ -209,70 +214,28 @@ def _detect_ytdlp_service_from_url(url: str) -> str:
     return "youtube"
 
 
-def _migrate_legacy_cookies_if_present(uid: str) -> None:
-    leg = get_user_state_dir_by_id(uid) / "ytdlp_cookies.enc"
-    if not leg.is_file():
-        return
+@contextlib.contextmanager
+def _ytdlp_cookies_lock(uid: str):
+    lock_path = get_user_state_dir_by_id(uid) / ".ytdlp_cookies.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
     try:
-        raw = read_encrypted_bytes_v3(leg, user_id=uid)
-        if raw:
-            save_user_cookies(uid, raw, service="auto")
-    except Exception:
-        pass
-    with contextlib.suppress(OSError):
-        leg.unlink(missing_ok=True)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            fh.close()
 
 
-def get_cookies_summary(identifier: str) -> dict[str, dict]:
-    uid = resolve_user_id(identifier)
-    out = {svc: {"present": False, "count": 0} for svc in COOKIE_SERVICES}
-    if not uid:
-        return out
-    _migrate_legacy_cookies_if_present(uid)
-    for svc in COOKIE_SERVICES:
-        cf = _cookie_file_for(uid, svc)
-        if not cf.is_file() or cf.stat().st_size <= 10:
-            continue
-        raw = read_encrypted_bytes_v3(cf, user_id=uid)
-        if not raw:
-            continue
-        with contextlib.suppress(Exception):
-            rows, _ = _parse_netscape_cookie_lines(raw.decode("utf-8", errors="replace"))
-            cnt = len(rows)
-            out[svc] = {"present": cnt > 0, "count": cnt}
-    return out
-
-
-def has_user_cookies(identifier: str) -> bool:
-    summary = get_cookies_summary(identifier)
-    return any(v["present"] for v in summary.values())
-
-
-def validate_netscape_cookies(raw_bytes: bytes) -> tuple[bool, str]:
-    if not raw_bytes or len(raw_bytes) > MAX_COOKIES_BYTES:
-        return False, f"cookies.txt must be 1..{MAX_COOKIES_BYTES // 1024} KB"
-    try:
-        text = raw_bytes.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        return False, "cookies.txt must be valid UTF-8 text"
-    try:
-        _, total_rows = _parse_netscape_cookie_lines(text)
-    except ValueError as exc:
-        return False, str(exc)
-    if total_rows == 0:
-        return False, "cookies.txt contains no cookie entries"
-    return True, f"{total_rows} cookie entries"
-
-
-def save_user_cookies(identifier: str, raw_bytes: bytes, *, service: str = "auto") -> tuple[bool, str]:
-    uid = _require_uid(identifier)
+def _save_user_cookies_locked(uid: str, raw_bytes: bytes, *, service: str = "auto") -> tuple[bool, str]:
     svc_arg = (service or "auto").strip().lower()
     if svc_arg != "auto" and svc_arg not in COOKIE_SERVICES:
         return False, f"Unsupported cookie service: {svc_arg}"
-    _migrate_legacy_cookies_if_present(uid)
 
     if not raw_bytes:
-        clear_user_cookies(uid, service="all" if svc_arg == "auto" else svc_arg)
+        _clear_user_cookies_locked(uid, service="all" if svc_arg == "auto" else svc_arg)
         return True, "Cleared cookies.txt"
 
     ok, msg = validate_netscape_cookies(raw_bytes)
@@ -315,10 +278,7 @@ def save_user_cookies(identifier: str, raw_bytes: bytes, *, service: str = "auto
     return True, f"Merged & encrypted ({', '.join(updated_summary)})"
 
 
-def clear_user_cookies(identifier: str, *, service: str = "all") -> None:
-    uid = resolve_user_id(identifier)
-    if not uid:
-        return
+def _clear_user_cookies_locked(uid: str, *, service: str = "all") -> None:
     svc_arg = (service or "all").strip().lower()
     targets = COOKIE_SERVICES if svc_arg == "all" else ((svc_arg,) if svc_arg in COOKIE_SERVICES else ())
     for svc in targets:
@@ -329,6 +289,84 @@ def clear_user_cookies(identifier: str, *, service: str = "all") -> None:
         leg = get_user_state_dir_by_id(uid) / "ytdlp_cookies.enc"
         with contextlib.suppress(OSError):
             leg.unlink(missing_ok=True)
+
+
+def _migrate_legacy_cookies_locked(uid: str) -> None:
+    leg = get_user_state_dir_by_id(uid) / "ytdlp_cookies.enc"
+    if not leg.is_file():
+        return
+    try:
+        raw = read_encrypted_bytes_v3(leg, user_id=uid)
+        if not raw:
+            leg.unlink(missing_ok=True)
+            return
+        ok_m, _ = _save_user_cookies_locked(uid, raw, service="auto")
+        if ok_m:
+            leg.unlink(missing_ok=True)
+    except Exception as exc:
+        log_msg(f"[ytdlp] Legacy cookies migration failed (file preserved): {exc}", level="WARN", user=uid)
+
+
+def _migrate_legacy_cookies_if_present(uid: str) -> None:
+    with _ytdlp_cookies_lock(uid):
+        _migrate_legacy_cookies_locked(uid)
+
+
+def get_cookies_summary(identifier: str) -> dict[str, dict]:
+    uid = resolve_user_id(identifier)
+    out = {svc: {"present": False, "count": 0} for svc in COOKIE_SERVICES}
+    if not uid:
+        return out
+    with _ytdlp_cookies_lock(uid):
+        _migrate_legacy_cookies_locked(uid)
+        for svc in COOKIE_SERVICES:
+            cf = _cookie_file_for(uid, svc)
+            if not cf.is_file() or cf.stat().st_size <= 10:
+                continue
+            raw = read_encrypted_bytes_v3(cf, user_id=uid)
+            if not raw:
+                continue
+            with contextlib.suppress(Exception):
+                rows, _ = _parse_netscape_cookie_lines(raw.decode("utf-8", errors="replace"))
+                cnt = len(rows)
+                out[svc] = {"present": cnt > 0, "count": cnt}
+    return out
+
+
+def has_user_cookies(identifier: str) -> bool:
+    summary = get_cookies_summary(identifier)
+    return any(v["present"] for v in summary.values())
+
+
+def validate_netscape_cookies(raw_bytes: bytes) -> tuple[bool, str]:
+    if not raw_bytes or len(raw_bytes) > MAX_COOKIES_BYTES:
+        return False, f"cookies.txt must be 1..{MAX_COOKIES_BYTES // 1024} KB"
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return False, "cookies.txt must be valid UTF-8 text"
+    try:
+        _, total_rows = _parse_netscape_cookie_lines(text)
+    except ValueError as exc:
+        return False, str(exc)
+    if total_rows == 0:
+        return False, "cookies.txt contains no cookie entries"
+    return True, f"{total_rows} cookie entries"
+
+
+def save_user_cookies(identifier: str, raw_bytes: bytes, *, service: str = "auto") -> tuple[bool, str]:
+    uid = _require_uid(identifier)
+    with _ytdlp_cookies_lock(uid):
+        _migrate_legacy_cookies_locked(uid)
+        return _save_user_cookies_locked(uid, raw_bytes, service=service)
+
+
+def clear_user_cookies(identifier: str, *, service: str = "all") -> None:
+    uid = resolve_user_id(identifier)
+    if not uid:
+        return
+    with _ytdlp_cookies_lock(uid):
+        _clear_user_cookies_locked(uid, service=service)
 
 
 def _ytmusicapi_available() -> bool:
@@ -416,7 +454,17 @@ class YtdlpProvider(BaseProvider):
 
     def _search_ytmusic(self, query: str, stype: str, limit: int, username: str) -> list[dict]:
         from ytmusicapi import YTMusic
-        yt = YTMusic()
+        proxy_url = get_user_proxy(username) if username else ""
+        if proxy_url:
+            if "requests_session" in inspect.signature(YTMusic.__init__).parameters:
+                import requests
+                sess = requests.Session()
+                sess.proxies = {"http": proxy_url, "https": proxy_url}
+                yt = YTMusic(requests_session=sess)
+            else:
+                return self._search_ytdlp_cli("ytsearch", query, stype, limit, username)
+        else:
+            yt = YTMusic()
         flt = "albums" if stype == "album" else "songs"
         raw = yt.search(query, filter=flt, limit=limit) or []
         results: list[dict] = []
@@ -480,7 +528,41 @@ class YtdlpProvider(BaseProvider):
         )
 
     @staticmethod
+    def _is_safe_bandcamp_redirect(target_url: str) -> bool:
+        sp = urlsplit((target_url or "").strip())
+        if sp.scheme.lower() != "https" or sp.username is not None or sp.password is not None:
+            return False
+        try:
+            if sp.port not in (None, 443):
+                return False
+        except ValueError:
+            return False
+        host = (sp.hostname or "").strip().lower()
+        if not (host == "bandcamp.com" or (host.endswith(".bandcamp.com") and len(host) > len(".bandcamp.com"))):
+            return False
+        if not is_private_proxy_allowed():
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                for info in infos:
+                    ip_obj = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+                    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                        ip_obj = ip_obj.ipv4_mapped
+                    if (
+                        ip_obj.is_private
+                        or ip_obj.is_loopback
+                        or ip_obj.is_link_local
+                        or ip_obj.is_multicast
+                        or ip_obj.is_reserved
+                        or ip_obj.is_unspecified
+                    ):
+                        return False
+            except OSError:
+                return False
+        return True
+
+    @classmethod
     def _http_fetch_text(
+        cls,
         url: str,
         *,
         data: bytes | None = None,
@@ -489,28 +571,66 @@ class YtdlpProvider(BaseProvider):
         timeout: int = 12,
     ) -> tuple[int, str]:
         hdrs = dict(headers or {})
-        if proxy_url and shutil.which("curl"):
-            cmd = ["curl", "-sS", "-L", "--proto", "=https", "--tlsv1.2", "--max-time", str(timeout), "-w", "\n%{http_code}"]
-            for hk, hv in hdrs.items():
-                cmd.extend(["-H", f"{hk}: {hv}"])
-            if data is not None:
-                cmd.extend(["-X", "POST", "--data-binary", "@-"])
-            cmd.append(url)
-            env = build_sanitized_subprocess_env({
-                "HTTPS_PROXY": proxy_url,
-                "HTTP_PROXY": proxy_url,
-                "ALL_PROXY": proxy_url,
-            })
-            proc = subprocess.run(cmd, input=data, env=env, capture_output=True, timeout=timeout + 5)
-            raw_out = (proc.stdout or b"")[:2 * 1024 * 1024].decode("utf-8", errors="replace")
-            if "\n" in raw_out:
-                body, code_s = raw_out.rsplit("\n", 1)
-                return (int(code_s) if code_s.strip().isdigit() else 0), body
-            return 0, raw_out
+        if not cls._is_safe_bandcamp_redirect(url):
+            raise RuntimeError("Blocked unsafe Bandcamp URL")
+        if proxy_url:
+            if not shutil.which("curl"):
+                raise RuntimeError("Proxy is configured for yt-dlp, but curl is unavailable on host")
+            cur_url = url
+            cur_data = data
+            for _ in range(4):
+                with tempfile.TemporaryDirectory(prefix="dd_bc_") as td:
+                    hdr_p = Path(td) / "hdr.txt"
+                    body_p = Path(td) / "body.bin"
+                    cmd = [
+                        "curl", "-sS", "--proto", "=https", "--tlsv1.2",
+                        "--max-time", str(timeout),
+                        "--max-filesize", "2097152",
+                        "-D", str(hdr_p),
+                        "-o", str(body_p),
+                        "-w", "%{http_code}",
+                    ]
+                    for hk, hv in hdrs.items():
+                        cmd.extend(["-H", f"{hk}: {hv}"])
+                    if cur_data is not None:
+                        cmd.extend(["-X", "POST", "--data-binary", "@-"])
+                    cmd.extend(["--", cur_url])
+                    env = build_sanitized_subprocess_env({
+                        "HTTPS_PROXY": proxy_url,
+                        "HTTP_PROXY": proxy_url,
+                        "ALL_PROXY": proxy_url,
+                    })
+                    proc = subprocess.run(cmd, input=cur_data, env=env, capture_output=True, timeout=timeout + 5)
+                    code_raw = (proc.stdout or b"").decode("ascii", errors="ignore").strip()
+                    code = int(code_raw) if code_raw.isdigit() else 0
+                    body_bytes = body_p.read_bytes()[:2 * 1024 * 1024] if body_p.is_file() else b""
+                    if code in (301, 302, 303, 307, 308) and hdr_p.is_file():
+                        loc = ""
+                        for hln in hdr_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if hln.lower().startswith("location:"):
+                                loc = hln.split(":", 1)[1].strip()
+                        if loc:
+                            next_url = urllib.parse.urljoin(cur_url, loc)
+                            if not cls._is_safe_bandcamp_redirect(next_url):
+                                raise RuntimeError("Blocked unsafe Bandcamp redirect target")
+                            cur_url = next_url
+                            if code in (301, 302, 303):
+                                cur_data = None
+                            continue
+                    return code, body_bytes.decode("utf-8", errors="replace")
+            raise RuntimeError("Too many redirects from Bandcamp")
 
+        class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers_in, newurl):
+                abs_new = urllib.parse.urljoin(req.full_url, newurl)
+                if not cls._is_safe_bandcamp_redirect(abs_new):
+                    raise urllib.error.URLError("Blocked unsafe redirect target")
+                return super().redirect_request(req, fp, code, msg, headers_in, abs_new)
+
+        opener = urllib.request.build_opener(_SafeRedirectHandler)
         req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if data is not None else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 return int(getattr(resp, "status", 200) or 200), resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             err_body = ""
@@ -787,7 +907,7 @@ class YtdlpProvider(BaseProvider):
                 continue
             m_title = re.search(r"<title>(?:Music\s*\|\s*)?(.*?)</title>", body_m, re.I)
             if m_title and m_title.group(1).strip().lower() not in ("", "music"):
-                b_name = m_title.group(1).strip()
+                b_name = _html.unescape(m_title.group(1).strip())
             grid_tracks, grid_albums = self._parse_bandcamp_music_grid(body_m, origin, b_name)
             # Single-release Bandcamp pages sometimes redirect /music directly to an album page
             if not grid_tracks and not grid_albums and ("track_row_view" in body_m or "MusicAlbum" in body_m):
@@ -842,8 +962,19 @@ class YtdlpProvider(BaseProvider):
         if "bandcamp.com" in clean_q.lower():
             raw_u = (clean_q if clean_q.startswith(("http://", "https://")) else f"https://{clean_q}").split("?", 1)[0].rstrip("/")
             sp_q = urlsplit(raw_u)
-            if sp_q.scheme in ("http", "https") and is_host_allowed_for_provider(sp_q.hostname or "", "ytdlp"):
-                origin = f"https://{sp_q.hostname}"
+            q_host = (sp_q.hostname or "").lower()
+            try:
+                q_port = sp_q.port
+            except ValueError:
+                q_port = -1
+            if (
+                sp_q.scheme in ("http", "https")
+                and sp_q.username is None
+                and sp_q.password is None
+                and q_port in (None, 80 if sp_q.scheme == "http" else 443)
+                and (q_host == "bandcamp.com" or (q_host.endswith(".bandcamp.com") and len(q_host) > len(".bandcamp.com")))
+            ):
+                origin = f"https://{q_host}"
                 path_l = sp_q.path.lower()
                 if "/album/" in path_l:
                     ca, ba = self._http_fetch_text(f"{origin}{sp_q.path}", headers=html_hdrs, proxy_url=proxy_url, timeout=15)
@@ -852,11 +983,11 @@ class YtdlpProvider(BaseProvider):
                             tl = self._parse_bandcamp_album_tracks(ba, f"{origin}{sp_q.path}")
                             if tl:
                                 return tl[:limit]
-                        return [{"provider": self.name, "kind": "album", "artist": sp_q.hostname.split(".")[0], "album": sp_q.path.split("/album/")[-1].replace("-", " ").strip(), "title": "", "year": "", "url": f"{origin}{sp_q.path}"}]
+                        return [{"provider": self.name, "kind": "album", "artist": q_host.split(".")[0], "album": sp_q.path.split("/album/")[-1].replace("-", " ").strip(), "title": "", "year": "", "url": f"{origin}{sp_q.path}"}]
                 elif "/track/" in path_l:
-                    return [{"provider": self.name, "kind": "track", "artist": sp_q.hostname.split(".")[0], "album": "", "title": sp_q.path.split("/track/")[-1].replace("-", " ").strip(), "year": "", "url": f"{origin}{sp_q.path}"}]
+                    return [{"provider": self.name, "kind": "track", "artist": q_host.split(".")[0], "album": "", "title": sp_q.path.split("/track/")[-1].replace("-", " ").strip(), "year": "", "url": f"{origin}{sp_q.path}"}]
                 else:
-                    ex = self._expand_bandcamp_bands([{"name": sp_q.hostname.split(".")[0], "url": origin}], stype, limit, html_hdrs, proxy_url)
+                    ex = self._expand_bandcamp_bands([{"name": q_host.split(".")[0], "url": origin}], stype, limit, html_hdrs, proxy_url)
                     if ex:
                         return ex[:limit]
         payload = json.dumps({
@@ -1000,7 +1131,7 @@ class YtdlpProvider(BaseProvider):
                 allow_playlist=allow_playlist,
                 extractor_args=ext_arg,
             )
-            cmd = base_cmd + extra_args + [url]
+            cmd = base_cmd + extra_args + ["--", url]
             rc, out_txt, timed_out = run_streaming_command(
                 cmd,
                 cwd=stage_dir,
@@ -1096,8 +1227,6 @@ class YtdlpProvider(BaseProvider):
                     if tt and (tt == ht or tt in ht) and (not ta or ta in ha or ha in ta):
                         target_url = str(h.get("url") or "")
                         break
-                if not target_url and hits:
-                    target_url = str(hits[0].get("url") or "")
             except Exception:
                 target_url = ""
 
@@ -1321,7 +1450,7 @@ class YtdlpProvider(BaseProvider):
                     return self._download_video_separate(
                         url, dest, stage, username, limits, ck_p, proxy_url,
                         job_id, cancel_event, created_files_out,
-                        write_merge_note=(target_mode == "zip"),
+                        write_merge_note=(target_mode == "zip" or allow_pl),
                     )
 
                 if mode == "video_remux":

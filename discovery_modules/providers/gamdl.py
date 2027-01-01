@@ -11,6 +11,7 @@ import queue
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -449,12 +450,14 @@ def create_pairing_token(identifier: str, import_url: str) -> dict:
             "in_flight": False,
             "reserved_until": 0.0,
         }
+    proto_flag = "--proto '=https' " if str(import_url or "").startswith("https://") else ""
+    safe_import_url = shlex.quote(str(import_url or "").strip())
     cmd = (
         f'(d="$(mktemp -d)" && trap \'rm -rf "$d"\' EXIT && '
         f'gamdl --config "$d/config.yml" auth --apple-auth-path "$d/apple-auth.json" && '
         f'printf "X-Pairing-Token: {raw_token}\n" | '
-        f'curl -fsS -X POST -H @- '
-        f'-F "file=@$d/apple-auth.json" "{import_url}")'
+        f'curl -fsS {proto_flag}-X POST -H @- '
+        f'-F "file=@$d/apple-auth.json" {safe_import_url})'
     )
     return {
         "ok": True,

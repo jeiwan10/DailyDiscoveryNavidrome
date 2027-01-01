@@ -104,8 +104,10 @@ security_warn() { printf "\033[1;33m[SECURITY]\033[0m %s\n" "$(t "$1" "$2")" >&2
 
 release_maint_lock() {
   if [[ -n "${MAINT_LOCK_FD:-}" ]]; then
-    flock -u "$MAINT_LOCK_FD" 2>/dev/null || true
-    eval "exec ${MAINT_LOCK_FD}>&-" 2>/dev/null || true
+    if [[ "$MAINT_LOCK_FD" =~ ^[0-9]+$ ]]; then
+      flock -u "$MAINT_LOCK_FD" 2>/dev/null || true
+      eval "exec ${MAINT_LOCK_FD}>&-" 2>/dev/null || true
+    fi
     MAINT_LOCK_FD=""
   fi
 }
@@ -124,6 +126,7 @@ cleanup_tmp() {
   fi
   release_maint_lock
   if [[ -n "$TMP_FETCH_DIR" && -d "$TMP_FETCH_DIR" ]]; then rm -rf "$TMP_FETCH_DIR" || true; fi
+  if [[ -n "${PARENT_TMP_FETCH_DIR:-}" && -d "${PARENT_TMP_FETCH_DIR}" ]]; then rm -rf "${PARENT_TMP_FETCH_DIR}" || true; fi
 }
 trap cleanup_tmp EXIT
 trap 'cleanup_tmp; exit 130' INT TERM
@@ -250,7 +253,7 @@ ask_yn() {
 
 _is_allowed_env_key() {
   case "$1" in
-    APP_MODE|WEB_SESSION_TTL_HOURS|LOCAL_SESSION_TTL_HOURS|LOCAL_SCRYPT_N|UI_LANG|DD_REQUIRE_SHM|DD_MASTER_KEY_FILE|\
+    SVC_USER|LANG|LC_ALL|APP_MODE|WEB_SESSION_TTL_HOURS|LOCAL_SESSION_TTL_HOURS|LOCAL_SCRYPT_N|UI_LANG|DD_REQUIRE_SHM|DD_MASTER_KEY_FILE|\
     STATE_DIR|STATE_FILE|BLACKLIST_FILE|MB_CACHE_FILE|RETRY_QUEUE_FILE|LOGS_DIR|LOG_FILE|DB_FILE|STATE_LOCK|MB_PREFETCH_LOCK|DD_MAINT_LOCK|\
     AUTH_CACHE_TTL_SEC|AWAITING_CONFIRM_TTL_HOURS|MAX_AWAITING_CONFIRM_PER_USER|\
     NAVIDROME_URL|NAVIDROME_PUBLIC_URL|NAVIDROME_DB_PATH|\
@@ -269,7 +272,7 @@ _is_allowed_env_key() {
     GAMDL_DRM_FALLBACK|GAMDL_PLAYREADY_DEVICE|GAMDL_CONCURRENT_DOWNLOADS|GAMDL_URL_TIMEOUT_SEC|GAMDL_MAX_AUTH_STATE_KB|\
     GAMDL_DELAY_MIN_SEC|GAMDL_DELAY_MAX_SEC|ZIP_PART_MAX_MB|ZIP_MAX_MB|ZIP_MAX_JOB_MB|ZIP_MAX_FILES_PER_JOB|ZIP_TOTAL_BUDGET_MB|ZIP_MIN_FREE_MB|ZIP_ALLOW_QUERY_TICKET|\
     YTDLP_BIN|YTDLP_MAX_VIDEO_MB|YTDLP_MAX_AUDIO_MB|YTDLP_MAX_PLAYLIST_ITEMS|YTDLP_TIMEOUT_SEC|YTDLP_URL_TIMEOUT_SEC|\
-    DEEZER_RIP_BIN|DEEZER_TIMEOUT_SEC|DEEZER_URL_TIMEOUT_SEC|\
+    DEEZER_RIP_BIN|DEEZER_TIMEOUT_SEC|DEEZER_URL_TIMEOUT_SEC|QOBUZ_TIMEOUT_SEC|QOBUZ_URL_TIMEOUT_SEC|\
     PROVIDER_PRIORITY|APPLE_ISRC_CACHE_TTL_DAYS|MAX_DOWNLOADS_PER_RUN|YADAL_MAX_FAILURES|MAX_RUN_MINUTES|\
     DRY_RUN_DOWNLOAD|TOTAL_TRACKS|MAX_PER_ARTIST|RETENTION_DAYS|CRON_SLEEP_MAX_SEC|\
     MUSIC_ROOT|DISCOVERY_DIR|VARIOUS_DIR|VARIOUS_ALBUMS_DIR|\
@@ -891,7 +894,7 @@ PY_KEY_CHK_EOF
     load_env_safe "$APP_DIR/.env"
   fi
   local pf_lock_p="${MB_PREFETCH_LOCK:-$STATE_DIR/mb_prefetch.lock}"
-  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
+  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service discovery-ytdlp-update.timer discovery-ytdlp-update.path discovery-ytdlp-update.service discovery-ytdlp-trigger.service 2>/dev/null || true
   if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || \
      ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 || \
      ! wait_for_active_jobs_lock "$pf_lock_p" 30; then
@@ -1316,7 +1319,7 @@ if not p.exists():
 else:
     c = sqlite3.connect(str(p))
     print(f"SQLite DB: {p}")
-    for tbl in ("users", "mb_cache", "mb_retry_queue", "managed_files", "jobs_queue"):
+    for tbl in ("users", "mb_cache", "mb_retry_queue", "managed_files", "jobs_queue", "job_files", "web_sessions", "revoked_tokens", "apple_isrc_cache"):
         try:
             cnt = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
             print(f"  {tbl}: {cnt}")
@@ -1747,9 +1750,9 @@ confirm_providers_disclaimer() {
 Наше ПО (Daily Discovery) НЕ является средством обхода DRM, систем защиты
 или нарушителем пользовательских соглашений (ToS). Это self-hosted система
 управления плейлистами/библиотекой с опциональной поддержкой внешних
-модулей-адаптеров (yadal, yamdl, gamdl).
+модулей-адаптеров (yadal, yamdl, gamdl, streamrip, yt-dlp).
 
-Подключение внешних сервисов (TIDAL, Яндекс.Музыка, Apple Music) через
+Подключение внешних сервисов (TIDAL, Яндекс.Музыка, Apple Music, Deezer, Qobuz, YouTube/SoundCloud/Bandcamp) через
 неофициальные клиенты МОЖЕТ НАРУШАТЬ условия использования этих сервисов
 или применимое законодательство.
 
@@ -1769,9 +1772,9 @@ IMPORTANT NOTICE REGARDING SERVICE TERMS & ACCOUNT RISKS
 This software (Daily Discovery) is NOT a DRM circumvention tool, protection
 bypass utility, or Terms-of-Service violator. It is a self-hosted playlist and
 library manager with optional support for external provider adapters
-(yadal, yamdl, gamdl).
+(yadal, yamdl, gamdl, streamrip, yt-dlp).
 
-Connecting external services (TIDAL, Yandex Music, Apple Music) via third-party
+Connecting external services (TIDAL, Yandex Music, Apple Music, Deezer, Qobuz, YouTube/SoundCloud/Bandcamp) via third-party
 clients MAY VIOLATE those services' Terms of Service or applicable local laws.
 
 Possible account risks include:
@@ -1921,8 +1924,8 @@ verify_file_sha256sums() {
   local sum_file="$1" target_file="$2" expected="" actual="" base_name=""
   base_name="$(basename "$target_file")"
   [[ -s "$sum_file" && -s "$target_file" ]] || return 1
-  expected="$(awk -v f="$base_name" '{n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); if(n==f){print tolower($1); exit}}' "$sum_file" 2>/dev/null || true)"
-  if [[ -z "$expected" ]]; then
+  expected="$(awk -v f="$base_name" 'NF==2 {n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); if(n==f){print tolower($1); exit}}' "$sum_file" 2>/dev/null || true)"
+  if [[ -z "$expected" || ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
     warn "$(t "Entry for $base_name not found in SHA256SUMS" "Запись для $base_name не найдена в SHA256SUMS")"
     return 1
   fi
@@ -1965,6 +1968,19 @@ cargo_install_yadal_ref() {
   [[ "$force_flag" -eq 1 ]] && cmd+=(--force)
   ok "$(t "Building yadal (ref: $chosen)..." "Сборка yadal (ref: $chosen)...")"
   CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 "${cmd[@]}"
+}
+
+ensure_curl_installed() {
+  if command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  log "$(t 'Installing curl...' 'Установка curl...')"
+  case "$PKG_MGR" in
+    apt)    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y curl || warn "Failed to install curl via apt" ;;
+    dnf)    dnf install -y curl || warn "Failed to install curl via dnf" ;;
+    pacman) pacman -Sy --noconfirm --needed curl || warn "Failed to install curl via pacman" ;;
+    *)      warn "$(t 'Please install curl manually.' 'Установите curl вручную.')" ;;
+  esac
 }
 
 ensure_ffmpeg_installed() {
@@ -2284,6 +2300,8 @@ acquire_yadal_binary() {
         if [[ -n "$tmp_bin" && -s "$tmp_bin" ]]; then
           mkdir -p "$APP_DIR/plugins/yadal"
           install -m 0750 -o root -g "$SVC_GROUP" "$tmp_bin" "$APP_DIR/plugins/yadal/yadal"; rm -rf "$tmp_dir"
+          printf "%s\n" "$y_tag" > "$APP_DIR/plugins/yadal/.release_tag"
+          chown root:"$SVC_GROUP" "$APP_DIR/plugins/yadal/.release_tag" && chmod 0640 "$APP_DIR/plugins/yadal/.release_tag"
           YADAL_BIN_SELECTED="$APP_DIR/plugins/yadal/yadal"; YADAL_INSTALL_SOURCE="repo_jeiwan10"; export YADAL_RELEASE_TAG="$y_tag"; ok "Installed yadal ($y_tag, $pkg_arch)"; return 0
         fi
         rm -rf "$tmp_dir"; warn "Failed to download yadal from ${y_arch_url}" ;;
@@ -2326,7 +2344,12 @@ check_and_update_yadal() {
       warn "$(t "No yadal-* releases found in ${REPO_URL}; keeping current binary" "Релизы yadal-* в ${REPO_URL} не найдены; оставляем текущий бинарник")"
       return 0
     fi
-    if [[ "$latest_tag" == "${YADAL_RELEASE_TAG:-}" || "$cur_ver" == *"$latest_tag"* ]]; then
+    local saved_yadal_tag="${YADAL_RELEASE_TAG:-}"
+    if [[ -z "$saved_yadal_tag" && -f "${APP_DIR}/plugins/yadal/.release_tag" ]]; then
+      saved_yadal_tag="$(head -n1 "${APP_DIR}/plugins/yadal/.release_tag" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [[ "$latest_tag" == "$saved_yadal_tag" || "$cur_ver" == *"$latest_tag"* ]]; then
+      export YADAL_RELEASE_TAG="$latest_tag"
       ok "$(t "yadal is already installed and up to date ($latest_tag)" "Пакет для загрузки с TIDAL (yadal) установлен и актуален ($latest_tag)")"
     elif [[ -n "$latest_tag" ]]; then
       if ask_yn "$(t "New yadal release ($latest_tag) found in ${REPO_URL}. Update?" "Найден новый релиз yadal ($latest_tag) в ${REPO_URL}. Обновить?")" "y"; then
@@ -2350,7 +2373,10 @@ check_and_update_yadal() {
           fi
         fi
         if [[ -n "$tb" ]]; then
-          install -m 0755 "$tb" "$YADAL_BIN_SELECTED"; export YADAL_RELEASE_TAG="$latest_tag"; ok "yadal updated ($latest_tag)"
+          install -m 0750 -o root -g "$SVC_GROUP" "$tb" "$YADAL_BIN_SELECTED"
+          printf "%s\n" "$latest_tag" > "${APP_DIR}/plugins/yadal/.release_tag"
+          chown root:"$SVC_GROUP" "${APP_DIR}/plugins/yadal/.release_tag" && chmod 0640 "${APP_DIR}/plugins/yadal/.release_tag"
+          export YADAL_RELEASE_TAG="$latest_tag"; ok "yadal updated ($latest_tag)"
         fi
         rm -rf "$tmp_dir"
       fi
@@ -2366,8 +2392,8 @@ check_and_update_yadal() {
       echo "  4) $(t "Skip" "Пропустить")"
       local ch; ch="$(ask "$(t 'Choice [1-4]' 'Выбор [1-4]')" "4")"
       case "$ch" in
-        1) export PATH="$HOME/.cargo/bin:$PATH"; cargo_install_yadal_ref "$cb_tag" 1 && install -m 0755 "$(command -v yadal)" "$YADAL_BIN_SELECTED" ;;
-        2) local np; np="$(ask_file "$(t 'Path to updated yadal' 'Путь к обновлённому yadal')" "$YADAL_BIN_SELECTED")"; [[ -x "$np" ]] && install -m 0755 "$np" "$YADAL_BIN_SELECTED" ;;
+        1) export PATH="$HOME/.cargo/bin:$PATH"; cargo_install_yadal_ref "$cb_tag" 1 && install -m 0750 -o root -g "$SVC_GROUP" "$(command -v yadal)" "$YADAL_BIN_SELECTED" ;;
+        2) local np; np="$(ask_file "$(t 'Path to updated yadal' 'Путь к обновлённому yadal')" "$YADAL_BIN_SELECTED")"; [[ -x "$np" ]] && install -m 0750 -o root -g "$SVC_GROUP" "$np" "$YADAL_BIN_SELECTED" ;;
         3) YADAL_INSTALL_SOURCE="repo_jeiwan10"; check_and_update_yadal ;;
       esac
     fi
@@ -2560,18 +2586,158 @@ pin_ytdlp_gpg_key() {
   rm -rf "$tmp_k" "$tmp_gh"
 }
 
+write_ytdlp_updater_script() {
+  local pdir="${APP_DIR}/plugins/ytdlp"
+  local upd_sh="${pdir}/update_ytdlp.sh"
+  mkdir -p "$pdir" "${pdir}/trigger"
+  chown root:"$SVC_GROUP" "$pdir"
+  chmod 0750 "$pdir"
+  chown "$SVC_USER:$SVC_GROUP" "${pdir}/trigger"
+  chmod 0750 "${pdir}/trigger"
+  cat > "$upd_sh" <<YTDLP_UPD_EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+APP_DIR="${APP_DIR}"
+SVC_USER="${SVC_USER}"
+SVC_GROUP="${SVC_GROUP}"
+PDIR="\${APP_DIR}/plugins/ytdlp"
+BIN_PATH="\${PDIR}/yt-dlp"
+GPG_KEY="\${PDIR}/ytdlp.gpg"
+STATUS_FILE="\${PDIR}/ytdlp_update_status.json"
+TRIGGER_FILE="\${PDIR}/trigger/.update.trigger"
+LOCK_FILE="/var/lock/daily_discovery_ytdlp_update.lock"
+
+FROM_TRIGGER=0
+[[ "\${1:-}" == "--from-trigger" ]] && FROM_TRIGGER=1
+
+exec 8>"\$LOCK_FILE"
+if ! flock -n 8; then
+  exit 0
+fi
+
+write_status() {
+  local st="\$1" cur_v="\$2" lat_v="\$3" sha="\$4" gpg_ok="\$5" gpg_note="\$6" err="\$7"
+  python3 - "\$STATUS_FILE" "\$st" "\$cur_v" "\$lat_v" "\$sha" "\$gpg_ok" "\$gpg_note" "\$err" <<'PY_ST'
+import json, os, sys, tempfile, time
+from pathlib import Path
+dst = Path(sys.argv[1])
+doc = {
+    "status": sys.argv[2],
+    "current_version": sys.argv[3],
+    "latest_version": sys.argv[4],
+    "sha256": sys.argv[5],
+    "gpg_verified": sys.argv[6] == "1",
+    "gpg_note": sys.argv[7],
+    "error": sys.argv[8],
+    "checked_at": time.time(),
+}
+fd, tmp = tempfile.mkstemp(prefix=".yt_st_", dir=str(dst.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+except BaseException:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PY_ST
+}
+
+cleanup() {
+  [[ "\$FROM_TRIGGER" -eq 1 ]] && rm -f "\$TRIGGER_FILE" || true
+  [[ -n "\${TMP_D:-}" && -d "\$TMP_D" ]] && rm -rf "\$TMP_D" || true
+}
+trap cleanup EXIT
+
+CUR_V=""
+if [[ -x "\$BIN_PATH" && ! -L "\$BIN_PATH" ]]; then
+  CUR_V="\$(runuser -u "\$SVC_USER" -- timeout 10 "\$BIN_PATH" --version 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+fi
+
+ARCH="\$(uname -m)"
+ASSET_NAME="yt-dlp_linux"
+[[ "\$ARCH" == "aarch64" ]] && ASSET_NAME="yt-dlp_linux_aarch64"
+
+LATEST_V="\$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 15 "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" 2>/dev/null | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("tag_name") or "").strip())' 2>/dev/null || true)"
+if [[ -z "\$LATEST_V" ]]; then
+  write_status "error" "\$CUR_V" "" "" "0" "check failed" "Failed to resolve latest yt-dlp release tag"
+  exit 1
+fi
+
+if [[ -n "\$CUR_V" && "\$CUR_V" == "\$LATEST_V" ]]; then
+  CUR_SHA="\$(sha256sum "\$BIN_PATH" 2>/dev/null | awk '{print tolower(\$1)}' || true)"
+  write_status "up_to_date" "\$CUR_V" "\$LATEST_V" "\$CUR_SHA" "0" "\$([[ -f "\$GPG_KEY" ]] && echo 'key configured' || echo 'key not configured')" ""
+  exit 0
+fi
+
+TMP_D="\$(mktemp -d)"
+BASE_URL="https://github.com/yt-dlp/yt-dlp/releases/download/\${LATEST_V}"
+if ! curl --proto '=https' --tlsv1.2 -fsSL --max-time 60 "\${BASE_URL}/\${ASSET_NAME}" -o "\${TMP_D}/\${ASSET_NAME}" || \
+   ! curl --proto '=https' --tlsv1.2 -fsSL --max-time 20 "\${BASE_URL}/SHA2-256SUMS" -o "\${TMP_D}/SHA2-256SUMS"; then
+  write_status "error" "\$CUR_V" "\$LATEST_V" "" "0" "" "Failed to download yt-dlp asset or SHA2-256SUMS"
+  exit 1
+fi
+
+GPG_VERIFIED="0"
+GPG_NOTE="key not configured"
+if [[ -f "\$GPG_KEY" ]] && command -v gpg >/dev/null 2>&1; then
+  if curl --proto '=https' --tlsv1.2 -fsSL --max-time 20 "\${BASE_URL}/SHA2-256SUMS.sig" -o "\${TMP_D}/SHA2-256SUMS.sig"; then
+    TMP_GH="\${TMP_D}/gnupg"
+    mkdir -p "\$TMP_GH" && chmod 0700 "\$TMP_GH"
+    if GNUPGHOME="\$TMP_GH" gpg --batch --import "\$GPG_KEY" >/dev/null 2>&1 && \
+       GNUPGHOME="\$TMP_GH" gpg --batch --verify "\${TMP_D}/SHA2-256SUMS.sig" "\${TMP_D}/SHA2-256SUMS" >/dev/null 2>&1; then
+      GPG_VERIFIED="1"
+      GPG_NOTE="signature verified"
+    else
+      write_status "error" "\$CUR_V" "\$LATEST_V" "" "0" "GPG verify failed" "GPG signature verification failed for SHA2-256SUMS.sig"
+      exit 1
+    fi
+  else
+    write_status "error" "\$CUR_V" "\$LATEST_V" "" "0" "sig download failed" "Failed to download SHA2-256SUMS.sig"
+    exit 1
+  fi
+fi
+
+EXPECTED_SHA="\$(awk -v f="\$ASSET_NAME" 'NF==2 {n=\$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); if(n==f){print tolower(\$1); exit}}' "\${TMP_D}/SHA2-256SUMS" 2>/dev/null || true)"
+ACTUAL_SHA="\$(sha256sum "\${TMP_D}/\${ASSET_NAME}" | awk '{print tolower(\$1)}')"
+if [[ ! "\$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ || "\$EXPECTED_SHA" != "\$ACTUAL_SHA" ]]; then
+  write_status "error" "\$CUR_V" "\$LATEST_V" "\$ACTUAL_SHA" "\$GPG_VERIFIED" "\$GPG_NOTE" "SHA2-256SUMS mismatch for \${ASSET_NAME}"
+  exit 1
+fi
+
+chmod 0755 "\$TMP_D" "\${TMP_D}/\${ASSET_NAME}"
+TEST_V="\$(runuser -u nobody -- timeout 10 "\${TMP_D}/\${ASSET_NAME}" --version 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+if [[ -z "\$TEST_V" ]]; then
+  write_status "error" "\$CUR_V" "\$LATEST_V" "\$ACTUAL_SHA" "\$GPG_VERIFIED" "\$GPG_NOTE" "Downloaded binary failed --version test as nobody"
+  exit 1
+fi
+
+install -m 0750 -o root -g "\$SVC_GROUP" "\${TMP_D}/\${ASSET_NAME}" "\${BIN_PATH}.new"
+mv -f "\${BIN_PATH}.new" "\$BIN_PATH"
+write_status "updated" "\$TEST_V" "\$LATEST_V" "\$ACTUAL_SHA" "\$GPG_VERIFIED" "\$GPG_NOTE" ""
+YTDLP_UPD_EOF
+  chown root:root "$upd_sh"
+  chmod 0700 "$upd_sh"
+}
+
 acquire_ytdlp_binary() {
   explain "Optional yt-dlp adapter (YouTube Music / SoundCloud / Bandcamp / YouTube video in ZIP). Disabled by default in automated playlists." "Опциональный адаптер yt-dlp (YouTube Music / SoundCloud / Bandcamp / видео YouTube в ZIP). В автосборке плейлистов по умолчанию отключён."
   local ytdlp_bin="${APP_DIR}/plugins/ytdlp/yt-dlp"
   local cur_v="" latest_v=""
   if [[ -x "$ytdlp_bin" && ! -L "$ytdlp_bin" ]]; then
-    cur_v="$(runuser -u nobody -- timeout 10 "$ytdlp_bin" --version 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    cur_v="$(runuser -u "$SVC_USER" -- timeout 10 "$ytdlp_bin" --version 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    if [[ -z "$cur_v" && -f "${APP_DIR}/plugins/ytdlp/ytdlp_update_status.json" ]]; then
+      cur_v="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("current_version") or "").strip())' "${APP_DIR}/plugins/ytdlp/ytdlp_update_status.json" 2>/dev/null || true)"
+    fi
   fi
   latest_v="$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 12 "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" 2>/dev/null | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("tag_name") or "").strip())' 2>/dev/null || true)"
   if [[ -n "$cur_v" && -n "$latest_v" && "$cur_v" == "$latest_v" ]]; then
     ok "$(t "yt-dlp is already installed and up to date ($cur_v)" "yt-dlp уже установлен и актуален ($cur_v)")"
     check_ytdlp_js_runtime
     pin_ytdlp_gpg_key
+    write_ytdlp_updater_script
     return 0
   fi
   local prompt_en="" prompt_ru="" def_ans="n"
@@ -2586,11 +2752,8 @@ acquire_ytdlp_binary() {
   ask_yn "$(t "$prompt_en" "$prompt_ru")" "$def_ans" || return 0
   check_ytdlp_js_runtime
   pin_ytdlp_gpg_key
-  if [[ -x "${APP_DIR}/plugins/ytdlp/update_ytdlp.sh" ]]; then
-    "${APP_DIR}/plugins/ytdlp/update_ytdlp.sh" || warn "$(t 'yt-dlp install/update returned non-zero; check Admin UI.' 'Установка/обновление yt-dlp завершилось ошибкой; проверьте в Админке.')"
-  else
-    warn "$(t 'plugins/ytdlp/update_ytdlp.sh missing; run Block F1a or --update.' 'Отсутствует plugins/ytdlp/update_ytdlp.sh.')"
-  fi
+  write_ytdlp_updater_script
+  "${APP_DIR}/plugins/ytdlp/update_ytdlp.sh" || warn "$(t 'yt-dlp install/update returned non-zero; check Admin UI.' 'Установка/обновление yt-dlp завершилось ошибкой; проверьте в Админке.')"
 }
 
 install_ytdlp_updater_units() {
@@ -2658,8 +2821,8 @@ acquire_streamrip_deezer() {
   local sr_root="${APP_DIR}/plugins/streamrip"
   local sr_venv="${sr_root}/venv"
   local sr_rip="${sr_venv}/bin/rip"
-  explain "Optional Deezer adapter (nathom/streamrip, GPL-3.0) installed in an isolated mini-venv (${sr_venv}) so it never conflicts with main venv dependencies." "Опциональный адаптер Deezer (nathom/streamrip, GPL-3.0) в изолированном мини-venv (${sr_venv}) — не конфликтует с пакетами основного venv."
-  security_warn "Using third-party Deezer clients may violate Deezer ToS. Consider using a separate account." "Использование сторонних клиентов Deezer может нарушать правила сервиса. По возможности используйте отдельный аккаунт."
+  explain "Optional Deezer & Qobuz adapter (nathom/streamrip, GPL-3.0) installed in an isolated mini-venv (${sr_venv}) so it never conflicts with main venv dependencies." "Опциональный адаптер Deezer и Qobuz (nathom/streamrip, GPL-3.0) в изолированном мини-venv (${sr_venv}) — не конфликтует с пакетами основного venv."
+  security_warn "Using third-party Deezer/Qobuz clients may violate their ToS. Consider using separate accounts." "Использование сторонних клиентов Deezer/Qobuz может нарушать правила сервисов. По возможности используйте отдельные аккаунты."
 
   if ! python3 -c 'import sys; sys.exit(0 if sys.version_info < (3, 14) else 1)' 2>/dev/null; then
     warn "$(t 'Python >= 3.14 detected: streamrip 2.2.x pins Pillow<11 (max Python 3.13); skipping streamrip cleanly.' 'Обнаружен Python >= 3.14: streamrip 2.2.x требует Pillow<11 (макс. Python 3.13); пропуск streamrip без ошибки.')"
@@ -2670,21 +2833,24 @@ acquire_streamrip_deezer() {
   [[ -x "${sr_venv}/bin/pip" ]] && cur_v="$("${sr_venv}/bin/pip" show streamrip 2>/dev/null | awk '/^Version:/{print $2}' || true)"
   latest_v="$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 10 "https://pypi.org/pypi/streamrip/json" 2>/dev/null | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["info"]["version"]))' 2>/dev/null || true)"
   if [[ -n "$cur_v" && -n "$latest_v" && "$cur_v" == "$latest_v" ]]; then
-    ok "$(t "streamrip (Deezer) is already installed and up to date ($cur_v)" "streamrip (Deezer) уже установлен и актуален ($cur_v)")"
+    ok "$(t "streamrip (Deezer & Qobuz) is already installed and up to date ($cur_v)" "streamrip (Deezer и Qobuz) уже установлен и актуален ($cur_v)")"
     return 0
   fi
 
   local def_ans="n"
   [[ -n "$cur_v" ]] && def_ans="y"
-  local p_en="Install/update streamrip (Deezer) in isolated mini-venv (${cur_v:-none} -> ${latest_v:-latest})?"
-  local p_ru="Установить/обновить streamrip (Deezer) в изолированный мини-venv (${cur_v:-нет} -> ${latest_v:-latest})?"
+  local p_en="Install/update streamrip (Deezer & Qobuz) in isolated mini-venv (${cur_v:-none} -> ${latest_v:-latest})?"
+  local p_ru="Установить/обновить streamrip (Deezer и Qobuz) в изолированный мини-venv (${cur_v:-нет} -> ${latest_v:-latest})?"
   ask_yn "$(t "$p_en" "$p_ru")" "$def_ans" || return 0
 
   local had_venv=0
   [[ -d "$sr_venv" ]] && had_venv=1
   mkdir -p "$sr_root"
-  if ! python3 -m venv "$sr_venv" ||        ! "${sr_venv}/bin/pip" install --no-input -U "streamrip>=2.1,<3" ||        ! "${sr_venv}/bin/pip" check >/dev/null 2>&1 ||        ! "${sr_rip}" --help >/dev/null 2>&1; then
-    warn "$(t 'Failed to install or verify streamrip in isolated mini-venv; continuing installation without Deezer.' 'Не удалось установить или проверить streamrip в мини-venv; установка продолжается без Deezer.')"
+  if ! python3 -m venv "$sr_venv" || \
+     ! "${sr_venv}/bin/pip" install --no-input -U "streamrip>=2.1,<3" || \
+     ! "${sr_venv}/bin/pip" check >/dev/null 2>&1 || \
+     ! "${sr_rip}" --help >/dev/null 2>&1; then
+    warn "$(t 'Failed to install or verify streamrip in isolated mini-venv; continuing installation without Deezer/Qobuz.' 'Не удалось установить или проверить streamrip в мини-venv; установка продолжается без Deezer/Qobuz.')"
     [[ "$had_venv" -eq 0 ]] && rm -rf "$sr_venv" || true
     return 0
   fi
@@ -2693,7 +2859,7 @@ acquire_streamrip_deezer() {
   chmod 0750 "$sr_root"
   chmod -R u+rwX,g+rX,g-w,o-rwx "$sr_venv"
   [[ -d "${sr_venv}/bin" ]] && find "${sr_venv}/bin" -maxdepth 1 -type f -exec chmod 0750 {} + 2>/dev/null || true
-  ok "$(t "Installed streamrip (Deezer) cleanly into ${sr_venv}" "streamrip (Deezer) успешно установлен в ${sr_venv}")"
+  ok "$(t "Installed streamrip (Deezer & Qobuz) cleanly into ${sr_venv}" "streamrip (Deezer и Qobuz) успешно установлен в ${sr_venv}")"
   return 0
 }
 
@@ -3351,6 +3517,41 @@ install_units_and_cron() {
   local music_root="${MUSIC_ROOT:-/srv/music}" web_port="${WEB_PORT:-8765}" log_file="$APP_LOG_FILE" state_lock="${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}"
   local py_bin="${APP_DIR}/venv/bin/python"
   [[ -x "$py_bin" ]] || py_bin="/usr/bin/python3"
+  local extra_rw_paths=""
+  local db_for_rw="${DB_FILE:-$STATE_DIR/daily_discovery.db}"
+  extra_rw_paths="$(python3 - "$db_for_rw" "$music_root" "${YADAL_TMP_DIR:-}" <<'PY_RW' 2>/dev/null || printf '%s' "$music_root"
+import sqlite3, sys
+from pathlib import Path
+db_p = Path(sys.argv[1])
+seen = []
+def add_p(raw: str) -> None:
+    s = (raw or "").strip()
+    if not s or not s.startswith("/") or any(c in s for c in ("\n", "\r", "\x00")):
+        return
+    if s not in seen:
+        seen.append(s)
+add_p(sys.argv[2])
+if sys.argv[3].strip():
+    add_p(sys.argv[3].strip())
+if db_p.is_file():
+    try:
+        conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0)
+        try:
+            for (mr,) in conn.execute("SELECT DISTINCT music_root FROM user_storage WHERE music_root != ''").fetchall():
+                add_p(str(mr or ""))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+out = []
+for p in seen:
+    if any(ch.isspace() for ch in p):
+        out.append('"' + p.replace('\\', '\\\\').replace('"', '\\"') + '"')
+    else:
+        out.append(p)
+print(" ".join(out))
+PY_RW
+)"
 
   mkdir -p "$LOGS_DIR" "$STATE_DIR"; touch "$log_file"
   chown -R "$SVC_USER:$SVC_GROUP" "$LOGS_DIR" "$STATE_DIR"; chmod 0750 "$STATE_DIR"; chmod 0640 "$log_file"
@@ -3384,7 +3585,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 CapabilityBoundingSet=
 UMask=0027
-ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/plugins/ytdlp/trigger ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album /tmp /dev/shm ${music_root}
+ReadWritePaths=${LOGS_DIR} ${STATE_DIR} ${APP_DIR}/plugins/ytdlp/trigger ${APP_DIR}/config ${APP_DIR}/config_single ${APP_DIR}/config_album /tmp /dev/shm ${extra_rw_paths}
 
 [Install]
 WantedBy=multi-user.target
@@ -3468,9 +3669,9 @@ print_final_summary() {
   local base_url; base_url="$(normalize_dir_path "${SITE_URL:-$SITE_URL_INPUT}")"
   WEB_UI_URL="${base_url}/run/updatedailydiscovery/"
   log "$(t 'Installation summary' 'Итоговая сводка установки')"
-  echo "1. Systemd: discovery-web.service, discovery-mb-prefetch.service, discovery-mb-prefetch.timer"
-  echo "2. Web UI (Navidrome SSO): ${WEB_UI_URL}"
-  echo "3. Management: --check | --dry-run | --update | --localupdate | --restore | --reconfigure | --reniew-session | --lang | --remove"
+  echo "1. Systemd: discovery-web.service, discovery-mb-prefetch.{service,timer}, discovery-ytdlp-update.{service,timer,path}"
+  echo "2. Web UI: ${WEB_UI_URL}"
+  echo "3. Management: --check | --dry-run | --update | --localupdate | --restore | --reconfigure | --downloaders-only | --activate-navidrome | --reset-admin-password | --renew-session | --lang | --remove"
   echo "4. Logs: ${APP_LOG_FILE} | Install log: ${INSTALL_LOG_FILE}"
   echo "5. Backups: ${BACKUP_SNAPSHOTS_DIR} | Separate master keys: ${BACKUP_KEYS_DIR}"
 }
@@ -3571,6 +3772,7 @@ PYMIG
 if [[ "$MODE" == "install" ]]; then
   choose_service_user
   [[ "$PKG_MGR" == "apt" ]] && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv curl cron logrotate sudo ca-certificates locales ffmpeg
+  ensure_curl_installed
   ensure_ffmpeg_installed
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
@@ -3617,7 +3819,9 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
       [[ "$DOWNLOADERS_ONLY" -eq 1 ]] && EXTRA_FWD+=(--downloaders-only)
       [[ "$ALLOW_PLAINTEXT_BACKUP" -eq 1 ]] && EXTRA_FWD+=(--allow-plaintext-backup)
       [[ "$SCREEN_WRAP_DONE" -eq 1 ]] && EXTRA_FWD+=(--screen-wrapped)
-      exec env UI_LANG="$UI_LANG" "$SRC_DIR/install.sh" --update --bootstrapped-from-git "${EXTRA_FWD[@]}"
+      local pass_tmp="${TMP_FETCH_DIR:-}"
+      TMP_FETCH_DIR=""
+      exec env UI_LANG="$UI_LANG" PARENT_TMP_FETCH_DIR="$pass_tmp" "$SRC_DIR/install.sh" --update --bootstrapped-from-git "${EXTRA_FWD[@]}"
     fi
   fi
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
@@ -3629,7 +3833,7 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   systemctl is-active --quiet discovery-web.service 2>/dev/null && was_web_active=1 || true
   systemctl is-active --quiet discovery-mb-prefetch.timer 2>/dev/null && was_timer_active=1 || true
   log "$(t 'Stopping services and checking active background locks...' 'Остановка служб и проверка активных фоновых блокировок...')"
-  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
+  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service discovery-ytdlp-update.timer discovery-ytdlp-update.path discovery-ytdlp-update.service discovery-ytdlp-trigger.service 2>/dev/null || true
   if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || \
      ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 || \
      ! wait_for_active_jobs_lock "$pf_lock_p" 30; then
@@ -3645,6 +3849,7 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
     exit 1
   fi
   trap rollback_on_update_err ERR
+  ensure_curl_installed
   ensure_ffmpeg_installed
   ensure_system_locale "$UI_LANG"
   deploy_files_and_perms
@@ -3661,7 +3866,18 @@ elif [[ "$MODE" == "update" || "$MODE" == "localupdate" ]]; then
   SVC_USER="${PREV_SVC_USER:-$SVC_USER}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   if [[ -x "$APP_DIR/venv/bin/python" && -f "$APP_DIR/discovery_modules/migrate_v3.py" ]]; then
     mig_needs="0"
-    mig_needs="$(run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --check --json 2>/dev/null | python3 -c 'import json,sys; print("1" if json.load(sys.stdin).get("needs_migration") else "0")' 2>/dev/null || echo "0")"
+    mig_out=""
+    if mig_out="$(run_as_svc env PYTHONPATH="$APP_DIR" "$APP_DIR/venv/bin/python" -m discovery_modules.migrate_v3 --check --json 2>&1)"; then
+      mig_needs="$(printf '%s' "$mig_out" | python3 -c 'import json,sys; print("1" if json.load(sys.stdin).get("needs_migration") else "0")' 2>/dev/null || echo "ERR")"
+    else
+      mig_needs="ERR"
+    fi
+    if [[ "$mig_needs" == "ERR" ]]; then
+      err "$(t "migrate_v3 --check failed: $mig_out" "Ошибка проверки migrate_v3 --check: $mig_out")"
+      trap - ERR
+      [[ -n "${LAST_SNAPSHOT_DIR:-}" ]] && restore_from_snapshot "$LAST_SNAPSHOT_DIR" || true
+      exit 1
+    fi
     if [[ "$mig_needs" == "1" ]]; then
       log "$(t 'Legacy v2 schema detected — v3 UUID migration required' 'Обнаружена старая схема v2 — требуется миграция на v3 (UUID)')"
       if ! ask_yn "$(t 'Migrate all accounts, tokens, proxies & sessions to v3 UUID schema now (shadow copy + round-trip verification + backup)?' 'Перенести все учётные записи, токены, прокси и сессии на схему v3 (UUID) с теневой копией, проверкой и бэкапом?')" "y"; then
@@ -3690,8 +3906,26 @@ elif [[ "$ACTIVATE_NAVIDROME" -eq 1 ]]; then
   detect_previous_service_user; SVC_USER="${PREV_SVC_USER:-navidrome}"; SVC_GROUP="${PREV_SVC_GROUP:-$(id -gn "$SVC_USER")}"; export SVC_USER
   load_env_safe "$APP_DIR/.env"
   acquire_maint_lock || exit 1
-  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service 2>/dev/null || true
-  create_snapshot_backup
+  pf_lock_p="${MB_PREFETCH_LOCK:-$STATE_DIR/mb_prefetch.lock}"
+  was_web_active=0
+  was_timer_active=0
+  systemctl is-active --quiet discovery-web.service 2>/dev/null && was_web_active=1 || true
+  systemctl is-active --quiet discovery-mb-prefetch.timer 2>/dev/null && was_timer_active=1 || true
+  systemctl stop discovery-web.service discovery-mb-prefetch.timer discovery-mb-prefetch.service discovery-ytdlp-update.timer discovery-ytdlp-update.path discovery-ytdlp-update.service discovery-ytdlp-trigger.service 2>/dev/null || true
+  if ! wait_for_active_jobs_lock "${STATE_LOCK:-$STATE_DIR/daily_discovery.lock}" 60 || \
+     ! wait_for_active_jobs_lock "/tmp/daily_discovery.lock" 60 || \
+     ! wait_for_active_jobs_lock "$pf_lock_p" 30; then
+    [[ "$was_web_active" -eq 1 ]] && systemctl start discovery-web.service 2>/dev/null || true
+    [[ "$was_timer_active" -eq 1 ]] && systemctl start discovery-mb-prefetch.timer 2>/dev/null || true
+    err "$(t 'Activation aborted: active task holds lock; services restarted.' 'Активация отменена: активная задача удерживает lock; службы запущены.')"
+    exit 1
+  fi
+  if ! create_snapshot_backup; then
+    [[ "$was_web_active" -eq 1 ]] && systemctl start discovery-web.service 2>/dev/null || true
+    [[ "$was_timer_active" -eq 1 ]] && systemctl start discovery-mb-prefetch.timer 2>/dev/null || true
+    err "$(t 'Backup cancelled or failed; services restarted.' 'Бэкап отменён или не удался; службы запущены.')"
+    exit 1
+  fi
   trap rollback_on_update_err ERR
   activate_navidrome_flow
   release_maint_lock

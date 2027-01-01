@@ -423,7 +423,7 @@ def migrate_user_identity(old_identifier: str, new_username: str) -> dict:
         )
     with db_tx() as conn:
         old_row = conn.execute(
-            "SELECT ui_lang, ui_theme, quota_gb, provider_priority_json FROM users WHERE user_id=?",
+            "SELECT ui_lang, ui_theme, quota_gb, provider_priority_json, yamdl_lossy_policy FROM users WHERE user_id=?",
             (old_id,),
         ).fetchone()
         if old_row:
@@ -433,7 +433,8 @@ def migrate_user_identity(old_identifier: str, new_username: str) -> dict:
                 SET ui_lang=CASE WHEN ui_lang='' THEN ? ELSE ui_lang END,
                     ui_theme=CASE WHEN ui_theme='' THEN ? ELSE ui_theme END,
                     quota_gb=?,
-                    provider_priority_json=?
+                    provider_priority_json=?,
+                    yamdl_lossy_policy=?
                 WHERE user_id=?
                 """,
                 (
@@ -441,19 +442,35 @@ def migrate_user_identity(old_identifier: str, new_username: str) -> dict:
                     str(old_row["ui_theme"] or ""),
                     float(old_row["quota_gb"] if old_row["quota_gb"] is not None else 5.0),
                     str(old_row["provider_priority_json"] or '["yadal","yamdl","gamdl"]'),
+                    str(old_row["yamdl_lossy_policy"] or "auto"),
                     new_id,
                 ),
             )
+        for pref in (
+            "deezer_lossy_policy:",
+            "qobuz_lossy_policy:",
+            "qobuz_quality:",
+            "gamdl_storefront:",
+            "gamdl_storefront_manual:",
+            "yadal_session_idx:",
+            "storage_progress:",
+            "mb_prefetch_act_ts:",
+        ):
+            srow = conn.execute("SELECT value FROM app_settings WHERE key=?", (f"{pref}{old_id}",)).fetchone()
+            if srow and srow["value"] is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO app_settings(key, value) VALUES(?, ?)",
+                    (f"{pref}{new_id}", str(srow["value"])),
+                )
     old_dir: Path = get_user_state_dir_by_id(old_id)
     new_dir: Path = get_user_state_dir_by_id(new_id)
     migrated_files: list[str] = []
-    for fname in ("yadal_session.enc", "yamdl_token.enc", "yamdl_proxy.enc", "gamdl_auth.enc"):
-        src = old_dir / fname
-        if not src.is_file():
+    for src in sorted(old_dir.glob("*.enc")):
+        if not src.is_file() or src.is_symlink():
             continue
         plain = read_encrypted_bytes_v3(src, user_id=old_id)
         if not plain:
             continue
-        write_encrypted_bytes_v3(new_dir / fname, plain, user_id=new_id)
-        migrated_files.append(fname)
+        write_encrypted_bytes_v3(new_dir / src.name, plain, user_id=new_id)
+        migrated_files.append(src.name)
     return {"migrated": True, "old_user_id": old_id, "new_user_id": new_id, "files": migrated_files}

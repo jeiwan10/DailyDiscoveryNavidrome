@@ -1,4 +1,4 @@
-# Daily Discovery for Navidrome — Complete Technical Documentation & System Architecture (`v3.0.0`)
+# Daily Discovery for Navidrome — Complete Technical Documentation & System Architecture (schema v3)
 
 > **🤖 Engineering Disclaimer:** This project was originally designed with AI assistance, then audited, hardened, upgraded to an immutable UUID-first identity architecture (`v3.0.0`), and verified in production Linux environments. Encrypted backups and restore (`install.sh --restore`, AES-256-CBC PBKDF2 200k) are built in.
 
@@ -19,12 +19,12 @@ Daily Discovery is a self-hosted Discover Weekly / Release Radar alternative for
 ### 1.1 Dual Repository Layout
 | Repository | Deployment Path | Version | Role |
 |---|---|---|---|
-| `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | `v3.0.0` (`schema_version = 3`) | Web portal, SQLite, workers, rotator, prefetcher, providers, `install.sh` |
-| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `releases/latest` (`v1.3.2` at `v3.0.0`, `PLUGIN_API_VERSION = 1`) | Optional native in-memory Yandex Music plugin without `--token` in `/proc/<pid>/cmdline` |
-| `yadal` | `/opt/daily_discovery/plugins/yadal/yadal` | Pinned rev `683d16b6` | Standalone TIDAL binary |
-| `yamdl` | `/opt/daily_discovery/plugins/yamdl/yamdl` | GitHub releases | Standalone Yandex Music CLI binary |
-| `yt-dlp` | `/opt/daily_discovery/plugins/ytdlp/yt-dlp` | `plugins/ytdlp/update_ytdlp.sh` | Standalone binary with weekly root timer + GPG check |
-| `streamrip` (Deezer) | `/opt/daily_discovery/plugins/streamrip/venv/` | Isolated mini-venv | Python < 3.14 CLI runner |
+| `DailyDiscoveryNavidrome` | `/opt/daily_discovery/` | Dynamic (`version.txt` / GitHub Releases, `schema_version = 3`) | Web portal, SQLite, workers, rotator, prefetcher, providers, `install.sh` |
+| `DailyDiscoveryNavidrome-yamdl-native` | `/opt/daily_discovery/plugins/yamdl-native/` | `releases/latest` (`PLUGIN_API_VERSION = 1`, GPL-3.0) | Optional native in-memory Yandex Music plugin without `--token` in `/proc/<pid>/cmdline` |
+| `yadal` | `/opt/daily_discovery/plugins/yadal/yadal` | Pinned rev `683d16b6` (GPL-3.0) | Standalone TIDAL binary |
+| `yamdl` | `/opt/daily_discovery/plugins/yamdl/yamdl` | GitHub releases (MIT) | Standalone Yandex Music CLI binary |
+| `yt-dlp` | `/opt/daily_discovery/plugins/ytdlp/yt-dlp` | Generated `plugins/ytdlp/update_ytdlp.sh` (Unlicense) | Standalone binary installed & updated at runtime (no `plugins/` in git) |
+| `streamrip` (Deezer & Qobuz) | `/opt/daily_discovery/plugins/streamrip/venv/` | Isolated mini-venv `>=2.2,<3` (GPL-3.0-only) | Shared CLI/API runner for Python < 3.14 |
 
 ### 1.2 Libraries & External Binaries
 - **Python `>= 3.10`** (`requirements.txt`):
@@ -32,13 +32,15 @@ Daily Discovery is a self-hosted Discover Weekly / Release Radar alternative for
   - `uvicorn>=0.34.0` — ASGI server (strictly **`--workers 1`** to avoid duplicating background workers).
   - `python-multipart>=0.0.21` — multipart form parsing (playlists <= 5 MB, `apple-auth.json` <= 512 KB default via `GAMDL_MAX_AUTH_STATE_KB`, max 4 MB; route body limit 1 MB default).
   - `cryptography>=44.0.0` — `Fernet` + `HKDF-SHA256` per-user encryption of tokens, proxies, and sessions.
-  - `yandex-music[crypto]>=3.2.0` — Yandex Music API, Device Flow OAuth, search, likes, and in-memory `encraw` stream decryption.
+  - `yandex-music[crypto]>=3.2.0` — Yandex Music API, Device Flow OAuth, search, likes, and in-memory `encraw` stream decryption (LGPL-3.0).
+  - `ytmusicapi>=1.12.0` — YouTube Music search client (MIT; in main `requirements.txt`).
   - Python stdlib: `sqlite3` (WAL + Backup API), `hashlib.scrypt`, `fcntl.flock`, `pty`/`select`, `zipfile` (`ZIP_STORED`), `urllib.request`, `subprocess`.
-- **Optional packages:** `gamdl[widevine]>=5,<6` and `ytmusicapi>=1.12.0` in main venv; `streamrip>=2.1,<3` in isolated mini-venv `plugins/streamrip/venv/`.
+- **Optional packages:** `gamdl[widevine]>=5,<6` (MIT) in main venv; `streamrip>=2.2,<3` (GPL-3.0-only) in isolated mini-venv `plugins/streamrip/venv/` (shared by Deezer and Qobuz).
 - **System binaries & services:**
   - `ffprobe` & `ffmpeg` — mandatory stream verification (+ 0.25 s `ffmpeg -xerror` decode test) and lossless remux/tagging/cover art (`-c copy`).
-  - `yadal` (`/usr/local/bin/yadal`, Rust, pinned commit `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`) — TIDAL downloader (installed/updated from `yadal-*` tags in `install.sh`, never colliding with `v3.*` app tags).
-  - `yamdl` (`/usr/local/bin/yamdl`, Go CLI) — CLI fallback for Yandex Music under `YAMDL_BACKEND="auto"` or `"cli"`.
+  - `yadal` (`/opt/daily_discovery/plugins/yadal/yadal`, Rust, pinned commit `683d16b6bd88c45bc3493411ee384a6fc9ea8b72`, GPL-3.0) — TIDAL downloader (installed/updated from `yadal-*` tags in `install.sh`).
+  - `yamdl` (`/opt/daily_discovery/plugins/yamdl/yamdl`, Go CLI, MIT) — CLI fallback for Yandex Music under `YAMDL_BACKEND="auto"` or `"cli"`.
+  - `curl` — installed via `ensure_curl_installed()` for `install.sh` and proxied Bandcamp search in `ytdlp.py`.
   - `nginx` — reverse proxy (`v3` block: `discovery_auth` `300r/m` `burst=120`, `discovery_login` `10r/m` `burst=5`), TLS, strict CSP, `footer_link.js` injection into Navidrome.
   - `openssl` — full backup encryption (`AES-256-CBC`, `PBKDF2`, `200000` iterations).
   - `systemd` (sandboxing & timer), `cron`, `logrotate`.
@@ -548,7 +550,7 @@ Every downloaded file across all providers passes `verify_audio_file()` (`ffprob
 - **Key Hierarchy (`v3.0.0`):** `state/.master.key` (`0600`) → `HKDF-SHA256(salt=b"uid:<user_id>", info=b"daily-discovery-user-key-v1")` → `u3enc:` and `state/users/id_<user_id>/*.enc` (`0600`).
 - **`/dev/shm` vs Disk Boundaries:** session files decrypt to `0700`/`0600` directories in `/dev/shm`. With default `DD_REQUIRE_SHM=0`, unavailability of `/dev/shm` falls back to disk temp with a WARN log; `DD_REQUIRE_SHM=1` fails closed. Downloaded audio temporarily stages in `.yn_stage_*` / `.yadal_stage_*` / `.gamdl_stage_*` under `outdir`.
 - **Sanitized Subprocesses:** `build_sanitized_subprocess_env()` strips `ND_TOKEN`, `ND_SALT`, `LISTENBRAINZ_TOKEN`, and `.env` exports; `build_sanitized_media_env()` strips proxies too for `ffmpeg`/`ffprobe`.
-- **Trusted OCC Commands:** `resolve_occ_cmd()` ignores legacy `user_storage.nc_occ_cmd` and uses only admin-configured global/preset commands validated by strict allowlist.
+- **Trusted OCC Commands:** `resolve_occ_cmd()` ignores legacy `user_storage.nc_occ_cmd` and uses only admin-configured global/preset commands validated by Nextcloud root markers (`console.php`, `version.php`, `core/`, `config/config.php`) outside temp/app directories (works for any install path such as `/mnt/hdd/.../nextcloud/occ`).
 - **Systemd Sandboxing:** `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `LockPersonality=true`, `NoNewPrivileges=true`, `CapabilityBoundingSet=`, `UMask=0027`, explicit `ReadWritePaths=`.
 - **Strict CSP & Cookie Sessions Frontend:** `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Zero inline handlers, zero `innerHTML`. Browser sessions use `HttpOnly; SameSite=Strict` cookies (`dd_session`) + `X-CSRF-Token` (`dd_csrf`); deploying on a dedicated origin/subdomain is still recommended for internet exposure.
 - **Readable & Isolated Logs (`logger.py` + `web_panel.py`):** `log_msg()` maintains a lightweight RO SQLite user map (`_USER_MAP_CACHE`, 10s TTL) and formats `[user:<username> (<uid[:8]>)]` (plus separate `"user"` & `"user_id"` fields in JSON) so admins see real usernames even on `[DL_RAW]` lines. `read_log_tail()` matches `(username_filter, user_id_filter)` across new, raw UUID, legacy, and JSON lines.
@@ -560,8 +562,9 @@ Every downloaded file across all providers passes `verify_audio_file()` (`ffprob
 
 The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 responsive themes (**Retro XP**, **Material Light**, **Material Dark**, **Metro Light**, **Y2K / Aero**) persisted per user in `users.ui_theme`.
 - All interactions use delegated DOM listeners (`data-action`, `data-tab`, `data-change`, `data-win-focus`).
-- **Adaptive Polling & Manual Logs:** Execution logs refresh once at login and manually via button by default (`#autoRefresh` is unchecked by default and auto-disables after 30 minutes). `/api/jobs` uses `count_job_files_bulk()`, omits ZIP cleanup on read, and polls adaptively (`2s` when tasks are active, `10s` when idle), pausing automatically when `document.hidden` is true. `/api/logs` uses a 1.5 s in-memory tail cache (`_LOG_TAIL_CACHE`) and converts UTC timestamps to the browser's local timezone.
-- Downloader priority uses 3 ranked dropdowns (1st/2nd/3rd) with deduplication and `Disabled` (all disabled sends `provider_priority="none"` → `[]`, **W07**).
+- **Adaptive Polling & Manual Logs:** Execution logs refresh once at login and manually via button by default (`#autoRefresh` is unchecked by default and auto-disables after 30 minutes). `/api/jobs` uses `count_job_files_bulk()`, omits ZIP cleanup on read, and polls adaptively (`5s` when tasks are active, `69s` when idle), pausing automatically when `document.hidden` is true. `/api/logs` uses a 1.5 s in-memory tail cache (`_LOG_TAIL_CACHE`) and converts UTC timestamps to the browser's local timezone.
+- **Hardcoded Header Subtitle:** displays `Navidrome • ListenBrainz • yadal / yamdl / gamdl / ytdlp / deezer / qobuz` (no dynamic overwrite).
+- Downloader priority uses up to 6 dynamic ranked dropdowns matching installed modules with deduplication and `Disabled` (all disabled sends `provider_priority="none"` → `[]`, **W07**).
 - Playlist parameters include **Increase playlist uniqueness** (`#pl-enhance-uniq`) with live breakdown readout; `#btn-activate-svc` unlocks automatically when `rec_count === 0` (`100%` own library); clearing admin `pl_*` overrides sends `"default"`. Static UI never modifies `localStorage["token"]` (owned by Navidrome on the shared origin).
 - The integrated documentation viewer (`#docs-modal`) renders Markdown safely via DOM APIs (`createElement`/`textContent`) with a Back history stack across `README.md`, `SECURITY.md`, `docs/DOCUMENTATION_*.md`, and licenses.
 - **In-UI Toast Notifications & Persistent Card Dismissal:** all browser `alert()` popups are replaced by `#dd-toast-container` / `showToast()` (`ok`, `info`, `warn`, `err`, max 4 toasts, hover-to-pause auto-dismiss, themed across all 5 themes and mobile). Clicking `✕` on a task card (including LB Warm-Up) persists dismissal in `localStorage` (`dd_dismissed_jobs`, capped at 200 IDs) without deleting DB records.
@@ -637,6 +640,8 @@ The frontend (`index.html`, `static/app.js`, `static/styles.css`) ships 5 respon
 | `YTDLP_MAX_PLAYLIST_ITEMS` | `50` | Max playlist items per yt-dlp job |
 | `DEEZER_RIP_BIN` | `.../plugins/streamrip/venv/bin/rip` | streamrip binary path in mini-venv |
 | `DEEZER_TIMEOUT_SEC` / `URL_TIMEOUT_SEC` | `180` / `1800` | Deezer track and collection timeouts |
+| `QOBUZ_TIMEOUT_SEC` / `URL_TIMEOUT_SEC` | `180` / `1800` | Qobuz track and collection timeouts |
+| `APP_VERSION` | `""` | Optional version label override when `version.txt` / git unavailable |
 | `MAX_DOWNLOADS_PER_RUN` / `YADAL_MAX_FAILURES` | `20` / `3` | Download cap & circuit breaker threshold |
 
 </details>
@@ -673,7 +678,7 @@ Browser authentication uses opaque server-side `HttpOnly; SameSite=Strict` cooki
 | `/api/user/storage/{progress,confirm}` | `GET/POST` | Admin | Configures 1775 folders with progress & `ReadWritePaths=` hints |
 | `/api/rebuild` | `POST` | User (`full`) | Enqueues `discovery_run` (`init`, `dry_run`, `no_download`) |
 | `/api/weekly/sync` | `POST` | User (`full`) | Triggers `--weekly-only` |
-| `/api/providers/{p}/search` | `GET` | Authed | Single-service search (`yadal`/`yamdl`/`gamdl`, 30/min) |
+| `/api/providers/{p}/search` | `GET` | Authed | Single-service search (`yadal`/`yamdl`/`gamdl`/`deezer`/`qobuz`/`ytdlp`, 30/min) |
 | `/api/tidal/download` | `POST` | Authed | Enqueues `provider_download` (with `grant_user_id`/`grant_auth_version`) |
 | `/api/tidal/status/{job_id}` | `GET` | Authed | strictly read-only, evaluates all `parts`, omits raw `download_ticket` |
 | `/api/tidal/zip/{job_id}/prepare-cookie` | `POST` | Authed | mints fresh `ticket` in path-scoped `HttpOnly; SameSite=Strict` cookie |
@@ -694,6 +699,9 @@ Browser authentication uses opaque server-side `HttpOnly; SameSite=Strict` cooki
 | `/api/providers/deezer/auth` | `POST/DELETE` | Authed | Save, verify, or clear Deezer ARL cookie |
 | `/api/providers/deezer/auth/verify` | `POST` | Authed | Verifies saved Deezer ARL session |
 | `/api/providers/deezer/lossy-policy` | `POST` | Authed | Quality fallback policy (`yes`/`no`) |
+| `/api/providers/qobuz/auth` | `POST/DELETE` | Authed | Save, verify, or clear Qobuz `user_id` + `user_auth_token` (+ optional `app_id`/`secrets`) |
+| `/api/providers/qobuz/auth/verify` | `POST` | Authed | Verify saved Qobuz credentials (rate-limited) |
+| `/api/providers/qobuz/settings` | `POST` | Authed | Save Qobuz max quality (`4..1`) and lossy policy (`auto`/`yes`/`no`) |
 | `/api/providers/ytdlp/cookies` | `POST/DELETE` | Authed | Upload or clear cookies.txt (`auto`/`bandcamp`/`soundcloud`/`youtube`) |
 | `/api/providers/ytdlp/proxy` | `GET/POST` | Authed | Encrypted per-user proxy with SSRF check |
 | `/api/admin/ytdlp/status` | `GET` | Admin | Updater status, SHA-256, GPG, JS runtime, limits |
@@ -727,3 +735,4 @@ Browser authentication uses opaque server-side `HttpOnly; SameSite=Strict` cooki
   - `sudo -u www-data /opt/daily_discovery/venv/bin/python -m discovery_modules.migrate_v3 --dry-run`
   - `sudo -u www-data /opt/daily_discovery/venv/bin/python -m discovery_modules.migrate_v3 --migrate`
 - **GitHub Actions CI:** `release.yml` (syntax check + `SHA256SUMS`), `security-audit.yml` (weekly `pip-audit`), `yadal-debian.yml` (immutable auto-incremented `-rN` tags without `--clobber`).
+- **Additional Hardening & Fixes:** `admin_update_user()` only calls `confirm_and_setup_user_storage()` when paths changed, `dirs_confirmed=0`, or `force_setup_storage=1`; `install.sh` collects all distinct `user_storage.music_root` entries into systemd `ReadWritePaths=`; `plugins/ytdlp/update_ytdlp.sh` is generated on host at install time (`root:root 0700`); `local_auth.py:migrate_user_identity()` migrates all `*.enc` files and per-user settings; `ytdlp.py` fixes legacy cookie migration recursion with `flock`, enforces proxy + safe redirects in Bandcamp search, and packs `video_separate` playlists into ZIP with `merge_instructions.txt`; `daily_discovery.py` continues 100% local rotation (`rec_count==0`) even with a broken LB token; `deezer.py` and `qobuz.py` check `verify` results and real `ffprobe` codecs for strict lossless enforcement.
