@@ -580,6 +580,7 @@ def _invalidate_settings_cache() -> None:
 
 
 def get_setting(key: str, default: str = "") -> str:
+    global _SETTINGS_CACHE_TS
     if not key.startswith(_SETTINGS_DYNAMIC_PREFIXES):
         now_m = time.monotonic()
         with _SETTINGS_CACHE_LOCK:
